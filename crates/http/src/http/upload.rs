@@ -10,7 +10,9 @@ use futures_util::StreamExt;
 use http::StatusCode;
 use http_body::Body as _;
 use serde_json::{Map, Value};
+#[cfg(not(target_arch = "wasm32"))]
 use tempfile::TempPath;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::io::AsyncWriteExt;
 
 use super::input;
@@ -53,7 +55,14 @@ use crate::http::client::Attachment;
 pub struct UploadedFile(Arc<Stored>);
 
 struct Stored {
+    #[cfg(not(target_arch = "wasm32"))]
     path: TempPath,
+    // On WebAssembly an upload is kept in memory, under the request's body limit: WASI has a
+    // temporary directory only when the host preopens one, and Workers has no filesystem.
+    #[cfg(target_arch = "wasm32")]
+    path: std::path::PathBuf,
+    #[cfg(target_arch = "wasm32")]
+    contents: Bytes,
     client_name: String,
     client_content_type: Option<String>,
     size: u64,
@@ -158,6 +167,9 @@ impl UploadedFile {
 
     /// The temporary file's path. Laravel deletes the file once the request and every clone are
     /// done with it.
+    ///
+    /// On WebAssembly the upload is kept in memory and the path names no file: read the upload
+    /// with [`bytes`](Self::bytes).
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.0.path
@@ -168,8 +180,20 @@ impl UploadedFile {
     /// # Errors
     ///
     /// Fails when the file can't be read.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn bytes(&self) -> std::io::Result<Vec<u8>> {
         laravel_core::rt::fs::read(&self.0.path).await
+    }
+
+    /// The file's contents.
+    ///
+    /// # Errors
+    ///
+    /// Never fails on WebAssembly, where the upload is in memory.
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::unused_async, reason = "the same signature as where the upload is a file")]
+    pub async fn bytes(&self) -> std::io::Result<Vec<u8>> {
+        Ok(self.0.contents.to_vec())
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {
@@ -341,12 +365,17 @@ async fn store(
     limit: usize,
 ) -> Result<UploadedFile> {
     let client_content_type = field.content_type().map(ToString::to_string);
-    let temporary = tempfile::Builder::new()
-        .prefix("laravel-upload-")
-        .tempfile_in(laravel_core::rt::temp_dir())
-        .map_err(|error| crate::error::fail(format!("can't store the upload: {error}")))?;
-    let (file, path) = temporary.into_parts();
-    let mut file = laravel_core::rt::fs::File::from_std(file);
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut file, path) = {
+        let temporary = tempfile::Builder::new()
+            .prefix("laravel-upload-")
+            .tempfile_in(laravel_core::rt::temp_dir())
+            .map_err(|error| crate::error::fail(format!("can't store the upload: {error}")))?;
+        let (file, path) = temporary.into_parts();
+        (laravel_core::rt::fs::File::from_std(file), path)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mut contents = bytes::BytesMut::new();
 
     let mut size = 0;
     let mut sniffed = Vec::new();
@@ -357,13 +386,22 @@ async fn store(
             sniffed.extend_from_slice(&data[..wanted]);
         }
         size += data.len();
+        #[cfg(not(target_arch = "wasm32"))]
         file.write_all(&data).await?;
+        #[cfg(target_arch = "wasm32")]
+        contents.extend_from_slice(&data);
         chunk = next_chunk(&mut field, limit).await?;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     file.flush().await?;
 
     Ok(UploadedFile(Arc::new(Stored {
+        #[cfg(not(target_arch = "wasm32"))]
         path,
+        #[cfg(target_arch = "wasm32")]
+        path: laravel_core::rt::temp_dir().join("laravel-upload-in-memory"),
+        #[cfg(target_arch = "wasm32")]
+        contents: contents.freeze(),
         client_name,
         client_content_type,
         size: size as u64,
@@ -493,7 +531,10 @@ impl Peeking {
 /// ```
 impl From<&UploadedFile> for Attachment {
     fn from(file: &UploadedFile) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
         let attachment = Self::from_path(file.path()).named(file.client_name());
+        #[cfg(target_arch = "wasm32")]
+        let attachment = Self::from_data(file.0.contents.clone(), file.client_name());
 
         match file.content_type() {
             Some(mime) => attachment.mime(mime),

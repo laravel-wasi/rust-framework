@@ -59,6 +59,8 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/core/src/config/{env.rs,dotenv.rs}` | On Workers the default environment starts empty and has no `.env`: `std::env::vars_os` panics there, and the entry adds the Worker's bindings |
 | `crates/http/src/view/{config.rs,finder.rs}` | `ViewConfig::embed` finds the application's own views in files compiled in with `embed!`, as a package's already are, and `ViewConfig::vite_manifest` takes Vite's manifest from compiled-in bytes: a component or a Worker has no `resources` or `public` to read |
 | `Cargo.toml`, `crates/{http,events}/Cargo.toml`, `crates/http/src/inertia/mod.rs` | Inertia's `ssr` feature, which links `reqwest`, is off on Workers: pages render in the browser there. `laravel-vite-rust` is the copy in `vendor/vite` |
+| `crates/http/src/http/upload.rs` | On WebAssembly an upload is kept in memory, under the upload limit, not written to a temporary file: WASI has a temporary directory only when the host preopens one, and Workers has no filesystem. `UploadedFile::path` names no file there |
+| `crates/http/src/http/sse.rs` | On Workers an event stream sends its keep-alive comments on the runtime's timer, where Axum's keep-alive needs a Tokio timer |
 | `.gitignore` | A vendored crate's own lockfile and build directory |
 | `Cargo.lock` | Regenerated for the above |
 

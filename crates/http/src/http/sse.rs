@@ -215,6 +215,10 @@ impl IntoResponse for EventStream {
             None => events.boxed(),
         };
 
+        // Axum's keep-alive waits on a Tokio timer, which Workers lacks.
+        #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+        let events = keep_alive(events, self.keep_alive);
+
         let events = Sse::new(events);
         #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
         let events = events.keep_alive(axum::response::sse::KeepAlive::new().interval(self.keep_alive));
@@ -224,6 +228,31 @@ impl IntoResponse for EventStream {
             .insert("x-accel-buffering", HeaderValue::from_static("no"));
         self.headers.finish(response)
     }
+}
+
+/// The events, with an empty comment whenever `every` passes without one, as Axum's keep-alive
+/// sends: the wait is on the runtime's timer.
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+fn keep_alive(
+    events: BoxStream<'static, std::result::Result<sse::Event, Infallible>>,
+    every: Duration,
+) -> BoxStream<'static, std::result::Result<sse::Event, Infallible>> {
+    use futures_util::future::{Either, select};
+
+    stream::unfold(events, move |mut events| async move {
+        let next = {
+            let wait = std::pin::pin!(laravel_core::rt::sleep(every));
+            match select(events.next(), wait).await {
+                Either::Left((event, _)) => Some(event),
+                Either::Right(_) => None,
+            }
+        };
+        match next {
+            Some(event) => event.map(|event| (event, events)),
+            None => Some((Ok(sse::Event::default().comment("")), events)),
+        }
+    })
+    .boxed()
 }
 
 /// One server-sent event. It holds data, usually with a name that the page listens for.
