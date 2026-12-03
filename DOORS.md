@@ -97,6 +97,8 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/search/src/search/sync.rs` | Searchable models are visited by index name, not in `inventory`'s per-target order |
 | `crates/queue/src/queue/job.rs` | A duplicate-name error lists the types sorted, not in `inventory`'s per-target order |
 | `crates/database/src/db/migrations/refresh.rs`, `tests/refresh_database.rs` | A test database's slot unlocks its lock file when dropped, so a process another test is spawning can't keep the slot taken |
+| `crates/database/src/db/pools.rs`, `tests/refresh_database.rs` | SQLite takes the writer lock when starting a slot transaction, so claims can wait for the previous connection to close |
+| `crates/schedule/src/process/{mod,driver}.rs`, `tests/processes.rs` | Dropping a started process kills its process group even when its driver task hasn't run yet |
 
 ## Moving to a new upstream release
 
