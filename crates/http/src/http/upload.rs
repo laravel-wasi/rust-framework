@@ -181,6 +181,10 @@ impl UploadedFile {
 /// [`UploadedFile::store_as`]. Awaiting it copies the file and returns its path on the disk.
 #[derive(Debug)]
 #[must_use = "an upload is not persisted until awaited"]
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(dead_code, reason = "storing waits for the WebAssembly disks")
+)]
 pub struct PendingStore<'a> {
     pub(crate) file: &'a UploadedFile,
     pub(crate) directory: String,

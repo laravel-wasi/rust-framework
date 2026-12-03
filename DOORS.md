@@ -30,6 +30,10 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/core/src/tls.rs`, `crates/core/Cargo.toml` | No `rustls` on Workers; `getrandom` reads from JavaScript there; the facade is a native-only dev-dependency |
 | `crates/core/src/foundation/cloud.rs` | `let _ = self` instead of `drop(self)` where the stream has no destructor |
 | `crates/core/src/{config/env.rs,embed.rs,context/once.rs,errors/panic.rs}` | Six tests ignored on WebAssembly: they need a temporary directory or an unwinding panic |
+| `Cargo.toml`, `crates/http/Cargo.toml` | Axum without its default features and `tower-http` without `fs` in the workspace; the HTTP crate adds them back natively and on WASI. `cap-std` and `reqwest` are native-only |
+| `crates/http/src/lib.rs` | `storage` is the real module natively and `storage/wasm.rs` on WebAssembly |
+| `crates/http/src/http/upload.rs`, `crates/http/src/http/middleware/pipeline.rs` | Two lint expectations that only hold natively are scoped to it |
+| `crates/client/Cargo.toml`, `crates/client/src/http/client/error.rs` | No `rustls` on Workers |
 | `tests/workspace_layout.rs`, `tests/module_layers.rs` | Register `crates/rt` |
 | `Cargo.lock` | Regenerated for the above |
 
@@ -39,6 +43,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 |---|---|
 | `crates/rt` | `laravel_rt`, the runtime shim core links on Workers: spawn, timers and clocks over JavaScript there, Tokio elsewhere |
 | `crates/core/src/rt.rs` | The one place core picks its runtime: Tokio natively and on WASI, `laravel_rt` on Workers |
+| `crates/http/src/storage/wasm.rs` | Stands in for `storage` on WebAssembly until disks are backed by the host's blob stores: it only holds the type the error boundary looks for |
 | `crates/core/tests/` | The discovery suite, run natively, under Wasmtime, Spin and workerd |
 | `DOORS.md` | This file |
 

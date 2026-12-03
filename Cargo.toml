@@ -275,7 +275,7 @@ aws-sdk-s3 = { version = "1", default-features = false, features = ["sigv4a", "h
 aws-sdk-sesv2 = { version = "1.143", default-features = false, features = ["rt-tokio"] }
 aws-sdk-sqs = { version = "1.115", default-features = false, features = ["rt-tokio"] }
 aws-smithy-http-client = { version = "1.5", default-features = false, features = ["rustls-ring"] }
-axum = { version = "0.8", features = ["original-uri", "matched-path"] }
+axum = { version = "0.8", default-features = false, features = ["form", "json", "matched-path", "original-uri", "query", "tower-log", "tracing"] }
 axum-core = "0.5"
 backtrace = "0.3"
 base64 = "0.23"
@@ -351,7 +351,7 @@ tokio-rustls = { version = "0.26", default-features = false }
 tokio-tungstenite = "0.29"
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "rt", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["cors", "fs"] }
+tower-http = { version = "0.7", features = ["cors"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-log = "0.2"

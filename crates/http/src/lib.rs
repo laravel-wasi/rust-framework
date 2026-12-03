@@ -18,7 +18,11 @@ pub mod http;
 pub mod inertia;
 pub mod routing;
 pub mod session;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod storage;
+#[cfg(target_arch = "wasm32")]
+#[path = "storage/wasm.rs"]
+pub(crate) mod storage;
 pub mod url;
 pub mod validation;
 pub mod view;

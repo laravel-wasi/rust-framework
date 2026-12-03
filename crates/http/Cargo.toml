@@ -37,7 +37,6 @@ async-stream.workspace = true
 aws-config = { workspace = true, optional = true }
 aws-sdk-s3 = { workspace = true, optional = true }
 aws-smithy-http-client = { workspace = true, optional = true }
-cap-std.workspace = true
 axum.workspace = true
 backtrace.workspace = true
 base64.workspace = true
@@ -70,7 +69,6 @@ num-bigint.workspace = true
 percent-encoding.workspace = true
 redis = { workspace = true, optional = true }
 regex.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true
@@ -78,7 +76,6 @@ sha1.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 sync_wrapper.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tower.workspace = true
@@ -88,6 +85,21 @@ url.workspace = true
 ulid.workspace = true
 uuid.workspace = true
 laravel-vite-rust.workspace = true
+
+# Local disks, the Laravel Cloud disk, and serving over a socket exist only where there is a filesystem and a network
+# stack of the process's own. On WebAssembly the host provides storage and the server.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
+tower-http = { workspace = true, features = ["fs"] }
+tempfile.workspace = true
+cap-std.workspace = true
+reqwest.workspace = true
+
+# WASI has Tokio's timers and sockets, so server-sent events keep their keep-alive there. Workers has neither.
+[target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
+axum = { workspace = true, features = ["tokio"] }
+tower-http = { workspace = true, features = ["fs"] }
+tempfile.workspace = true
 
 [dev-dependencies]
 # The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them

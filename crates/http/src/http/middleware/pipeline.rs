@@ -380,9 +380,12 @@ impl fmt::Debug for ChainService {
 
 pub struct ChainFuture(ChainFutureInner);
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Direct is the hot path and avoids boxing RouteFuture"
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "Direct is the hot path and avoids boxing RouteFuture"
+    )
 )]
 enum ChainFutureInner {
     Immediate(Option<axum::response::Response>),

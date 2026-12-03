@@ -165,6 +165,7 @@ fn connection_kind(error: &reqwest::Error) -> &'static str {
     }
     let mut source: Option<&(dyn StdError + 'static)> = Some(error);
     while let Some(cause) = source {
+        #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
         if cause.is::<rustls::Error>() {
             return "tls";
         }

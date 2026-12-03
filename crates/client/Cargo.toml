@@ -22,7 +22,6 @@ opentelemetry = ["laravel_core/opentelemetry"]
 [dependencies]
 laravel_core.workspace = true
 inventory.workspace = true
-rustls.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
@@ -38,6 +37,10 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
+
+# Workers makes TLS connections itself, so there is no rustls there, as in core.
+[target.'cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))'.dependencies]
+rustls.workspace = true
 
 [dev-dependencies]
 # The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them
