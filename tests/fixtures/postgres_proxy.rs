@@ -1,3 +1,4 @@
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,8 +18,10 @@ pub(super) struct PostgresProxy {
 impl PostgresProxy {
     pub(super) async fn new(url: &str) -> laravel::Result<Self> {
         let mut url = url::Url::parse(url)?;
-        let host = url.host_str().unwrap_or("localhost").to_owned();
-        let port = url.port().unwrap_or(5432);
+        // Resolved here: Tokio resolves a name on its blocking pool, which WASI has no threads for.
+        let server: Arc<[SocketAddr]> = (url.host_str().unwrap_or("localhost"), url.port().unwrap_or(5432))
+            .to_socket_addrs()?
+            .collect();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         url.set_host(Some("127.0.0.1"))?;
         url.set_port(Some(listener.local_addr()?.port())).unwrap();
@@ -36,12 +39,12 @@ impl PostgresProxy {
                     tokio::select! {
                         accepted = listener.accept() => {
                             let Ok((client, _)) = accepted else { break };
-                            let host = host.clone();
+                            let server = Arc::clone(&server);
                             let pause_next = Arc::clone(&pause_next);
                             let started = Arc::clone(&started);
                             let release = Arc::clone(&release);
                             connections.spawn(async move {
-                                let server = TcpStream::connect((host.as_str(), port)).await?;
+                                let server = TcpStream::connect(&server[..]).await?;
                                 let (mut client_read, mut client_write) = client.into_split();
                                 let (mut server_read, mut server_write) = server.into_split();
                                 tokio::select! {

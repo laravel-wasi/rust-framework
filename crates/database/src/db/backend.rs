@@ -220,13 +220,14 @@ impl Backend for sqlx::Postgres {
     }
     fn options(source: &Source, _: &Path, host: Option<&str>) -> Result<sqlx::postgres::PgConnectOptions> {
         let options = connect_options::<Self>(source)?;
-        let Some(address) = host else {
-            return Ok(options);
+        let options = match host.map(host_and_port).transpose()? {
+            Some((host, Some(port))) => options.host(host).port(port),
+            Some((host, None)) => options.host(host),
+            None => options,
         };
-        Ok(match host_and_port(address)? {
-            (host, Some(port)) => options.host(host).port(port),
-            (host, None) => options.host(host),
-        })
+        #[cfg(target_os = "wasi")]
+        let options = postgres_address(options)?;
+        Ok(options)
     }
     fn rows_affected(result: &Self::QueryResult) -> u64 {
         result.rows_affected()
@@ -244,6 +245,33 @@ impl Backend for sqlx::Postgres {
             .and_then(sqlx::Error::as_database_error)
             .is_some()
     }
+}
+
+/// Resolves the server's host name to the address SQLx connects to, keeping the name for TLS.
+/// SQLx resolves names through Tokio's blocking pool, and WASI has no threads to start one on.
+#[cfg(all(feature = "database-postgres", target_os = "wasi"))]
+fn postgres_address(options: sqlx::postgres::PgConnectOptions) -> Result<sqlx::postgres::PgConnectOptions> {
+    use sqlx::ConnectOptions;
+    use std::net::{IpAddr, ToSocketAddrs};
+
+    let host = options.get_host();
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if options.get_socket().is_some()
+        || host.starts_with('/')
+        || literal.parse::<IpAddr>().is_ok()
+        || options.to_url_lossy().query_pairs().any(|(key, _)| key == "hostaddr")
+    {
+        return Ok(options);
+    }
+    let address = (host, options.get_port())
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addresses| addresses.next())
+        .ok_or_else(|| crate::error::fail(format!("the database host `{host}` couldn't be resolved")))?;
+    Ok(options.hostaddr(address.ip()))
 }
 
 #[cfg(feature = "database-mysql")]
