@@ -18,6 +18,11 @@
 //!   hands it to `wait_until`.
 //! - A panic aborts the whole request, so a [`JoinError`] never reports one.
 //!
+//! # Files
+//!
+//! [`fs`] is `tokio::fs` natively and on WASI. A Workers isolate has no filesystem, so there it is a
+//! module of the same shape whose calls fail with [`std::io::ErrorKind::Unsupported`].
+//!
 //! # `Send` on every target
 //!
 //! [`spawn`] and [`spawn_blocking`] require `Send` on all three targets, so framework code is
