@@ -123,7 +123,7 @@ impl Stream {
         }
         #[cfg(not(unix))]
         {
-            drop(self);
+            let _ = self;
             Err(io::Error::other(
                 "a child process can only write to Laravel Cloud on Unix",
             ))

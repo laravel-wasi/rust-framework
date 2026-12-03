@@ -22,6 +22,7 @@ const LAYERS: &[(&str, &[&[&str]])] = &[
     (
         "core",
         &[
+            &["rt"],
             &["str"],
             &["type_map"],
             &["embed"],
@@ -56,6 +57,7 @@ const LAYERS: &[(&str, &[&[&str]])] = &[
     ),
     ("redis", &[&["redis"]]),
     ("reverb", &[&["reverb"]]),
+    ("rt", &[&["workers"]]),
     ("cache", &[&["cache"], &["rate_limit"]]),
     ("client", &[&["http"]]),
     ("console", &[&["console"]]),

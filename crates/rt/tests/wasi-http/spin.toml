@@ -1,0 +1,12 @@
+spin_manifest_version = 2
+
+[application]
+name = "laravel-wasi-rt-wasi-http"
+version = "0.0.0"
+
+[[trigger.http]]
+route = "/..."
+component = "suites"
+
+[component.suites]
+source = "target/wasm32-wasip2/release/laravel-wasi-rt-wasi-http.wasm"

@@ -294,6 +294,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "a panic aborts on WebAssembly")]
     async fn a_computation_that_panics_is_computed_again() {
         static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 

@@ -38,6 +38,8 @@ pub mod mail;
 #[doc(hidden)]
 pub mod notification;
 pub mod numeric;
+#[doc(hidden)]
+pub mod rt;
 pub mod str;
 pub mod stream;
 pub mod task;

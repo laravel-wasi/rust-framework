@@ -1,0 +1,59 @@
+# Doors
+
+This is branch `wasi` of [laravel-wasi/rust-framework](https://github.com/laravel-wasi/rust-framework): a release of
+[laravel/rust-framework](https://github.com/laravel/rust-framework) plus the changes listed here, and nothing else.
+[laravel-wasi](https://github.com/laravel-wasi/laravel-wasi) mounts it as the submodule `framework/` at a pinned
+commit, and holds everything else: the platform traits and adapters, the host, the CLI and the CI that tests this
+branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
+
+| | |
+|---|---|
+| Upstream release this branch sits on | `v0.1.5` (`8e5cd9b`) |
+| Upstream branch | `0.x` |
+
+## Rules
+
+- A change to an upstream file is a *door*: a feature gate, a call routed through `crate::rt`, or something made
+  public. A door holds no logic. Logic goes in a new file here only when an upstream crate must link it, and
+  otherwise in laravel-wasi.
+- Every change is listed below. A change that isn't listed doesn't belong on this branch.
+- A fix that upstream would want is sent upstream, and leaves this list when a release contains it.
+- Upstream's own files are never reformatted, renamed or moved.
+
+## Doors in upstream files
+
+| File | Change |
+|---|---|
+| `Cargo.toml`, `crates/core/Cargo.toml` | `runtime-*` and `database-wasi` features, target-specific Tokio features, the `crates/rt` member |
+| `crates/core/src/lib.rs` | Declares `rt` |
+| `crates/core/src/{task.rs,task/ticks.rs,hash/mod.rs,container/lazy.rs,clock.rs,str/random.rs,config/broadcasting.rs}` | Spawn, sleep, timeout and clock calls go through `crate::rt` |
+| `crates/core/src/tls.rs`, `crates/core/Cargo.toml` | No `rustls` on Workers; `getrandom` reads from JavaScript there; the facade is a native-only dev-dependency |
+| `crates/core/src/foundation/cloud.rs` | `let _ = self` instead of `drop(self)` where the stream has no destructor |
+| `crates/core/src/{config/env.rs,embed.rs,context/once.rs,errors/panic.rs}` | Six tests ignored on WebAssembly: they need a temporary directory or an unwinding panic |
+| `tests/workspace_layout.rs`, `tests/module_layers.rs` | Register `crates/rt` |
+| `Cargo.lock` | Regenerated for the above |
+
+## New files
+
+| Path | What it is |
+|---|---|
+| `crates/rt` | `laravel_rt`, the runtime shim core links on Workers: spawn, timers and clocks over JavaScript there, Tokio elsewhere |
+| `crates/core/src/rt.rs` | The one place core picks its runtime: Tokio natively and on WASI, `laravel_rt` on Workers |
+| `crates/core/tests/` | The discovery suite, run natively, under Wasmtime, Spin and workerd |
+| `DOORS.md` | This file |
+
+## Fixes to send upstream
+
+| File | Change |
+|---|---|
+| `crates/search/src/search/sync.rs` | Searchable models are visited by index name, not in `inventory`'s per-target order |
+| `crates/queue/src/queue/job.rs` | A duplicate-name error lists the types sorted, not in `inventory`'s per-target order |
+| `crates/database/src/db/migrations/refresh.rs`, `tests/refresh_database.rs` | A test database's slot unlocks its lock file when dropped, so a process another test is spawning can't keep the slot taken |
+
+## Moving to a new upstream release
+
+1. `git fetch upstream --tags`, then `git rebase --onto <new tag> <old tag> wasi`.
+2. Resolve conflicts in the door files only; drop any fix the release already contains.
+3. Update the release in the table above and force-push `wasi`.
+4. In laravel-wasi, point the `framework` submodule at the new commit and open a pull request: its CI runs the native
+   suite and the three-target checks.

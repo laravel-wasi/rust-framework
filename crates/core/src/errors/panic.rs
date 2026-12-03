@@ -175,6 +175,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "a panic aborts on WebAssembly")]
     fn a_panic_that_skipped_the_hook_has_no_location() {
         capture_locations();
 
@@ -186,6 +187,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "a panic aborts on WebAssembly")]
     fn only_the_catching_thread_is_quiet_and_only_while_it_catches() {
         const CHILD: &str = "LARAVEL_TEST_QUIET_PANIC";
 

@@ -42,7 +42,7 @@ fn a_crate_re_exports_each_module_of_the_crates_it_depends_on() {
     let mut problems = Vec::new();
     for package in workspace.internal() {
         let dependencies: BTreeSet<&str> = package.internal.values().map(String::as_str).collect();
-        if package.name == CORE {
+        if package.name == CORE || package.name == "laravel-wasi-rt" {
             continue;
         }
         if !package.globs.contains(CORE) {
@@ -105,6 +105,7 @@ fn crates_that_define_the_same_module_depend_on_each_other() {
 /// because database and HTTP don't depend on each other, and the services above them compile side
 /// by side.
 const GRAPH: &[(&str, &[&str])] = &[
+    ("laravel-wasi-rt", &[]),
     ("laravel-rust-macro-support", &[]),
     ("laravel-rust-macros", &["laravel-rust-macro-support"]),
     ("laravel-rust-database-macros", &["laravel-rust-macro-support"]),
@@ -112,7 +113,7 @@ const GRAPH: &[(&str, &[&str])] = &[
     ("laravel-rust-model-macros", &["laravel-rust-macro-support"]),
     ("laravel-rust-queue-macros", &["laravel-rust-macro-support"]),
     ("laravel-rust-validation-macros", &["laravel-rust-macro-support"]),
-    ("laravel-rust-core", &["laravel-rust-macros"]),
+    ("laravel-rust-core", &["laravel-rust-macros", "laravel-wasi-rt"]),
     ("laravel-rust-redis", &["laravel-rust-core"]),
     ("laravel-rust-cache", &["laravel-rust-core", "laravel-rust-redis"]),
     ("laravel-rust-client", &["laravel-rust-core"]),
@@ -231,6 +232,7 @@ const GRAPH: &[(&str, &[&str])] = &[
             "laravel-rust-search",
             "laravel-rust-validation-macros",
             "laravel-rust-workflow",
+            "laravel-wasi-rt",
         ],
     ),
 ];

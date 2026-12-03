@@ -1,0 +1,6 @@
+name = "laravel-wasi-rt-workerd"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "worker-build --release"

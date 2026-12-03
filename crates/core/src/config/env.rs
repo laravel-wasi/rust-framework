@@ -450,6 +450,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "WebAssembly has no temporary directory")]
     fn dotenv_is_read_without_changing_the_process() {
         let path = std::env::temp_dir().join(format!("laravel-env-{}", std::process::id()));
         std::fs::write(&path, "LARAVEL_ENV_TEST_NAME=Laravel\nPATH=/from/dotenv\n").unwrap();
@@ -471,6 +472,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "WebAssembly has no temporary directory")]
     fn testing_dir_prefers_env_testing_over_dotenv_and_keeps_set_values_over_fallbacks() {
         let dir = std::env::temp_dir().join(format!("laravel-env-testing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

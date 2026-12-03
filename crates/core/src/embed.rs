@@ -117,6 +117,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "WebAssembly has no temporary directory")]
     fn debug_mode_reads_the_directory_while_it_exists() {
         let directory = std::env::temp_dir().join(format!("laravel-embedded-{}", std::process::id()));
         std::fs::create_dir_all(directory.join("css")).unwrap();

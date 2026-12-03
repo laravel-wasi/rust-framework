@@ -10,13 +10,12 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use jiff::ZonedDateTimeArithmetic;
-use tokio::runtime::Handle;
-use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 use crate::context::{Context, Internals};
 use crate::errors::panic;
 use crate::foundation::shutdown::Background;
+use crate::rt::{Handle, JoinHandle};
 use crate::{Error, Result};
 
 pub use self::ticks::{Tick, Ticks};
@@ -132,7 +131,7 @@ pub fn timeout<F: IntoFuture>(
     future: F,
 ) -> impl Future<Output = Result<F::Output>> {
     let limit = crate::clock::exact_duration(limit);
-    let limited = tokio::time::timeout(limit, future);
+    let limited = crate::rt::timeout(limit, future.into_future());
 
     async move { limited.await.map_err(|_| Error::new(504, TimedOut { limit })) }
 }
@@ -151,7 +150,7 @@ pub fn timeout<F: IntoFuture>(
 /// # }
 /// ```
 pub fn sleep(span: impl Into<ZonedDateTimeArithmetic>) -> impl Future<Output = ()> + Send + Sync + 'static {
-    tokio::time::sleep(crate::clock::exact_duration(span))
+    crate::rt::sleep(crate::clock::exact_duration(span))
 }
 
 /// The error for an operation that didn't finish within the limit that [`timeout`] gave it.
@@ -208,7 +207,7 @@ where
 {
     let context = Context::expect("laravel::task::spawn()");
 
-    tokio::spawn(context.scope(future).instrument(tracing::Span::current()))
+    crate::rt::spawn(context.scope(future).instrument(tracing::Span::current()))
 }
 
 /// Runs a synchronous closure on Tokio's blocking pool, with the caller's context and tracing
@@ -241,7 +240,7 @@ where
     let context = Context::expect("laravel::task::spawn_blocking()");
     let span = tracing::Span::current();
 
-    tokio::task::spawn_blocking(move || span.in_scope(|| context.sync_scope(function)))
+    crate::rt::spawn_blocking(move || span.in_scope(|| context.sync_scope(function)))
 }
 
 /// Starts best-effort async work and reports its errors and unwind panics.

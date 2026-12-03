@@ -64,7 +64,7 @@ pub async fn make(password: impl AsRef<str>) -> crate::Result<PasswordHash> {
     }
 
     let password = password.to_owned();
-    let parts = tokio::task::spawn_blocking(move || bcrypt::hash_with_result(password, rounds)).await??;
+    let parts = crate::rt::spawn_blocking(move || bcrypt::hash_with_result(password, rounds)).await??;
 
     Ok(PasswordHash(parts.format_for_version(Version::TwoY)))
 }
@@ -96,7 +96,7 @@ pub async fn check(password: impl AsRef<str>, hash: impl AsRef<str>) -> bool {
 
     let (password, hash) = (password.as_ref().to_owned(), hash.to_owned());
 
-    tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
+    crate::rt::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
         .await
         .unwrap_or(false)
 }
@@ -146,7 +146,7 @@ async fn waste_time(password: &str) {
     let rounds = rounds("laravel::auth");
     let password = password.as_bytes()[..password.len().min(MAX_PASSWORD_BYTES)].to_vec();
 
-    let _ = tokio::task::spawn_blocking(move || bcrypt::hash(password, rounds)).await;
+    let _ = crate::rt::spawn_blocking(move || bcrypt::hash(password, rounds)).await;
 }
 
 #[track_caller]

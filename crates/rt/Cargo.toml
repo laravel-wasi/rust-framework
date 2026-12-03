@@ -1,0 +1,36 @@
+[package]
+name = "laravel-wasi-rt"
+description = "Runtime shim for laravel-wasi: spawn, timers, and monotonic clock across native, WASI, and Workers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+[lib]
+name = "laravel_rt"
+
+[features]
+runtime-native = []
+runtime-wasi = []
+runtime-workers = []
+
+[target.'cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))'.dependencies]
+tokio.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[target.'cfg(all(target_arch = "wasm32", not(target_os = "wasi")))'.dependencies]
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
+futures-util.workspace = true
+js-sys = "0.3"
+send_wrapper = "0.6"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+
+[lints]
+workspace = true

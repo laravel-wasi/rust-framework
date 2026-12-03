@@ -17,10 +17,14 @@ name = "laravel"
 doc = false
 
 [features]
+runtime-native = ["laravel_rt/runtime-native"]
+runtime-wasi = ["laravel_rt/runtime-wasi"]
+runtime-workers = ["laravel_rt/runtime-workers"]
 database = ["dep:sqlx"]
 database-mysql = ["database", "sqlx/mysql"]
 database-postgres = ["database", "sqlx/postgres"]
 database-sqlite = ["database", "sqlx/sqlite"]
+database-wasi = ["database"]
 inertia = []
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
 
@@ -49,12 +53,12 @@ indexmap.workspace = true
 inventory.workspace = true
 jiff.workspace = true
 log.workspace = true
+laravel_rt.workspace = true
 laravel-rust-macros.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 pluralizer.workspace = true
 regex.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -70,20 +74,37 @@ uuid.workspace = true
 zeroize.workspace = true
 bcrypt.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rustls.workspace = true
+tokio = { workspace = true, features = ["fs", "net", "process", "rt-multi-thread", "signal"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
+rustls.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+# Cloudflare Workers: random bytes come from JavaScript, and there is no TLS stack to configure, because outbound
+# connections go through `fetch`. `ulid` still pulls `getrandom` 0.3, which also needs
+# `--cfg getrandom_backend="wasm_js"` in `RUSTFLAGS`.
+[target.'cfg(all(target_arch = "wasm32", not(target_os = "wasi")))'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+
 [dev-dependencies]
-# The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them
-# against the facade.
-laravel_facade = { package = "laravel-rust", path = "../..", features = ["database-sqlite", "database-postgres", "database-mysql", "redis", "s3", "sqs", "ses", "opentelemetry"] }
 async-trait.workspace = true
-axum = { workspace = true, features = ["multipart"] }
 hex.workspace = true
 hmac.workspace = true
-opentelemetry_sdk = { workspace = true, features = ["testing"] }
 rstest.workspace = true
 serde_urlencoded.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them
+# against the facade. The facade does not build for WebAssembly yet, so the unit tests there go without it.
+laravel_facade = { package = "laravel-rust", path = "../..", features = ["database-sqlite", "database-postgres", "database-mysql", "redis", "s3", "sqs", "ses", "opentelemetry"] }
+axum = { workspace = true, features = ["multipart"] }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
