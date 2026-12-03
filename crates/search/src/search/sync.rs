@@ -250,9 +250,11 @@ impl __Registration {
         (self.index_of)()
     }
 
-    /// Every searchable model.
+    /// Every searchable model, by its index's name: the order they register in differs per target.
     pub(crate) fn all() -> impl Iterator<Item = &'static Self> {
-        inventory::iter::<Self>.into_iter()
+        let mut registrations: Vec<&'static Self> = inventory::iter::<Self>.into_iter().collect();
+        registrations.sort_unstable_by_key(|registration| registration.index);
+        registrations.into_iter()
     }
 }
 
@@ -262,7 +264,7 @@ fn name<M: Model>() -> &'static str {
 
 /// Sync every searchable model's writes, as the search service provider does.
 pub fn listen(events: &mut Dispatcher) {
-    for registration in inventory::iter::<__Registration> {
+    for registration in __Registration::all() {
         (registration.listen)(events);
     }
 }

@@ -447,6 +447,8 @@ pub fn duplicate_names<'a>(
     }
 
     let mut duplicates: Vec<_> = named.into_iter().filter(|(_, types)| types.len() > 1).collect();
+    // The types arrive in registration order, which differs per target.
+    duplicates.iter_mut().for_each(|(_, types)| types.sort_unstable());
     duplicates.sort_unstable();
     match duplicates.first() {
         None => Ok(()),
