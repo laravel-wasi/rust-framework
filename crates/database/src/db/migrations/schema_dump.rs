@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Stdio;
 
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::io::AsyncWriteExt as _;
 
 use crate::Result;
@@ -472,6 +474,17 @@ impl Client {
         }
     }
 
+    // A WebAssembly guest can't start a process.
+    #[cfg(target_arch = "wasm32")]
+    #[expect(clippy::unused_async, reason = "the same signature as where the client runs")]
+    async fn run_with(&self, program: &'static str, _: &[&str], _: Option<&[u8]>) -> Result<Vec<u8>, Failure> {
+        let _ = (&self.connect, &self.env);
+        Err(Failure::Error(crate::error::fail(format!(
+            "schema dumps run `{program}`, which WebAssembly can't: dump or load the schema from a native build"
+        ))))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     async fn run_with(
         &self,
         program: &'static str,
@@ -524,6 +537,7 @@ impl Client {
 
 enum Failure {
     /// The client ran and failed, with what it wrote to standard error.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "no client runs on WebAssembly"))]
     Rejected(String),
     Error(crate::Error),
 }
@@ -533,6 +547,7 @@ fn failed(program: &str, stderr: &str) -> crate::Error {
 }
 
 /// The client a program belongs to, and a package that installs it.
+#[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "no client runs on WebAssembly"))]
 fn package(program: &str) -> (&'static str, &'static str) {
     match program {
         "pg_dump" | "psql" | "pg_restore" => ("PostgreSQL's client", "postgresql-client"),

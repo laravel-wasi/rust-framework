@@ -124,12 +124,27 @@ async fn verify_email(verification: EmailVerification<User>) -> laravel::Result<
     Ok(format!("Verified {}", user.has_verified_email()))
 }
 
+/// SQLite in memory. On WebAssembly, where SQLite's driver has no thread to run on, an emptied schema of the
+/// PostgreSQL database that `LARAVEL_TEST_POSTGRES_URL` names.
+fn connection() -> ConnectionConfig {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut connection = ConnectionConfig::new("sqlite::memory:");
+    #[cfg(target_arch = "wasm32")]
+    let mut connection = ConnectionConfig::new(
+        std::env::var("LARAVEL_TEST_POSTGRES_URL").expect("LARAVEL_TEST_POSTGRES_URL names a database"),
+    )
+    .initialize("DROP SCHEMA IF EXISTS model_users CASCADE")
+    .initialize("CREATE SCHEMA model_users")
+    .initialize("SET search_path TO model_users");
+    connection.max_connections = 1;
+    connection
+}
+
 fn app() -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_config(|config, _| {
-            let mut connection = ConnectionConfig::new("sqlite::memory:");
-            connection.max_connections = 1;
+            let connection = connection();
             config.database.default = "app".into();
             config.database.add_connection("app", connection);
         })
@@ -377,8 +392,7 @@ async fn the_field_marked_username_finds_users_by_its_column() -> laravel::Resul
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_config(|config, _| {
-            let mut connection = ConnectionConfig::new("sqlite::memory:");
-            connection.max_connections = 1;
+            let connection = connection();
             config.database.default = "app".into();
             config.database.add_connection("app", connection);
         })
@@ -467,8 +481,7 @@ async fn remember_tokens_stored_with_update_log_users_back_in() -> laravel::Resu
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_config(|config, _| {
-            let mut connection = ConnectionConfig::new("sqlite::memory:");
-            connection.max_connections = 1;
+            let connection = connection();
             config.database.default = "app".into();
             config.database.add_connection("app", connection);
         })
@@ -564,8 +577,7 @@ async fn unique_skips_the_users_row_by_the_models_key_column() -> laravel::Resul
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_config(|config, _| {
-            let mut connection = ConnectionConfig::new("sqlite::memory:");
-            connection.max_connections = 1;
+            let connection = connection();
             config.database.default = "app".into();
             config.database.add_connection("app", connection);
         })

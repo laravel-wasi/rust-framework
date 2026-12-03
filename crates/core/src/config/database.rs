@@ -299,11 +299,22 @@ impl ConnectionConfig {
         Self {
             source,
             init_sql: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             max_connections: 10,
+            // A WebAssembly instance serves one request at a time, and may be dropped after any of them: a pool
+            // there holds few connections, and has no background task closing the idle ones.
+            #[cfg(target_arch = "wasm32")]
+            max_connections: 2,
             time_precision: 6,
             acquire_timeout: ExactDuration::new(Duration::from_secs(30)),
+            #[cfg(not(target_arch = "wasm32"))]
             idle_timeout: Some(ExactDuration::new(Duration::from_secs(600))),
+            #[cfg(target_arch = "wasm32")]
+            idle_timeout: None,
+            #[cfg(not(target_arch = "wasm32"))]
             max_lifetime: Some(ExactDuration::new(Duration::from_mins(30))),
+            #[cfg(target_arch = "wasm32")]
+            max_lifetime: None,
             write: None,
             read: None,
             sticky: false,

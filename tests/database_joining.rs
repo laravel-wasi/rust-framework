@@ -432,7 +432,11 @@ async fn work_beside_a_nested_transactions_closure_fails_instead_of_rolling_back
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    tokio::test(flavor = "multi_thread", worker_threads = 2)
+)]
+#[cfg_attr(target_arch = "wasm32", tokio::test)]
 async fn a_canceled_query_discards_the_transaction_it_joined() -> laravel::Result<()> {
     let directory = TempDir::new("database-joining-canceled");
     let file = directory.join("app.sqlite");
@@ -597,7 +601,11 @@ async fn a_sqlite_write_after_another_connection_committed_says_to_retry() -> la
     .await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    tokio::test(flavor = "multi_thread", worker_threads = 2)
+)]
+#[cfg_attr(target_arch = "wasm32", tokio::test)]
 async fn a_dropped_savepoint_leaves_the_outer_transaction_usable() -> laravel::Result<()> {
     let directory = TempDir::new("database-joining-dropped-savepoint");
     let file = directory.join("app.sqlite");
@@ -630,7 +638,11 @@ async fn a_dropped_savepoint_leaves_the_outer_transaction_usable() -> laravel::R
     .await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    tokio::test(flavor = "multi_thread", worker_threads = 2)
+)]
+#[cfg_attr(target_arch = "wasm32", tokio::test)]
 async fn after_commit_work_runs_exactly_when_a_canceled_transaction_committed() -> laravel::Result<()> {
     let directory = TempDir::new("database-joining-canceled-commit");
     let file = directory.join("app.sqlite");
@@ -688,7 +700,11 @@ async fn after_commit_work_runs_exactly_when_a_canceled_transaction_committed() 
     .await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    tokio::test(flavor = "multi_thread", worker_threads = 2)
+)]
+#[cfg_attr(target_arch = "wasm32", tokio::test)]
 async fn a_lock_waits_for_the_commit_its_dropped_callback_began() -> laravel::Result<()> {
     use laravel::time::ToSpan;
 
@@ -889,7 +905,11 @@ async fn savepoint_recovery_contract() -> laravel::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    tokio::test(flavor = "multi_thread", worker_threads = 2)
+)]
+#[cfg_attr(target_arch = "wasm32", tokio::test)]
 async fn sqlite_cursor_callbacks_and_savepoints_join_the_transaction() -> laravel::Result<()> {
     let app = application(sqlite());
     app.scope(cursor_contract).await?;
@@ -897,7 +917,11 @@ async fn sqlite_cursor_callbacks_and_savepoints_join_the_transaction() -> larave
 }
 
 #[cfg(feature = "database-postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    tokio::test(flavor = "multi_thread", worker_threads = 2)
+)]
+#[cfg_attr(target_arch = "wasm32", tokio::test)]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_cursor_callbacks_and_savepoints_join_the_transaction() -> laravel::Result<()> {
     let app = application(ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?));
@@ -906,7 +930,11 @@ async fn postgres_cursor_callbacks_and_savepoints_join_the_transaction() -> lara
 }
 
 #[cfg(feature = "database-mysql")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    tokio::test(flavor = "multi_thread", worker_threads = 2)
+)]
+#[cfg_attr(target_arch = "wasm32", tokio::test)]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn mysql_cursor_callbacks_and_savepoints_join_the_transaction() -> laravel::Result<()> {
     let app = application(ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?));
