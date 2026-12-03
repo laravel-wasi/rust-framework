@@ -66,6 +66,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `tests/model_users.rs`, `tests/database_joining.rs` | On WebAssembly the tests of users in a model use PostgreSQL, and the joining tests ask for no second thread |
 | `.gitignore` | A vendored crate's own lockfile and build directory |
 | `Cargo.lock` | Regenerated for the above |
+| `src/foundation/mod.rs`, `src/entry.rs` | `mod bridge` on WebAssembly; its config section is discovered from the framework's own crate; the entry's router has the console bridge mounted on it |
 
 ## New files
 
@@ -85,6 +86,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `vendor/vite` | `laravel-vite-rust` 0.1.1 as published, plus `Vite::embed_manifest` and its test: a build manifest compiled into the binary, used when none is on disk. To send upstream, to `laravel/vite-rust` |
 | `src/foundation/appender.rs` | `tracing-appender` for WebAssembly: lines are written as they are logged, and rotating files are refused |
 | `crates/console/src/console/plain.rs` | The table styling calls for WebAssembly, where there is no terminal to style for |
+| `src/foundation/bridge.rs` | The console bridge: `POST /__laravel/console` runs a command in the guest for a signed request, as laravel-wasi's `docs/contracts.md` specifies |
 | `crates/core/tests/` | The discovery suite, run natively, under Wasmtime, Spin and workerd |
 | `DOORS.md` | This file |
 

@@ -78,6 +78,9 @@ pub mod guest {
             .boot()
             .await
             .map_err(|error| format!("{:#}", error.for_boot("the application failed to boot")))?;
-        Ok(application.into_router())
+        Ok(crate::foundation::bridge::mount(
+            &application,
+            application.clone().into_router(),
+        ))
     }
 }

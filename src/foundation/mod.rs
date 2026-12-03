@@ -13,6 +13,8 @@
 #[cfg(target_arch = "wasm32")]
 mod appender;
 mod boot;
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod bridge;
 mod commands;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod connections;
@@ -1019,6 +1021,9 @@ fn read_config(
         provider.provider.config(&mut config, &env);
     }
     config.discover("app", &env);
+    // The console bridge's section, which a guest reads its signing key from.
+    #[cfg(target_arch = "wasm32")]
+    config.discover(env!("CARGO_CRATE_NAME"), &env);
     for configure in config_files {
         configure(&mut config, &env);
     }
