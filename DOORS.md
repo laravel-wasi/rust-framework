@@ -33,7 +33,10 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `Cargo.toml`, `crates/http/Cargo.toml` | Axum without its default features and `tower-http` without `fs` in the workspace; the HTTP crate adds them back natively and on WASI. `cap-std` and `reqwest` are native-only |
 | `crates/http/src/lib.rs` | `storage` is the real module natively and `storage/wasm.rs` on WebAssembly |
 | `crates/http/src/http/upload.rs`, `crates/http/src/http/middleware/pipeline.rs` | Two lint expectations that only hold natively are scoped to it |
-| `crates/client/Cargo.toml`, `crates/client/src/http/client/error.rs` | No `rustls` on Workers |
+| `crates/http/Cargo.toml`, `crates/http/src/http/{mod.rs,upload.rs}` | `laravel_client` is linked and re-exported everywhere but Workers, and so is the upload-to-attachment conversion |
+| `crates/http/src/{session/store.rs,http/file.rs,http/upload.rs}`, `crates/core/src/rt.rs` | `tokio::fs` calls go through `laravel_core::rt::fs` |
+| `crates/http/src/http/{file.rs,request.rs,middleware/proxies.rs}`, `crates/http/src/routing/table.rs` | `ServeFile`, `ServeDir` and `ConnectInfo` are imported from the stand-ins on Workers |
+| `crates/http/src/{http/sse.rs,view/reload.rs}` | No keep-alive timer on Workers, where Axum's needs Tokio's |
 | `tests/workspace_layout.rs`, `tests/module_layers.rs` | Register `crates/rt` |
 | `Cargo.lock` | Regenerated for the above |
 
@@ -44,6 +47,9 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/rt` | `laravel_rt`, the runtime shim core links on Workers: spawn, timers and clocks over JavaScript there, Tokio elsewhere |
 | `crates/core/src/rt.rs` | The one place core picks its runtime: Tokio natively and on WASI, `laravel_rt` on Workers |
 | `crates/http/src/storage/wasm.rs` | Stands in for `storage` on WebAssembly until disks are backed by the host's blob stores: it only holds the type the error boundary looks for |
+| `crates/rt/src/fs.rs` | `tokio::fs` for Workers over `std::fs`, so every call fails as unsupported |
+| `crates/http/src/http/no_files.rs` | `ServeFile` and `ServeDir` for Workers: no file is ever found |
+| `crates/http/src/http/connect_info.rs` | Axum's `ConnectInfo`, or a type of the same shape on Workers |
 | `crates/core/tests/` | The discovery suite, run natively, under Wasmtime, Spin and workerd |
 | `DOORS.md` | This file |
 

@@ -6,7 +6,11 @@ use crate::http::{IntoResponse, Response};
 use axum::body::Body;
 use http::{HeaderValue, Method, header};
 use tower::ServiceExt;
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 use tower_http::services::ServeFile;
+
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+use super::no_files::ServeFile;
 
 use super::response_headers::PendingHeaders;
 use crate::config::config_of;
@@ -105,7 +109,7 @@ impl File {
 
         let path = config_of(request.extensions()).app.base_path.join(&self.path);
 
-        let is_file = tokio::fs::metadata(&path)
+        let is_file = laravel_core::rt::fs::metadata(&path)
             .await
             .is_ok_and(|metadata| metadata.is_file());
         if !is_file {
@@ -175,7 +179,7 @@ impl http_body::Body for DeleteAfterSend {
                     std::task::Poll::Ready(None) => {
                         let path = std::mem::take(&mut this.path);
                         this.state = DeleteState::Deleting(Box::pin(async move {
-                            warn_unless_deleted(&path, tokio::fs::remove_file(&path).await);
+                            warn_unless_deleted(&path, laravel_core::rt::fs::remove_file(&path).await);
                         }));
                     }
                     other => return other,

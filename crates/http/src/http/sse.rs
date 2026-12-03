@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::context::{Context, Internals};
 use crate::error::{Error, Result};
 use crate::http::{ClientGone, IntoResponse, Response};
-use axum::response::sse::{self, KeepAlive, Sse};
+use axum::response::sse::{self, Sse};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream, Stream, StreamExt};
@@ -215,9 +215,10 @@ impl IntoResponse for EventStream {
             None => events.boxed(),
         };
 
-        let mut response = Sse::new(events)
-            .keep_alive(KeepAlive::new().interval(self.keep_alive))
-            .into_response();
+        let events = Sse::new(events);
+        #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+        let events = events.keep_alive(axum::response::sse::KeepAlive::new().interval(self.keep_alive));
+        let mut response = events.into_response();
         response
             .headers_mut()
             .insert("x-accel-buffering", HeaderValue::from_static("no"));

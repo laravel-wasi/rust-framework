@@ -6,6 +6,7 @@
 
 use std::time::{Duration, SystemTime};
 
+pub use laravel_rt::fs;
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub use laravel_rt::{JoinHandle, sleep, spawn, timeout};
 #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]

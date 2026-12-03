@@ -1,8 +1,7 @@
 use std::convert::Infallible;
 use std::sync::LazyLock;
-use std::time::Duration;
 
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 
@@ -26,9 +25,10 @@ pub fn stream(context: &Context) -> Response {
         .chain(futures_util::stream::pending())
         .take_until(context.shutdown());
 
-    Sse::new(events)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+    let events = Sse::new(events);
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    let events = events.keep_alive(axum::response::sse::KeepAlive::new().interval(std::time::Duration::from_secs(15)));
+    events.into_response()
 }
 
 /// The script for the page's side of reloading, sent with Vite's tags while Vite's dev server

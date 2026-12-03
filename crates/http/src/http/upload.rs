@@ -17,6 +17,7 @@ use super::input;
 use super::middleware::limits;
 use super::request::{BodyKind, is_over_limit};
 use crate::error::{Error, Result};
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 use crate::http::client::Attachment;
 
 /// A file uploaded with a `multipart/form-data` form. You get one as a field of a
@@ -169,7 +170,7 @@ impl UploadedFile {
     ///
     /// Fails when the file can't be read.
     pub async fn bytes(&self) -> std::io::Result<Vec<u8>> {
-        tokio::fs::read(&self.0.path).await
+        laravel_core::rt::fs::read(&self.0.path).await
     }
 
     pub(crate) fn same(&self, other: &Self) -> bool {
@@ -346,7 +347,7 @@ async fn store(
         .tempfile()
         .map_err(|error| crate::error::fail(format!("can't store the upload: {error}")))?;
     let (file, path) = temporary.into_parts();
-    let mut file = tokio::fs::File::from_std(file);
+    let mut file = laravel_core::rt::fs::File::from_std(file);
 
     let mut size = 0;
     let mut sniffed = Vec::new();
@@ -491,6 +492,7 @@ impl Peeking {
 ///     Ok("stored")
 /// }
 /// ```
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 impl From<&UploadedFile> for Attachment {
     fn from(file: &UploadedFile) -> Self {
         let attachment = Self::from_path(file.path()).named(file.client_name());

@@ -39,6 +39,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+pub mod fs;
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+pub use tokio::fs;
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 mod workers;
 
 /// A measurement of a monotonically non-decreasing clock.

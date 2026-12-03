@@ -31,7 +31,6 @@ s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-smithy-http-client"]
 laravel_core.workspace = true
 laravel_redis.workspace = true
 laravel_cache.workspace = true
-laravel_client.workspace = true
 anyhow.workspace = true
 async-stream.workspace = true
 aws-config = { workspace = true, optional = true }
@@ -76,6 +75,7 @@ sha1.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 sync_wrapper.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tower.workspace = true
@@ -91,7 +91,6 @@ laravel-vite-rust.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
 tower-http = { workspace = true, features = ["fs"] }
-tempfile.workspace = true
 cap-std.workspace = true
 reqwest.workspace = true
 
@@ -99,7 +98,10 @@ reqwest.workspace = true
 [target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
 axum = { workspace = true, features = ["tokio"] }
 tower-http = { workspace = true, features = ["fs"] }
-tempfile.workspace = true
+
+# The HTTP client is built on reqwest's native API, which Workers lacks; it is exported everywhere else.
+[target.'cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))'.dependencies]
+laravel_client.workspace = true
 
 [dev-dependencies]
 # The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them

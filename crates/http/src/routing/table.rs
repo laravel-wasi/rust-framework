@@ -12,7 +12,11 @@ use http::{Method, StatusCode};
 use indexmap::IndexMap;
 use serde::Serialize;
 use tower::ServiceExt;
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 use tower_http::services::ServeDir;
+
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+use crate::http::no_files::ServeDir;
 
 use super::assets::{Assets, ServeAssets};
 use super::dispatch::DomainParams;

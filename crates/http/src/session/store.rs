@@ -228,7 +228,7 @@ impl SessionStore for FileStore {
     async fn read(&self, id: &str, lifetime: Duration) -> Result<Option<String>> {
         let path = self.directory.join(id);
 
-        let Ok(metadata) = tokio::fs::metadata(&path).await else {
+        let Ok(metadata) = laravel_core::rt::fs::metadata(&path).await else {
             return Ok(None);
         };
         if metadata
@@ -238,7 +238,7 @@ impl SessionStore for FileStore {
             return Ok(None);
         }
 
-        Ok(tokio::fs::read_to_string(path).await.ok())
+        Ok(laravel_core::rt::fs::read_to_string(path).await.ok())
     }
 
     async fn write(
@@ -253,37 +253,37 @@ impl SessionStore for FileStore {
 
         // Only rewrite a session that's still stored, so a request in flight during a logout can't store it again...
         let path = self.directory.join(id);
-        if write == Write::Existing && !tokio::fs::try_exists(&path).await? {
+        if write == Write::Existing && !laravel_core::rt::fs::try_exists(&path).await? {
             return Ok(());
         }
 
-        tokio::fs::create_dir_all(&self.directory).await?;
+        laravel_core::rt::fs::create_dir_all(&self.directory).await?;
 
         // Rename a complete temporary file so concurrent readers never see a partial session...
         // Each write needs its own file so concurrent requests don't overwrite or rename each other's...
         let write = WRITES.fetch_add(1, Ordering::Relaxed);
         let temporary = self.directory.join(format!(".{id}.{}.{write}.tmp", std::process::id()));
 
-        let written = match tokio::fs::write(&temporary, payload).await {
-            Ok(()) => tokio::fs::rename(&temporary, path).await,
+        let written = match laravel_core::rt::fs::write(&temporary, payload).await {
+            Ok(()) => laravel_core::rt::fs::rename(&temporary, path).await,
             Err(error) => Err(error),
         };
         if written.is_err() {
-            let _ = tokio::fs::remove_file(&temporary).await;
+            let _ = laravel_core::rt::fs::remove_file(&temporary).await;
         }
 
         Ok(written?)
     }
 
     async fn destroy(&self, id: &str) -> Result<()> {
-        match tokio::fs::remove_file(self.directory.join(id)).await {
+        match laravel_core::rt::fs::remove_file(self.directory.join(id)).await {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
         }
     }
 
     async fn collect_garbage(&self, lifetime: Duration) -> Result<()> {
-        let Ok(mut entries) = tokio::fs::read_dir(&self.directory).await else {
+        let Ok(mut entries) = laravel_core::rt::fs::read_dir(&self.directory).await else {
             return Ok(());
         };
 
@@ -302,7 +302,7 @@ impl SessionStore for FileStore {
                 .is_some_and(|modified| is_expired(modified, lifetime));
 
             if expired {
-                let _ = tokio::fs::remove_file(entry.path()).await;
+                let _ = laravel_core::rt::fs::remove_file(entry.path()).await;
             }
         }
 

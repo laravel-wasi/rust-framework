@@ -3,8 +3,9 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
+use super::connect_info::ConnectInfo;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, FromRequest, OriginalUri};
+use axum::extract::{FromRequest, OriginalUri};
 use bytes::Bytes;
 use http::request::Parts;
 use http::{HeaderMap, Method, StatusCode, Uri, header};
