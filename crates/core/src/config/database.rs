@@ -187,8 +187,9 @@ pub struct ConnectionConfig {
     /// Trusted SQL that runs on every new physical connection. Add it with
     /// [`initialize`](Self::initialize).
     pub init_sql: Vec<sqlx::SqlStr>,
-    /// The most physical connections that each host's pool opens. The default is 10. Use 1 for
-    /// an in-memory SQLite database.
+    /// The most physical connections that each host's pool opens. The default is 10, or 2 on
+    /// WebAssembly, where an instance serves one request at a time. Use 1 for an in-memory SQLite
+    /// database.
     pub max_connections: u32,
     /// The number of fractional digits of seconds that times keep, from 0 for whole seconds to 6
     /// for microseconds. The default is 6. Timestamps, date-times, and times are truncated to this
@@ -198,10 +199,11 @@ pub struct ConnectionConfig {
     /// How long acquiring a connection from each host's pool may take, including opening the
     /// connection. The default is 30 seconds.
     pub acquire_timeout: ExactDuration,
-    /// How long an unused physical connection stays open. The default is 10 minutes.
+    /// How long an unused physical connection stays open. The default is 10 minutes, or no
+    /// limit on WebAssembly.
     pub idle_timeout: Option<ExactDuration>,
     /// How long the pool uses a physical connection before replacing it. The default is 30
-    /// minutes.
+    /// minutes, or no limit on WebAssembly.
     pub max_lifetime: Option<ExactDuration>,
     /// Where writes go instead of the connection's source.
     pub write: Option<Endpoint>,
