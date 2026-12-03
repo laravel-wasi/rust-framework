@@ -656,7 +656,7 @@ fn lazy_pools<DB: Backend>(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mo
                         let statements = Arc::clone(&statements);
                         Box::pin(async move { DB::initialize(connection, &statements).await })
                     }),
-                Mode::Test { pinned, .. } => test_pool(config, statements, *pinned),
+                Mode::Test { database, pinned } => test_pool(config, statements, *pinned, database.is_some()),
             };
             let parking = matches!(mode, Mode::Configured).then(|| Parking::new(config.max_connections));
             Ok(Host {
@@ -688,8 +688,16 @@ const ROLL_BACK: &[SqlStr] = &[
 /// an insert that violates a unique index, would break every later query in the test. On
 /// PostgreSQL, a pinned connection runs each checkout in a savepoint, which keeps a failure to the
 /// checkout, as it would be outside tests.
-fn test_pool<DB: Backend>(config: &ConnectionConfig, statements: Arc<Vec<SqlStr>>, pinned: bool) -> PoolOptions<DB> {
+fn test_pool<DB: Backend>(
+    config: &ConnectionConfig,
+    statements: Arc<Vec<SqlStr>>,
+    pinned: bool,
+    slot: bool,
+) -> PoolOptions<DB> {
     let savepoint = pinned && matches!(DB::DRIVER, Driver::Postgres);
+    // A slot's previous SQLite connection can still be closing. Wait for the writer at BEGIN:
+    // SQLite can't wait when the claim upgrades a read transaction to a write transaction.
+    let begin = (slot && matches!(DB::DRIVER, Driver::Sqlite)).then(|| SqlStr::from_static("BEGIN IMMEDIATE"));
     let pool = PoolOptions::<DB>::new()
         .max_connections(1)
         .acquire_timeout((*config.acquire_timeout).min(TEST_ACQUIRE_TIMEOUT))
@@ -697,10 +705,11 @@ fn test_pool<DB: Backend>(config: &ConnectionConfig, statements: Arc<Vec<SqlStr>
         .max_lifetime(None)
         .after_connect(move |connection, _| {
             let statements = Arc::clone(&statements);
+            let begin = begin.clone();
             Box::pin(async move {
                 DB::initialize(connection, &statements).await?;
                 if pinned {
-                    DB::TransactionManager::begin(connection, None).await?;
+                    DB::TransactionManager::begin(connection, begin).await?;
                 }
                 // A new connection goes straight to its first checkout, without `before_acquire`.
                 if savepoint {

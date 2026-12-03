@@ -31,7 +31,7 @@ pub(super) enum Control {
 const DRAIN: Duration = Duration::from_millis(100);
 
 pub(super) async fn drive(
-    child: Child,
+    mut child: ProcessGroup,
     invocation: Invocation,
     mut sink: Sink,
     mut controls: Option<mpsc::UnboundedReceiver<Control>>,
@@ -44,7 +44,6 @@ pub(super) async fn drive(
         input,
         ..
     } = invocation;
-    let mut child = ProcessGroup(child);
     let started = Instant::now();
     let deadline = timeout.and_then(|timeout| started.checked_add(timeout));
     let mut idle_deadline = idle_timeout.and_then(|timeout| started.checked_add(timeout));
@@ -174,7 +173,7 @@ async fn receive(controls: &mut Option<mpsc::UnboundedReceiver<Control>>) -> Opt
 ///
 /// Dropping it while the process runs kills the whole group. Once the process has exited and
 /// been reaped, programs it left running in the background are left alone.
-struct ProcessGroup(Child);
+pub(super) struct ProcessGroup(pub(super) Child);
 
 impl ProcessGroup {
     fn kill(&mut self) {

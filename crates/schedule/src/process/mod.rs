@@ -28,7 +28,7 @@ use crate::Result;
 use crate::context::{Context, Internals};
 use crate::error::ErrorInternals as _;
 use crate::time::ExactDuration;
-use driver::Sink;
+use driver::{ProcessGroup, Sink};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -367,7 +367,7 @@ impl Process {
         }
 
         let child = spawn(&invocation)?;
-        let id = child.id();
+        let id = child.0.id();
 
         let command = invocation.command.clone();
         let (controls, control_receiver) = mpsc::unbounded_channel();
@@ -545,7 +545,7 @@ pub enum OutputKind {
     Stderr,
 }
 
-fn spawn(invocation: &Invocation) -> Result<laravel_core::rt::process::Child> {
+fn spawn(invocation: &Invocation) -> Result<ProcessGroup> {
     if invocation.program.is_empty() {
         return Err(crate::error::fail("a process needs a program to run"));
     }
@@ -580,7 +580,10 @@ fn spawn(invocation: &Invocation) -> Result<laravel_core::rt::process::Child> {
         };
     }
 
-    command.spawn().map_err(|error| failed_to_start(invocation, error))
+    command
+        .spawn()
+        .map(ProcessGroup)
+        .map_err(|error| failed_to_start(invocation, error))
 }
 
 /// The system's shell and the flag that runs a script with it.

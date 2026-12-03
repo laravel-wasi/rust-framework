@@ -122,6 +122,39 @@ fn a_test_frees_its_database_while_other_tests_start_processes() -> laravel::Res
 }
 
 #[test]
+fn a_sqlite_slot_can_be_claimed_while_its_previous_writer_closes() -> laravel::Result<()> {
+    use laravel::db::sqlx::{Connection as _, SqliteConnection, raw_sql};
+
+    let root = TempDir::new("refresh-closing");
+    let url = sqlite(&root);
+    test(async || {
+        let app = application(&url, users());
+        app.boot().await?;
+        app.resolve::<DatabaseManager>().await.shutdown().await;
+        Ok(())
+    })?;
+
+    test(async || {
+        let path = root.join("database_unit_1.sqlite");
+        let mut previous = SqliteConnection::connect(&format!("sqlite://{}", path.display())).await?;
+        raw_sql("BEGIN IMMEDIATE; DELETE FROM refreshed_database")
+            .execute(&mut previous)
+            .await?;
+
+        let app = application(&url, users());
+        let mut boot = std::pin::pin!(app.boot());
+        tokio::select! {
+            result = &mut boot => panic!("the slot should wait for the previous writer, got {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        previous.close().await?;
+        boot.await?;
+        assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn tests_that_run_at_the_same_time_get_databases_of_their_own() -> laravel::Result<()> {
     let root = TempDir::new("refresh-concurrent");
     let url = sqlite(&root);

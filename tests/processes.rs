@@ -473,6 +473,35 @@ async fn timeouts_drops_and_stops_end_everything_the_process_started() {
     assert!(!root.join("stopped").exists());
 }
 
+#[tokio::test]
+async fn dropping_before_the_driver_is_polled_kills_the_process_group() {
+    let root = TempDir::new("process-unpolled");
+    let app = app(&root);
+
+    app.scope(async || {
+        let child = Process::shell(
+            "(touch ready; while [ ! -f proceed ] && [ -d \"$PWD\" ]; do sleep 0.01; done; touch escaped) & wait",
+        )
+        .start()
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !root.join("ready").exists() {
+            assert!(Instant::now() < deadline, "the shell should start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(child);
+        tokio::task::yield_now().await;
+        std::fs::write(root.join("proceed"), []).unwrap();
+    })
+    .await;
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), appears(&root.join("escaped")))
+            .await
+            .is_err()
+    );
+}
+
 async fn appears(path: &Path) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !path.exists() {
