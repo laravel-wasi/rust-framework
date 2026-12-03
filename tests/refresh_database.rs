@@ -88,6 +88,39 @@ fn tests_that_run_one_after_another_reuse_one_migrated_database() -> laravel::Re
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn a_test_frees_its_database_while_other_tests_start_processes() -> laravel::Result<()> {
+    let root = TempDir::new("refresh-spawning");
+    let url = sqlite(&root);
+    let stop = Arc::new(AtomicBool::new(false));
+    // A process holds a copy of every open file from its fork to its exec.
+    let spawners = Vec::from_iter((0..4).map(|_| {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = std::process::Command::new("true").status();
+            }
+        })
+    }));
+
+    let result = (0..50).try_for_each(|_| {
+        test(async || {
+            let app = application(&url, users());
+            assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
+            Ok(())
+        })
+    });
+    stop.store(true, Ordering::Relaxed);
+    for spawner in spawners {
+        spawner.join().expect("the spawner shouldn't panic");
+    }
+    result?;
+
+    assert_eq!(files(&root), ["database_unit_1.sqlite"]);
+    Ok(())
+}
+
 #[test]
 fn tests_that_run_at_the_same_time_get_databases_of_their_own() -> laravel::Result<()> {
     let root = TempDir::new("refresh-concurrent");

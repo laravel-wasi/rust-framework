@@ -282,7 +282,15 @@ async fn rebuild(
 /// A database that one test uses at a time, held by a lock on a file in the temporary directory.
 struct Slot {
     source: Arc<Source>,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Slot {
+    /// Closing the file isn't enough: a process another test is spawning holds a copy of the file
+    /// between its fork and its exec, which keeps the lock, so the next test would skip this slot.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Slot {
@@ -310,7 +318,7 @@ impl Slot {
                 Ok(()) => {
                     return Ok(Some(Self {
                         source: Arc::new(database.slot(&suffix)),
-                        _lock: file,
+                        lock: file,
                     }));
                 }
                 Err(TryLockError::WouldBlock) => {}
