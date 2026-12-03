@@ -21,6 +21,7 @@ impl ServiceProvider for ConsoleServiceProvider {
         app.instance(super::Inspiring::default());
 
         let commands = app.commands();
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         commands.add::<Serve>();
         commands.add::<RouteList>();
         commands.add::<KeyGenerate>();
@@ -38,6 +39,7 @@ impl ServiceProvider for ConsoleServiceProvider {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 /// Serve the application.
 #[derive(clap::Parser)]
 #[command(name = "serve")]
@@ -50,6 +52,7 @@ struct Serve {
     port: Option<u16>,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[crate::console::command(long_running)]
 impl Serve {
     async fn handle(self, app: &Application, console: &mut Console) -> crate::Result<u8> {

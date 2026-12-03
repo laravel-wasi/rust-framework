@@ -46,6 +46,14 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `Cargo.toml`, `crates/console/Cargo.toml`, `crates/console/src/console/{mod.rs,output.rs,signals.rs,theme.rs}`, `crates/workflow/src/workflow/commands.rs`, `src/{db,foundation}/commands.rs` | `comfy-table`'s `tty` feature, which pulls in crossterm, is native-only; on WebAssembly the table styling calls resolve to `console/plain.rs` |
 | `tests/support/mod.rs`, `tests/{web.rs,views.rs}` | The temporary directory and the process id come from two helpers that don't panic on WASI |
 | `tests/{suite_http.rs,authentication.rs,views.rs}` | The storage tests, and three tests that start a second or multi-thread runtime, are native-only |
+| `Cargo.toml`, `src/lib.rs`, `tests/{workspace_layout.rs,module_layers.rs}` | Link `laravel-workers-entry` on Workers, where `rustls` is not linked, and register `crates/workers` |
+| `src/foundation/{console.rs,mod.rs,commands.rs}` | `run`, `serve` and the `serve` command, which need `axum::serve` and a listener, are native and WASI only |
+| `crates/client/Cargo.toml`, `crates/client/src/http/{client.rs,client/*.rs}` | `reqwest` and `rustls` are not linked on Workers, where the client names `transport.rs` as `reqwest` |
+| `crates/http/Cargo.toml`, `crates/http/src/http/{mod.rs,upload.rs,connect_info.rs}`, `src/testing/request.rs` | `laravel_client` is linked on Workers too, which undoes the gate above; `connect_info` is public and hidden, for the entry |
+| `crates/core/src/rt.rs`, `crates/queue/src/queue/{commands.rs,worker.rs}`, `crates/schedule/src/process/{mod.rs,running.rs}` | `JoinHandle` and `JoinError` are named through `laravel_core::rt` |
+| `crates/schedule/src/schedule/{mod.rs,task.rs}`, `crates/notifications/src/mail/attachment.rs` | More `tokio::fs` calls go through `laravel_core::rt::fs` |
+| `crates/core/src/rt.rs`, `src/foundation/kernel.rs`, `crates/http/src/{view/mod.rs,http/request_id.rs}`, `crates/cache/src/cache/{repository.rs,lock.rs}` | The clocks that time a request, a render and a cache call come from `laravel_core::rt`: `std`'s panic on Workers |
+| `crates/http/src/http/{streamed.rs,middleware/limits.rs}`, `crates/cache/src/{cache/lock.rs,rate_limit.rs}` | A stream's producer, the request timeout and two waits use `laravel_core::rt`'s `spawn` and `sleep`, not Tokio's |
 | `Cargo.lock` | Regenerated for the above |
 
 ## New files
@@ -60,7 +68,9 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/http/src/http/no_files.rs` | `ServeFile` and `ServeDir` for WebAssembly: no file is ever found |
 | `crates/http/src/http/connect_info.rs` | Axum's `ConnectInfo`, or a type of the same shape on Workers |
 | `crates/wasi` | `laravel-wasi-entry`, the `wasi:http` entry: it serves an Axum router as a component, with the application on a Tokio runtime and wstd only at the edge |
-| `src/entry.rs` | `laravel::main!`: `fn main` natively, the `wasi:http` export on WASI |
+| `src/entry.rs` | `laravel::main!`: `fn main` natively, the `wasi:http` export on WASI, the `fetch` export on Workers |
+| `crates/workers` | `laravel-workers-entry`, the Workers entry: it serves an Axum router as a `fetch` handler, and has each request wait for the tasks it spawned |
+| `crates/client/src/http/client/transport.rs` | Stands in for `reqwest` on Workers until the client sends through `fetch`: the same names, and every request fails to connect |
 | `src/foundation/appender.rs` | `tracing-appender` for WebAssembly: lines are written as they are logged, and rotating files are refused |
 | `crates/console/src/console/plain.rs` | The table styling calls for WebAssembly, where there is no terminal to style for |
 | `crates/core/tests/` | The discovery suite, run natively, under Wasmtime, Spin and workerd |

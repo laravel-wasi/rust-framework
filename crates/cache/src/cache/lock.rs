@@ -418,7 +418,10 @@ impl Block<'_> {
 
     /// Try to take the lock until the wait runs out, through `guard` when a callback runs holding it.
     async fn wait(self, mut guard: Option<&mut ReleaseOnDrop<'_>>) -> Result<()> {
+        #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
         let started = tokio::time::Instant::now();
+        #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+        let started = crate::rt::Instant::now();
 
         loop {
             let taken = match guard.as_deref_mut() {
@@ -439,7 +442,7 @@ impl Block<'_> {
                 ));
             }
 
-            tokio::time::sleep(self.lock.between_attempts).await;
+            crate::rt::sleep(self.lock.between_attempts).await;
         }
     }
 }

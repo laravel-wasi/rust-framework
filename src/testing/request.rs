@@ -616,7 +616,7 @@ impl TestRequest {
 
         request
             .extensions_mut()
-            .insert(axum::extract::ConnectInfo(SocketAddr::new(self.ip, 0)));
+            .insert(crate::http::connect_info::ConnectInfo(SocketAddr::new(self.ip, 0)));
         let reports = RecordReports::default();
         request.extensions_mut().insert(reports.clone());
         let root = RecordRoot::default();

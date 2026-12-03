@@ -1,3 +1,5 @@
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use super::transport as reqwest;
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
@@ -165,6 +167,7 @@ fn connection_kind(error: &reqwest::Error) -> &'static str {
     }
     let mut source: Option<&(dyn StdError + 'static)> = Some(error);
     while let Some(cause) = source {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if cause.is::<rustls::Error>() {
             return "tls";
         }

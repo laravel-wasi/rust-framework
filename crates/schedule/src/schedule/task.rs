@@ -766,9 +766,9 @@ pub(super) fn parse_time(value: &str) -> Result<Time, String> {
     Time::new(hour, minute, 0, 0).map_err(|error| error.to_string())
 }
 
-async fn output_file(path: &Path, mode: OutputMode) -> Result<tokio::fs::File> {
+async fn output_file(path: &Path, mode: OutputMode) -> Result<crate::rt::fs::File> {
     let append = matches!(mode, OutputMode::Append);
-    tokio::fs::OpenOptions::new()
+    crate::rt::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .append(append)

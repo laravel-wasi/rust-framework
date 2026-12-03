@@ -9,8 +9,8 @@ use crate::console::ConsoleInternals as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::rt::JoinHandle;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::Instrument;
 
@@ -210,7 +210,7 @@ fn stops_worker(error: &Error) -> bool {
 
 #[must_use]
 fn write(
-    finished: std::result::Result<Result<Processed>, tokio::task::JoinError>,
+    finished: std::result::Result<Result<Processed>, crate::rt::JoinError>,
     console: &mut Console,
 ) -> Option<Error> {
     match finished.map_err(Error::from).and_then(|processed| processed) {

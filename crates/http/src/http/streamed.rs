@@ -193,8 +193,8 @@ pub(super) async fn produce_failed(produced: impl Future<Output = Result<()>>) -
 pub(super) fn spawn_producer(producer: BoxFuture<'static, ()>) {
     let producer = producer.instrument(tracing::Span::current());
     match Context::current() {
-        Some(context) => tokio::spawn(context.scope(producer)),
-        None => tokio::spawn(producer),
+        Some(context) => crate::rt::spawn(context.scope(producer)),
+        None => crate::rt::spawn(producer),
     };
 }
 

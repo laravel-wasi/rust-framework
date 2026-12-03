@@ -173,7 +173,6 @@ opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 percent-encoding.workspace = true
 regex.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true
@@ -193,6 +192,10 @@ ulid.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+# `ring` has no build for Workers, where TLS belongs to `fetch`.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+rustls.workspace = true
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["fs", "net", "process", "rt-multi-thread", "signal"] }
 tracing-appender.workspace = true
@@ -201,6 +204,9 @@ tracing-appender.workspace = true
 tokio = { workspace = true, features = ["net"] }
 axum = { workspace = true, features = ["http1", "tokio"] }
 laravel_wasi_entry.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+laravel_workers_entry.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 signal-hook.workspace = true
@@ -260,6 +266,7 @@ laravel_console = { package = "laravel-rust-console", path = "crates/console", v
 laravel_core = { package = "laravel-rust-core", path = "crates/core", version = "=0.1.5", default-features = false }
 laravel_rt = { package = "laravel-wasi-rt", path = "crates/rt", version = "=0.1.5", default-features = false }
 laravel_wasi_entry = { package = "laravel-wasi-entry", path = "crates/wasi", version = "=0.1.5" }
+laravel_workers_entry = { package = "laravel-workers-entry", path = "crates/workers", version = "=0.1.5" }
 laravel-rust-macro-support = { path = "macros/support", version = "=0.1.5" }
 laravel-rust-macros = { path = "macros/core", version = "=0.1.5" }
 laravel-rust-database-macros = { path = "macros/database", version = "=0.1.5" }

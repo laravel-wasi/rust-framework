@@ -1,11 +1,12 @@
 //! The Cloudflare Workers backend: JavaScript timers, the JavaScript clock, and the isolate's
 //! own task queue. Tokio's runtime and `std::time::Instant` both panic there.
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use futures_channel::oneshot;
@@ -113,17 +114,104 @@ where
     let (abort, registration) = AbortHandle::new_pair();
     let finished = Arc::new(AtomicBool::new(false));
     let done = Arc::clone(&finished);
-    wasm_bindgen_futures::spawn_local(async move {
+    let running = Running::start();
+    let scope = running.0.clone();
+    let task = async move {
+        let _running = running;
         let result = Abortable::new(future, registration).await;
         done.store(true, Ordering::SeqCst);
         if let Ok(value) = result {
             let _ = send.send(value);
         }
+    };
+    // A task spawns its own tasks into the scope it was spawned in.
+    wasm_bindgen_futures::spawn_local(Scoped {
+        scope,
+        future: Box::pin(task),
     });
     Task {
         output,
         abort,
         finished,
+    }
+}
+
+thread_local! {
+    /// The scope of the future being polled, which a task spawned now belongs to.
+    static CURRENT: RefCell<Option<Arc<Scope>>> = const { RefCell::new(None) };
+}
+
+/// The tasks spawned while one request was handled, and by those tasks in turn.
+#[derive(Debug, Default)]
+pub(crate) struct Scope {
+    running: AtomicUsize,
+    idle: Mutex<Vec<Waker>>,
+}
+
+/// Counts a spawned task as running in its scope until it is dropped, finished or not.
+struct Running(Option<Arc<Scope>>);
+
+impl Running {
+    fn start() -> Self {
+        let scope = CURRENT.with(|current| current.borrow().clone());
+        if let Some(scope) = &scope {
+            scope.running.fetch_add(1, Ordering::SeqCst);
+        }
+        Self(scope)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some(scope) = &self.0 else { return };
+        if scope.running.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let wakers = std::mem::take(&mut *scope.idle.lock().unwrap_or_else(PoisonError::into_inner));
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+    }
+}
+
+/// Polls a future with a scope as the current one.
+pub(crate) struct Scoped<F> {
+    scope: Option<Arc<Scope>>,
+    future: Pin<Box<F>>,
+}
+
+impl<F> Scoped<F> {
+    pub(crate) fn new(scope: Arc<Scope>, future: F) -> Self {
+        Self {
+            scope: Some(scope),
+            future: Box::pin(future),
+        }
+    }
+}
+
+impl<F: Future> Future for Scoped<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let outer = CURRENT.with(|current| current.replace(self.scope.clone()));
+        let polled = self.future.as_mut().poll(cx);
+        CURRENT.with(|current| current.replace(outer));
+        polled
+    }
+}
+
+/// Resolves once no task of a scope is running.
+pub(crate) struct Idle(pub(crate) Arc<Scope>);
+
+impl Future for Idle {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut idle = self.0.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.0.running.load(Ordering::SeqCst) == 0 {
+            return Poll::Ready(());
+        }
+        idle.push(cx.waker().clone());
+        Poll::Pending
     }
 }
 

@@ -371,7 +371,7 @@ impl TaskOutput {
     ///
     /// Returns an error if the output file can't be read.
     pub async fn text(&self) -> Result<String> {
-        let bytes = tokio::fs::read(&self.path).await?;
+        let bytes = crate::rt::fs::read(&self.path).await?;
 
         Ok(String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
     }
@@ -382,7 +382,7 @@ impl TaskOutput {
     ///
     /// Returns an error if the output file can't be read.
     pub async fn bytes(&self) -> Result<Vec<u8>> {
-        Ok(tokio::fs::read(&self.path).await?)
+        Ok(crate::rt::fs::read(&self.path).await?)
     }
 
     /// Open the output file and return a stream of byte chunks.
@@ -395,7 +395,7 @@ impl TaskOutput {
     /// Returns an error if the output file can't be opened. The stream yields an `io::Error` if a
     /// read fails partway through the file.
     pub async fn stream(&self) -> Result<Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>> {
-        let file = tokio::fs::File::open(&self.path).await?;
+        let file = crate::rt::fs::File::open(&self.path).await?;
 
         Ok(Box::pin(futures_util::stream::try_unfold(
             (file, vec![0_u8; 64 * 1024]),

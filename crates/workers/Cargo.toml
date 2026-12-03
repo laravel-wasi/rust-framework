@@ -1,0 +1,25 @@
+[package]
+name = "laravel-workers-entry"
+description = "The Cloudflare Workers entry of laravel-wasi: serves an Axum router as a Worker's `fetch` handler."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+[lib]
+name = "laravel_workers_entry"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+axum.workspace = true
+http.workspace = true
+laravel_rt.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tower.workspace = true
+worker = { version = "0.9", features = ["http"] }
+
+[lints]
+workspace = true

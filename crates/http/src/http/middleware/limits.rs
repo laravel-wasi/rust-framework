@@ -346,7 +346,7 @@ pub struct EnforceService<S> {
 pub struct EnforceFuture<F> {
     fut: F,
     after: Option<Duration>,
-    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    sleep: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
 }
 
 impl<F> fmt::Debug for EnforceFuture<F> {
@@ -368,7 +368,7 @@ where
             std::task::Poll::Ready(response) => std::task::Poll::Ready(response),
             std::task::Poll::Pending => {
                 if let Some(after) = this.after {
-                    let sleep = this.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(after)));
+                    let sleep = this.sleep.get_or_insert_with(|| Box::pin(crate::rt::sleep(after)) as _);
                     if sleep.as_mut().poll(cx).is_ready() {
                         return std::task::Poll::Ready(Ok(Error::new(503, TimedOut { after }).into_response()));
                     }

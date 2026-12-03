@@ -1,3 +1,5 @@
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use super::transport as reqwest;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 

@@ -1,6 +1,7 @@
 //! The items behind `laravel::http`. The `laravel-rust` package re-exports them and documents the module.
 
-mod connect_info;
+#[doc(hidden)]
+pub mod connect_info;
 mod download;
 pub(crate) mod file;
 pub(crate) mod flash;
@@ -22,7 +23,6 @@ mod response;
 #[doc(hidden)]
 pub mod response_headers;
 pub mod sse;
-#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use laravel_client::http::client;
 pub(crate) use laravel_core::http::status;
 mod streamed;

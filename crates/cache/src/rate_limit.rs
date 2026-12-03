@@ -429,7 +429,7 @@ async fn back_off(lost: u32) {
     let _ = getrandom::fill(&mut bytes);
     let longest = 1 << lost.min(6);
 
-    tokio::time::sleep(Duration::from_millis(u64::from_le_bytes(bytes) % longest)).await;
+    crate::rt::sleep(Duration::from_millis(u64::from_le_bytes(bytes) % longest)).await;
 }
 
 /// How long the cache keeps a bucket: until it's full again, when it's no different from a bucket

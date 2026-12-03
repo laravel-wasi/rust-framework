@@ -1,3 +1,5 @@
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use super::transport::{self as reqwest, tokio};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;

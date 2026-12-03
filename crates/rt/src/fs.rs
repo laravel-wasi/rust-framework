@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub use std::fs::Metadata;
 
@@ -120,6 +120,78 @@ impl File {
     #[must_use]
     pub fn from_std(file: std::fs::File) -> Self {
         Self(file)
+    }
+
+    /// See [`tokio::fs::File::open`](https://docs.rs/tokio/latest/tokio/fs/struct.File.html#method.open).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file can't be opened.
+    pub async fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        std::fs::File::open(path).map(Self)
+    }
+
+    /// The file as `std` has it.
+    pub async fn into_std(self) -> std::fs::File {
+        self.0
+    }
+}
+
+impl AsyncRead for File {
+    fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let read = io::Read::read(&mut self.0, buf.initialize_unfilled());
+        Poll::Ready(read.map(|count| buf.advance(count)))
+    }
+}
+
+/// See [`tokio::fs::OpenOptions`](https://docs.rs/tokio/latest/tokio/fs/struct.OpenOptions.html).
+#[derive(Clone, Debug)]
+pub struct OpenOptions(std::fs::OpenOptions);
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpenOptions {
+    /// Options with every flag off.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(std::fs::OpenOptions::new())
+    }
+
+    /// Whether to create the file when it is missing.
+    pub fn create(&mut self, create: bool) -> &mut Self {
+        self.0.create(create);
+        self
+    }
+
+    /// Whether to open for writing.
+    pub fn write(&mut self, write: bool) -> &mut Self {
+        self.0.write(write);
+        self
+    }
+
+    /// Whether writes go to the end of the file.
+    pub fn append(&mut self, append: bool) -> &mut Self {
+        self.0.append(append);
+        self
+    }
+
+    /// Whether to empty the file on opening it.
+    pub fn truncate(&mut self, truncate: bool) -> &mut Self {
+        self.0.truncate(truncate);
+        self
+    }
+
+    /// Opens the file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file can't be opened with these options.
+    pub async fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
+        self.0.open(path).map(File)
     }
 }
 

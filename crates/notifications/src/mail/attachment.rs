@@ -376,7 +376,7 @@ impl fmt::Debug for Attachment {
 
 async fn read_path(path: &std::path::Path, limit: u64) -> Result<Bytes> {
     let path = crate::config().app.base_path.join(path);
-    let size = tokio::fs::metadata(&path)
+    let size = crate::rt::fs::metadata(&path)
         .await
         .map_err(|error| unreadable(&path, error))?
         .len();
@@ -384,7 +384,9 @@ async fn read_path(path: &std::path::Path, limit: u64) -> Result<Bytes> {
         return Err(too_large(&path.display().to_string()));
     }
 
-    let contents = tokio::fs::read(&path).await.map_err(|error| unreadable(&path, error))?;
+    let contents = crate::rt::fs::read(&path)
+        .await
+        .map_err(|error| unreadable(&path, error))?;
     Ok(Bytes::from(contents))
 }
 

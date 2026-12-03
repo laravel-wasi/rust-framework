@@ -239,6 +239,12 @@ impl JoinError {
     pub fn is_panic(&self) -> bool {
         self.panicked
     }
+
+    /// The panic's payload, to resume unwinding with. Only its message is kept, so that is the payload.
+    #[must_use]
+    pub fn into_panic(self) -> Box<dyn std::any::Any + Send + 'static> {
+        Box::new(self.message)
+    }
 }
 
 impl fmt::Display for JoinError {
@@ -412,6 +418,36 @@ pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     #[cfg(target_arch = "wasm32")]
     {
         tokio::runtime::Builder::new_current_thread().enable_all().build()
+    }
+}
+
+/// The tasks [spawned](spawn) while one Cloudflare Workers request is handled, and by those tasks
+/// in turn.
+///
+/// Workers stops a request's work when its response is done, unless the request is told to wait,
+/// and a request may only wait for work of its own. The Workers entry runs each request in a scope
+/// and hands [`idle`](Self::idle) to `waitUntil`, so that detached tasks get to finish, for as long
+/// as Workers lets a request wait.
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+#[derive(Clone, Debug, Default)]
+pub struct TaskScope(std::sync::Arc<workers::Scope>);
+
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+impl TaskScope {
+    /// A scope with no tasks.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Runs `future` so that every task it spawns belongs to this scope.
+    pub fn run<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
+        workers::Scoped::new(std::sync::Arc::clone(&self.0), future)
+    }
+
+    /// Resolves once every task of this scope has finished or been aborted.
+    pub fn idle(&self) -> impl Future<Output = ()> + 'static {
+        workers::Idle(std::sync::Arc::clone(&self.0))
     }
 }
 

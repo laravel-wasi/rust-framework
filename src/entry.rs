@@ -1,4 +1,4 @@
-//! [`main!`](crate::main), and what it expands to on WASI.
+//! [`main!`](crate::main), and what it expands to on WASI and Cloudflare Workers.
 
 /// Defines the program's entry for the target it is built for.
 ///
@@ -15,23 +15,46 @@
 /// `wasmtime serve`, Spin and the laravel-wasi host. The application is built and booted on the
 /// instance's first request and serves every request after it. A failure to start is written to
 /// standard error, and each request is answered with a `500`.
+///
+/// For `wasm32-unknown-unknown` it exports a Cloudflare Worker's `fetch` handler, from a library
+/// built as a `cdylib`. The application is built and booted on the isolate's first request, with
+/// the Worker's variables and secrets as its environment.
 #[macro_export]
 macro_rules! main {
     ($application:expr) => {
-        #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+        #[cfg(not(target_arch = "wasm32"))]
         fn main() -> ::std::process::ExitCode {
             $crate::foundation::ApplicationBuilder::run($application)
         }
 
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         $crate::__wasi::export!($crate::__wasi::router($application));
+
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        $crate::__workers::export!(
+            |variables| $crate::__workers::router($crate::foundation::ApplicationBuilder::with_envs(
+                $application,
+                variables
+            )),
+            $crate::__workers::connect
+        );
     };
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(target_arch = "wasm32")]
 #[doc(hidden)]
-pub mod wasi {
+pub mod guest {
+    #[cfg(target_os = "wasi")]
     pub use laravel_wasi_entry::export;
+    #[cfg(target_os = "unknown")]
+    pub use laravel_workers_entry::export;
+
+    /// The request extension the application reads the client's address from.
+    #[cfg(target_os = "unknown")]
+    #[must_use]
+    pub fn connect(address: std::net::SocketAddr) -> crate::http::connect_info::ConnectInfo<std::net::SocketAddr> {
+        crate::http::connect_info::ConnectInfo(address)
+    }
 
     use crate::error::ErrorInternals as _;
     use crate::foundation::{ApplicationBuilder, LoggingError};

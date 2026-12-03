@@ -97,12 +97,23 @@ pub mod embed;
 mod entry;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 #[doc(hidden)]
-pub use entry::wasi as __wasi;
+pub use entry::guest as __wasi;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[doc(hidden)]
+pub use entry::guest as __workers;
 pub mod errors;
 pub mod event;
 pub mod feature;
+#[cfg_attr(
+    all(target_arch = "wasm32", target_os = "unknown"),
+    allow(dead_code, unused_imports, reason = "only `run` and `serve` use it")
+)]
 pub mod foundation;
 pub mod hash;
+#[cfg_attr(
+    all(target_arch = "wasm32", target_os = "unknown"),
+    allow(dead_code, unused_imports, reason = "only `run` and `serve` use it")
+)]
 pub mod head;
 pub mod http;
 #[cfg(feature = "inertia")]

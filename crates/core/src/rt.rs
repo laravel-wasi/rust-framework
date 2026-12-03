@@ -6,16 +6,21 @@
 
 use std::time::{Duration, SystemTime};
 
+/// The clock that measures how long work took. `std`'s panics on Workers.
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+pub use laravel_rt::Instant;
 pub use laravel_rt::fs;
 pub use laravel_rt::process;
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
-pub use laravel_rt::{JoinHandle, sleep, spawn, timeout};
+pub use laravel_rt::{JoinError, JoinHandle, sleep, spawn, timeout};
 pub use laravel_rt::{process_id, temp_dir};
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+pub use std::time::Instant;
 #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use tokio::{
     runtime::Handle,
     spawn,
-    task::JoinHandle,
+    task::{JoinError, JoinHandle},
     time::{sleep, timeout},
 };
 

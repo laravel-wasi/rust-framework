@@ -59,6 +59,7 @@ const LAYERS: &[(&str, &[&[&str]])] = &[
     ("reverb", &[&["reverb"]]),
     ("rt", &[&["workers"], &["fs"], &["process"]]),
     ("wasi", &[]),
+    ("workers", &[]),
     ("cache", &[&["cache"], &["rate_limit"]]),
     ("client", &[&["http"]]),
     ("console", &[&["console"]]),

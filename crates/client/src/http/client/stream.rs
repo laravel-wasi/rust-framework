@@ -1,3 +1,5 @@
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use super::transport as reqwest;
 use std::fmt;
 use std::future::{self, Future};
 use std::time::Duration;

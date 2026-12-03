@@ -3,10 +3,10 @@ use std::panic::resume_unwind;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 
+use crate::rt::{JoinError, JoinHandle};
 use futures_util::{Stream, StreamExt};
 use jiff::ZonedDateTimeArithmetic;
 use tokio::sync::mpsc;
-use tokio::task::{JoinError, JoinHandle};
 
 use super::driver::Control;
 #[cfg(unix)]

@@ -17,7 +17,6 @@ use super::input;
 use super::middleware::limits;
 use super::request::{BodyKind, is_over_limit};
 use crate::error::{Error, Result};
-#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 use crate::http::client::Attachment;
 
 /// A file uploaded with a `multipart/form-data` form. You get one as a field of a
@@ -492,7 +491,6 @@ impl Peeking {
 ///     Ok("stored")
 /// }
 /// ```
-#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 impl From<&UploadedFile> for Attachment {
     fn from(file: &UploadedFile) -> Self {
         let attachment = Self::from_path(file.path()).named(file.client_name());

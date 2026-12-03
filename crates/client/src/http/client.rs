@@ -46,6 +46,9 @@ mod sending;
 mod service;
 mod stream;
 mod template;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[doc(hidden)]
+pub mod transport;
 
 use http::Method;
 
@@ -71,7 +74,11 @@ pub use self::stream::{ServerSentEvent, StreamedResponse};
 /// `rustls-no-provider`, as in `reqwest = { version = "0.13", default-features = false, features
 /// = ["rustls-no-provider", "socks"] }`. Avoid reqwest's `rustls` feature, which adds the
 /// `aws-lc-rs` provider and its C library.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use reqwest;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[doc(hidden)]
+pub use transport as reqwest;
 
 /// Start a `GET` request.
 ///
