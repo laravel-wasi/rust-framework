@@ -138,6 +138,7 @@ const GRAPH: &[(&str, &[&str])] = &[
             "laravel-rust-http-macros",
             "laravel-rust-macros",
             "laravel-rust-redis",
+            "laravel-vite-rust",
         ],
     ),
     (
@@ -238,6 +239,7 @@ const GRAPH: &[(&str, &[&str])] = &[
             "laravel-rust-search",
             "laravel-rust-validation-macros",
             "laravel-rust-workflow",
+            "laravel-vite-rust",
             "laravel-wasi-entry",
             "laravel-wasi-rt",
             "laravel-workers-entry",

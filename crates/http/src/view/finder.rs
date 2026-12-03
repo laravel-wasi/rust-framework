@@ -18,6 +18,8 @@ use crate::embed::{Embedded, EmbeddedInternals as _};
 /// overrides them with its own files in `resources/views/vendor/billing`.
 pub struct ViewFinder {
     directory: PathBuf,
+    /// The application's own views, when they are embedded in the binary.
+    embedded: Option<Embedded>,
     namespaces: BTreeMap<String, ViewSource>,
     extensions: Vec<String>,
     debug: bool,
@@ -166,11 +168,19 @@ impl ViewFinder {
     ) -> Self {
         Self {
             directory,
+            embedded: None,
             namespaces,
             extensions,
             debug,
             found: (!debug).then(RwLock::default),
         }
+    }
+
+    /// Finds the application's own views in files embedded in the binary, where there is no
+    /// `resources/views` to read.
+    pub(super) fn embedded(mut self, files: Option<Embedded>) -> Self {
+        self.embedded = files;
+        self
     }
 
     /// Finds a view's file, with any registered extension. Outside debug mode, the finder looks
@@ -266,7 +276,13 @@ impl ViewFinder {
 
     fn locations<'a>(&'a self, name: &'a str) -> Result<(Vec<Location<'a>>, &'a str), ViewError> {
         let Some((namespace, view)) = name.split_once("::") else {
-            return Ok((vec![Location::Directory(Cow::Borrowed(&self.directory))], name));
+            let location = match &self.embedded {
+                // As for a namespace: in debug mode, the source directory is read when it exists.
+                Some(files) if files.on_disk(self.debug) => Location::Directory(Cow::Owned(files.path(""))),
+                Some(files) => Location::Embedded(files),
+                None => Location::Directory(Cow::Borrowed(&self.directory)),
+            };
+            return Ok((vec![location], name));
         };
         let Some(source) = self.namespaces.get(namespace) else {
             return Err(ViewError::UnknownNamespace {
@@ -401,6 +417,21 @@ mod tests {
         let namespaces = BTreeMap::from([("package".to_owned(), source)]);
         let extensions = vec!["html".to_owned()];
         (ViewFinder::new(root.join("views"), namespaces, extensions, debug), root)
+    }
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "WebAssembly has no temporary directory")]
+    fn the_applications_own_views_can_be_embedded() {
+        for (debug, on_disk) in [(false, false), (true, true)] {
+            let (finder, root) = finder(&format!("embedded-own-{debug}"), &["source/welcome.html"]);
+            let directory: &'static str = Box::leak(root.join("source").to_str().unwrap().to_owned().into_boxed_str());
+            let finder = finder.embedded(Some(Embedded::__new(directory, EMBEDDED)));
+            let finder = ViewFinder { debug, ..finder };
+
+            let file = finder.find("welcome").unwrap();
+            assert_eq!(file.is_embedded(), !on_disk);
+            assert_eq!(file.contents().unwrap(), if on_disk { "" } else { "embedded" });
+        }
     }
 
     #[test]

@@ -162,7 +162,7 @@ hmac.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
-inertia-laravel-rust = { workspace = true, features = ["axum", "ssr"], optional = true }
+inertia-laravel-rust = { workspace = true, features = ["axum"], optional = true }
 inventory.workspace = true
 jiff.workspace = true
 laravel-vite-rust.workspace = true
@@ -194,6 +194,8 @@ uuid.workspace = true
 
 # `ring` has no build for Workers, where TLS belongs to `fetch`.
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+# Server-side rendering asks a Node process over HTTP, which a Worker can't run.
+inertia-laravel-rust = { workspace = true, features = ["ssr"], optional = true }
 rustls.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -236,6 +238,8 @@ libc.workspace = true
 
 [workspace]
 members = ["crates/*", "macros/*"]
+# Vendored crates keep their own lints and tests.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.5"
@@ -318,7 +322,7 @@ infer = "0.19"
 inventory = "0.3"
 ipnet = "2"
 jiff = { version = "1.0.0", features = ["serde", "tzdb-bundle-always"] }
-laravel-vite-rust = "0.1.1"
+laravel-vite-rust = { path = "vendor/vite", version = "=0.1.1" }
 libc = "0.2"
 log = "0.4"
 mail-builder = { version = "2", default-features = false }

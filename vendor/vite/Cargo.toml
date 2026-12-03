@@ -1,0 +1,22 @@
+# laravel/vite-rust 0.1.1, vendored for one addition: `Vite::embed_manifest`, which serves a build manifest compiled
+# into the binary where there is no filesystem to read it from. See `DOORS.md`.
+[package]
+name = "laravel-vite-rust"
+version = "0.1.1"
+edition = "2024"
+rust-version = "1.99"
+description = "Vite asset tags for server-rendered HTML, from the dev server or the build manifest"
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/laravel/vite-rust"
+publish = false
+
+[lib]
+name = "vite"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"

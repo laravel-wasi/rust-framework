@@ -26,6 +26,7 @@ use crate::config::Config;
 pub struct ViewConfig {
     engines: Vec<(String, Arc<dyn Engine>)>,
     namespaces: BTreeMap<String, ViewSource>,
+    embedded: Option<crate::embed::Embedded>,
     shared: Map<String, Value>,
     base_path: PathBuf,
     #[cfg(feature = "minijinja")]
@@ -65,6 +66,31 @@ impl ViewConfig {
             source => source,
         };
         self.namespaces.insert(namespace.to_owned(), source);
+        self
+    }
+
+    /// Finds the application's own views in files embedded with [`embed!`](crate::embed!), as in
+    /// `views.embed(laravel::embed!("resources/views"))`, so that a binary deployed without its
+    /// `resources` directory, such as a WebAssembly component or a Worker, still has them.
+    ///
+    /// When `APP_DEBUG` is on and `resources/views` exists, views are read from it instead.
+    pub fn embed(&mut self, files: crate::embed::Embedded) -> &mut Self {
+        self.embedded = Some(files);
+        self
+    }
+
+    /// Reads Vite's build manifest from bytes compiled into the binary, as in
+    /// `views.vite_manifest(include_bytes!("../public/build/manifest.json"))`, where there is no
+    /// `public` directory to read it from. The built files themselves are served by the host.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the bytes aren't a Vite manifest.
+    #[track_caller]
+    pub fn vite_manifest(&mut self, manifest: &[u8]) -> &mut Self {
+        if let Err(error) = ::vite::Vite::embed_manifest("build", manifest) {
+            panic!("the embedded Vite manifest isn't valid: {error}");
+        }
         self
     }
 
@@ -132,6 +158,7 @@ impl ViewConfigInternals for ViewConfig {
         Self {
             engines: Vec::new(),
             namespaces: BTreeMap::new(),
+            embedded: None,
             shared: Map::new(),
             base_path: config.app.base_path.clone(),
             #[cfg(feature = "minijinja")]
@@ -146,7 +173,8 @@ impl ViewConfigInternals for ViewConfig {
             self.namespaces,
             extensions,
             config.app.debug,
-        );
+        )
+        .embedded(self.embedded);
 
         Views {
             engines: self.engines,

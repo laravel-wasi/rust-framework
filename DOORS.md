@@ -38,7 +38,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/http/src/{session/store.rs,view/reload.rs,http/upload.rs}`, `crates/core/src/rt.rs` | The process id and the temporary directory come from `laravel_core::rt`, since asking the standard library panics on WASI |
 | `crates/http/src/http/{file.rs,request.rs,middleware/proxies.rs}`, `crates/http/src/routing/table.rs` | `ServeFile` and `ServeDir` are imported from the stand-ins on WebAssembly, and `ConnectInfo` on Workers |
 | `crates/http/src/{http/sse.rs,view/reload.rs}` | No keep-alive timer on Workers, where Axum's needs Tokio's |
-| `tests/workspace_layout.rs`, `tests/module_layers.rs` | Register `crates/rt` and `crates/wasi` |
+| `tests/workspace_layout.rs`, `tests/module_layers.rs` | Register `crates/rt`, `crates/wasi` and `vendor/vite` |
 | `src/lib.rs`, `Cargo.toml` | Declare `entry`, which holds `laravel::main!`, and link `laravel-wasi-entry`. `storage` is the HTTP crate's stand-in on WebAssembly. Axum's `http1` and `tokio`, which `axum::serve` needs, are named for the facade; `tracing-appender` is native-only |
 | `src/foundation/{mod.rs,logging.rs}` | On WebAssembly `tracing_appender` names `appender.rs` |
 | `src/foundation/console.rs`, `crates/rt/Cargo.toml` | The runtime `run` blocks on comes from `laravel_rt::runtime`: Tokio's multi-thread one natively, a current-thread one on WASI |
@@ -57,6 +57,9 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/client/src/http/client/{sending.rs,stream.rs}` | The HTTP client's clock, timeout and wait between attempts come from `laravel_core::rt` too |
 | `crates/core/Cargo.toml` | Jiff's `js` feature on Workers: without it, a log line's timestamp panics |
 | `crates/core/src/config/{env.rs,dotenv.rs}` | On Workers the default environment starts empty and has no `.env`: `std::env::vars_os` panics there, and the entry adds the Worker's bindings |
+| `crates/http/src/view/{config.rs,finder.rs}` | `ViewConfig::embed` finds the application's own views in files compiled in with `embed!`, as a package's already are, and `ViewConfig::vite_manifest` takes Vite's manifest from compiled-in bytes: a component or a Worker has no `resources` or `public` to read |
+| `Cargo.toml`, `crates/{http,events}/Cargo.toml`, `crates/http/src/inertia/mod.rs` | Inertia's `ssr` feature, which links `reqwest`, is off on Workers: pages render in the browser there. `laravel-vite-rust` is the copy in `vendor/vite` |
+| `.gitignore` | A vendored crate's own lockfile and build directory |
 | `Cargo.lock` | Regenerated for the above |
 
 ## New files
@@ -74,6 +77,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `src/entry.rs` | `laravel::main!`: `fn main` natively, the `wasi:http` export on WASI, the `fetch` export on Workers |
 | `crates/workers` | `laravel-workers-entry`, the Workers entry: it serves an Axum router as a `fetch` handler, and has each request wait for the tasks it spawned |
 | `crates/client/src/http/client/transport.rs` | Stands in for `reqwest` on Workers until the client sends through `fetch`: the same names, and every request fails to connect |
+| `vendor/vite` | `laravel-vite-rust` 0.1.1 as published, plus `Vite::embed_manifest` and its test: a build manifest compiled into the binary, used when none is on disk. To send upstream, to `laravel/vite-rust` |
 | `src/foundation/appender.rs` | `tracing-appender` for WebAssembly: lines are written as they are logged, and rotating files are refused |
 | `crates/console/src/console/plain.rs` | The table styling calls for WebAssembly, where there is no terminal to style for |
 | `crates/core/tests/` | The discovery suite, run natively, under Wasmtime, Spin and workerd |
