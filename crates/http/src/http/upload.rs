@@ -344,7 +344,7 @@ async fn store(
     let client_content_type = field.content_type().map(ToString::to_string);
     let temporary = tempfile::Builder::new()
         .prefix("laravel-upload-")
-        .tempfile()
+        .tempfile_in(laravel_core::rt::temp_dir())
         .map_err(|error| crate::error::fail(format!("can't store the upload: {error}")))?;
     let (file, path) = temporary.into_parts();
     let mut file = laravel_core::rt::fs::File::from_std(file);

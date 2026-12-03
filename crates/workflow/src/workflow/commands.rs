@@ -1,4 +1,6 @@
 use crate::console::ConsoleInternals as _;
+#[cfg(target_arch = "wasm32")]
+use crate::console::plain::PlainCell as _;
 use std::collections::BTreeMap;
 
 use comfy_table::Cell;

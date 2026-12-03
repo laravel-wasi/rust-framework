@@ -1524,6 +1524,7 @@ async fn the_component_attribute_guide_is_accurate() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn within_seconds(seconds: u64, test: impl FnOnce() + Send + 'static) {
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1536,6 +1537,7 @@ fn within_seconds(seconds: u64, test: impl FnOnce() + Send + 'static) {
         .expect("the test finished in time");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn shared_data_can_share_data_as_its_serialized() {
     struct SharesMore;
@@ -1564,6 +1566,7 @@ fn shared_data_can_share_data_as_its_serialized() {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn configuring_the_engine_can_render_views() {
     use std::sync::Mutex;
@@ -2004,7 +2007,7 @@ async fn vite_includes_sri_hashes_and_request_scoped_csp_nonces() {
         ],
     );
 
-    let nonce = std::process::id().to_string();
+    let nonce = crate::support::process_id().to_string();
     let route_nonce = nonce.clone();
 
     let app = Application::configure()
@@ -2081,7 +2084,7 @@ async fn csp_nonce_applies_to_hot_vite_tags_react_refresh_and_reload_script() {
         ],
     );
 
-    let pid = std::process::id();
+    let pid = crate::support::process_id();
     let mut nonce = pid.to_string();
     nonce.push('"');
     nonce.push_str(&pid.to_string());

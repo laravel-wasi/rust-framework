@@ -28,7 +28,8 @@ fn key() -> String {
 fn configure(config: &mut Config, driver: Driver) {
     config.app.key = Some(key());
     config.session.driver = driver;
-    config.session.files = std::env::temp_dir().join(format!("laravel-sessions-{}", std::process::id()));
+    config.session.files =
+        crate::support::temp_dir().join(format!("laravel-sessions-{}", crate::support::process_id()));
 }
 
 #[derive(Deserialize, Validate)]

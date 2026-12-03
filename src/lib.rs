@@ -94,6 +94,10 @@ pub mod crypt;
 #[cfg(feature = "database")]
 pub mod db;
 pub mod embed;
+mod entry;
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[doc(hidden)]
+pub use entry::wasi as __wasi;
 pub mod errors;
 pub mod event;
 pub mod feature;
@@ -123,7 +127,10 @@ pub mod search;
 pub mod session;
 pub mod slack;
 pub mod sms;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod storage;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use laravel_http::storage;
 pub mod str;
 pub mod stream;
 pub mod task;

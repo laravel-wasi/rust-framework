@@ -19,6 +19,8 @@ pub mod color;
 #[doc(hidden)]
 pub mod markup;
 mod output;
+#[cfg(target_arch = "wasm32")]
+pub mod plain;
 mod progress;
 mod prompt;
 #[doc(hidden)]

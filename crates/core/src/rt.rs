@@ -7,8 +7,10 @@
 use std::time::{Duration, SystemTime};
 
 pub use laravel_rt::fs;
+pub use laravel_rt::process;
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub use laravel_rt::{JoinHandle, sleep, spawn, timeout};
+pub use laravel_rt::{process_id, temp_dir};
 #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use tokio::{
     runtime::Handle,

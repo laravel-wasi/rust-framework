@@ -1,0 +1,27 @@
+[package]
+name = "laravel-wasi-entry"
+description = "The wasi:http entry of laravel-wasi: serves an Axum router as a component, on a Tokio runtime inside the guest."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+[lib]
+name = "laravel_wasi_entry"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
+axum.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+tokio.workspace = true
+tower.workspace = true
+wstd = { version = "0.6.8", default-features = false }
+
+[lints]
+workspace = true

@@ -73,7 +73,7 @@ impl Application {
             }
         };
 
-        let runtime = match tokio::runtime::Runtime::new() {
+        let runtime = match laravel_rt::runtime() {
             Ok(runtime) => runtime,
             Err(error) => {
                 Console::terminal().error(format!("failed to start the async runtime: {error}"));

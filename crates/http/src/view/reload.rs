@@ -13,7 +13,7 @@ static BOOT: LazyLock<String> = LazyLock::new(|| {
     let mut bytes = [0_u8; 8];
 
     if getrandom::fill(&mut bytes).is_err() {
-        bytes = u64::from(std::process::id()).to_be_bytes();
+        bytes = u64::from(laravel_core::rt::process_id()).to_be_bytes();
     }
 
     hex::encode(bytes)

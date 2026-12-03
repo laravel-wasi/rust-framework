@@ -1,6 +1,6 @@
-//! Stands in for `tower-http`'s file services on Cloudflare Workers, which has no filesystem to serve from and no
-//! `tokio::fs` for those services to be built on. Static files there are served by the Workers assets binding
-//! before a request reaches the application.
+//! Stands in for `tower-http`'s file services on WebAssembly. Those services read through `tokio::fs`, which
+//! Workers lacks and which panics on WASI for want of a thread pool. Static files are served by the host, or by
+//! the Workers assets binding, before a request reaches the application.
 
 use std::convert::Infallible;
 use std::future::{Ready, ready};

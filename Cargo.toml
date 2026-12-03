@@ -186,7 +186,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tower.workspace = true
 tracing.workspace = true
-tracing-appender.workspace = true
 tracing-log.workspace = true
 tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber.workspace = true
@@ -196,9 +195,12 @@ uuid.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["fs", "net", "process", "rt-multi-thread", "signal"] }
+tracing-appender.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
 tokio = { workspace = true, features = ["net"] }
+axum = { workspace = true, features = ["http1", "tokio"] }
+laravel_wasi_entry.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 signal-hook.workspace = true
@@ -257,6 +259,7 @@ laravel_database = { package = "laravel-rust-database", path = "crates/database"
 laravel_console = { package = "laravel-rust-console", path = "crates/console", version = "=0.1.5", default-features = false }
 laravel_core = { package = "laravel-rust-core", path = "crates/core", version = "=0.1.5", default-features = false }
 laravel_rt = { package = "laravel-wasi-rt", path = "crates/rt", version = "=0.1.5", default-features = false }
+laravel_wasi_entry = { package = "laravel-wasi-entry", path = "crates/wasi", version = "=0.1.5" }
 laravel-rust-macro-support = { path = "macros/support", version = "=0.1.5" }
 laravel-rust-macros = { path = "macros/core", version = "=0.1.5" }
 laravel-rust-database-macros = { path = "macros/database", version = "=0.1.5" }
@@ -286,7 +289,7 @@ cap-std = "4"
 cbc = { version = "0.2", features = ["alloc"] }
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
 cliclack = "0.5"
-comfy-table = { version = "7.2", default-features = false, features = ["tty"] }
+comfy-table = { version = "7.2", default-features = false }
 console = "0.16"
 cookie = { version = "0.18", features = ["percent-encode"] }
 cronexpr = "1.7"

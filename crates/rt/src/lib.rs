@@ -20,8 +20,14 @@
 //!
 //! # Files
 //!
-//! [`fs`] is `tokio::fs` natively and on WASI. A Workers isolate has no filesystem, so there it is a
-//! module of the same shape whose calls fail with [`std::io::ErrorKind::Unsupported`].
+//! [`fs`] is `tokio::fs` natively. On WebAssembly it is a module of the same shape whose calls go
+//! straight to `std::fs`, since Tokio's would need a thread pool. They work on WASI, in the
+//! directories the host preopened, and fail with [`std::io::ErrorKind::Unsupported`] on Workers.
+//!
+//! # Processes
+//!
+//! [`process`] is `tokio::process` natively. A WebAssembly guest cannot start a process, so there it
+//! is a module of the same shape whose commands fail to start with [`std::io::ErrorKind::Unsupported`].
 //!
 //! # `Send` on every target
 //!
@@ -43,10 +49,14 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+#[cfg(target_arch = "wasm32")]
 pub mod fs;
-#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+#[cfg(not(target_arch = "wasm32"))]
 pub use tokio::fs;
+#[cfg(target_arch = "wasm32")]
+pub mod process;
+#[cfg(not(target_arch = "wasm32"))]
+pub use tokio::process;
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 mod workers;
 
@@ -382,6 +392,29 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
+/// The runtime a process runs its work on: Tokio's multi-thread runtime natively, and its
+/// current-thread runtime on WASI, where a guest has one thread.
+///
+/// # Errors
+///
+/// Fails when Tokio cannot build the runtime.
+///
+/// ```
+/// let runtime = laravel_rt::runtime().unwrap();
+/// assert_eq!(runtime.block_on(async { 42 }), 42);
+/// ```
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::runtime::Runtime::new()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()
+    }
+}
+
 /// Spawns a new asynchronous task, returning a [`JoinHandle`] for it.
 ///
 /// ```
@@ -693,5 +726,35 @@ pub fn interval_at(start: Instant, period: Duration) -> Interval {
     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     {
         Interval { period, next: start }
+    }
+}
+
+/// The process's id, as [`std::process::id`] gives it. A WebAssembly guest has none, and asking
+/// panics, so there it is `0`: use it to tell processes apart, not as a secret or a unique name.
+#[must_use]
+pub fn process_id() -> u32 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::process::id()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
+/// The directory for temporary files, as [`std::env::temp_dir`] gives it.
+///
+/// On WebAssembly, where asking the standard library panics, it is the `TMPDIR` variable, or `/tmp`
+/// without one. The host has to preopen it for a file to be made there.
+#[must_use]
+pub fn temp_dir() -> std::path::PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::temp_dir()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        std::env::var_os("TMPDIR").map_or_else(|| "/tmp".into(), Into::into)
     }
 }

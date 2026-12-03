@@ -1,8 +1,11 @@
-//! `tokio::fs` for Cloudflare Workers, where Tokio has no filesystem module.
+//! `tokio::fs` for WebAssembly: the same calls, made directly on `std::fs`.
 //!
-//! A Workers isolate has no filesystem, so every call here goes to `std::fs` and fails with
-//! [`std::io::ErrorKind::Unsupported`]. It exists so that code written against `tokio::fs`
-//! compiles on Workers and reports a normal I/O error when it is reached.
+//! Tokio's filesystem module hands each call to a thread pool. WASI has no threads, so there the
+//! call panics; Workers has no such module at all. A guest runs one request at a time, so a call
+//! that blocks holds up nothing else.
+//!
+//! On WASI the calls reach the directories the host preopened. A Workers isolate has no
+//! filesystem, so there each call fails with [`std::io::ErrorKind::Unsupported`].
 
 #![expect(
     clippy::missing_errors_doc,

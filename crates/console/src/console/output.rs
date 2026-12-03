@@ -7,6 +7,8 @@ use comfy_table::{
 
 use super::Verbosity;
 use super::color::Colors;
+#[cfg(target_arch = "wasm32")]
+use super::plain::{PlainCell as _, PlainTable as _};
 use super::prompt::Script;
 use super::theme::{Status, Tone};
 

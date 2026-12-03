@@ -1,8 +1,16 @@
+#![cfg_attr(
+    target_arch = "wasm32",
+    expect(
+        unreachable_code,
+        reason = "WebAssembly has no signals, so none can be sent to a process"
+    )
+)]
+
 use std::future::pending;
 use std::time::Duration;
 
+use laravel_core::rt::process::Child;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 

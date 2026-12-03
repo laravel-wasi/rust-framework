@@ -6,10 +6,10 @@ use crate::http::{IntoResponse, Response};
 use axum::body::Body;
 use http::{HeaderValue, Method, header};
 use tower::ServiceExt;
-#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+#[cfg(not(target_arch = "wasm32"))]
 use tower_http::services::ServeFile;
 
-#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+#[cfg(target_arch = "wasm32")]
 use super::no_files::ServeFile;
 
 use super::response_headers::PendingHeaders;

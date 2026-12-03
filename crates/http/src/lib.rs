@@ -22,7 +22,7 @@ pub mod session;
 pub mod storage;
 #[cfg(target_arch = "wasm32")]
 #[path = "storage/wasm.rs"]
-pub(crate) mod storage;
+pub mod storage;
 pub mod url;
 pub mod validation;
 pub mod view;

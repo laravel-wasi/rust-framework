@@ -11,7 +11,7 @@ pub(crate) mod input;
 mod into_response;
 mod json;
 pub mod middleware;
-#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+#[cfg(target_arch = "wasm32")]
 pub(crate) mod no_files;
 pub(crate) mod redirect;
 #[doc(hidden)]

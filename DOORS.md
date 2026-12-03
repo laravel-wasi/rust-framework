@@ -30,14 +30,22 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/core/src/tls.rs`, `crates/core/Cargo.toml` | No `rustls` on Workers; `getrandom` reads from JavaScript there; the facade is a native-only dev-dependency |
 | `crates/core/src/foundation/cloud.rs` | `let _ = self` instead of `drop(self)` where the stream has no destructor |
 | `crates/core/src/{config/env.rs,embed.rs,context/once.rs,errors/panic.rs}` | Six tests ignored on WebAssembly: they need a temporary directory or an unwinding panic |
-| `Cargo.toml`, `crates/http/Cargo.toml` | Axum without its default features and `tower-http` without `fs` in the workspace; the HTTP crate adds them back natively and on WASI. `cap-std` and `reqwest` are native-only |
+| `Cargo.toml`, `crates/http/Cargo.toml` | Axum without its default features and `tower-http` without `fs` in the workspace; the HTTP crate adds them back natively, and Axum's `tokio` on WASI. `cap-std` and `reqwest` are native-only |
 | `crates/http/src/lib.rs` | `storage` is the real module natively and `storage/wasm.rs` on WebAssembly |
 | `crates/http/src/http/upload.rs`, `crates/http/src/http/middleware/pipeline.rs` | Two lint expectations that only hold natively are scoped to it |
 | `crates/http/Cargo.toml`, `crates/http/src/http/{mod.rs,upload.rs}` | `laravel_client` is linked and re-exported everywhere but Workers, and so is the upload-to-attachment conversion |
-| `crates/http/src/{session/store.rs,http/file.rs,http/upload.rs}`, `crates/core/src/rt.rs` | `tokio::fs` calls go through `laravel_core::rt::fs` |
-| `crates/http/src/http/{file.rs,request.rs,middleware/proxies.rs}`, `crates/http/src/routing/table.rs` | `ServeFile`, `ServeDir` and `ConnectInfo` are imported from the stand-ins on Workers |
+| `crates/http/src/{session/store.rs,http/file.rs,http/upload.rs}`, `src/foundation/kernel.rs`, `crates/core/src/rt.rs` | `tokio::fs` calls go through `laravel_core::rt::fs` |
+| `crates/http/src/{session/store.rs,view/reload.rs,http/upload.rs}`, `crates/core/src/rt.rs` | The process id and the temporary directory come from `laravel_core::rt`, since asking the standard library panics on WASI |
+| `crates/http/src/http/{file.rs,request.rs,middleware/proxies.rs}`, `crates/http/src/routing/table.rs` | `ServeFile` and `ServeDir` are imported from the stand-ins on WebAssembly, and `ConnectInfo` on Workers |
 | `crates/http/src/{http/sse.rs,view/reload.rs}` | No keep-alive timer on Workers, where Axum's needs Tokio's |
-| `tests/workspace_layout.rs`, `tests/module_layers.rs` | Register `crates/rt` |
+| `tests/workspace_layout.rs`, `tests/module_layers.rs` | Register `crates/rt` and `crates/wasi` |
+| `src/lib.rs`, `Cargo.toml` | Declare `entry`, which holds `laravel::main!`, and link `laravel-wasi-entry`. `storage` is the HTTP crate's stand-in on WebAssembly. Axum's `http1` and `tokio`, which `axum::serve` needs, are named for the facade; `tracing-appender` is native-only |
+| `src/foundation/{mod.rs,logging.rs}` | On WebAssembly `tracing_appender` names `appender.rs` |
+| `src/foundation/console.rs`, `crates/rt/Cargo.toml` | The runtime `run` blocks on comes from `laravel_rt::runtime`: Tokio's multi-thread one natively, a current-thread one on WASI |
+| `crates/schedule/src/{process/driver.rs,process/mod.rs,schedule/commands.rs,schedule/task.rs}`, `crates/core/src/rt.rs` | `tokio::process` is named through `laravel_core::rt::process` |
+| `Cargo.toml`, `crates/console/Cargo.toml`, `crates/console/src/console/{mod.rs,output.rs,signals.rs,theme.rs}`, `crates/workflow/src/workflow/commands.rs`, `src/{db,foundation}/commands.rs` | `comfy-table`'s `tty` feature, which pulls in crossterm, is native-only; on WebAssembly the table styling calls resolve to `console/plain.rs` |
+| `tests/support/mod.rs`, `tests/{web.rs,views.rs}` | The temporary directory and the process id come from two helpers that don't panic on WASI |
+| `tests/{suite_http.rs,authentication.rs,views.rs}` | The storage tests, and three tests that start a second or multi-thread runtime, are native-only |
 | `Cargo.lock` | Regenerated for the above |
 
 ## New files
@@ -46,10 +54,15 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 |---|---|
 | `crates/rt` | `laravel_rt`, the runtime shim core links on Workers: spawn, timers and clocks over JavaScript there, Tokio elsewhere |
 | `crates/core/src/rt.rs` | The one place core picks its runtime: Tokio natively and on WASI, `laravel_rt` on Workers |
-| `crates/http/src/storage/wasm.rs` | Stands in for `storage` on WebAssembly until disks are backed by the host's blob stores: it only holds the type the error boundary looks for |
-| `crates/rt/src/fs.rs` | `tokio::fs` for Workers over `std::fs`, so every call fails as unsupported |
-| `crates/http/src/http/no_files.rs` | `ServeFile` and `ServeDir` for Workers: no file is ever found |
+| `crates/http/src/storage/wasm.rs` | Stands in for `storage` on WebAssembly until disks are backed by the host's blob stores: the same names, and every operation fails as unsupported |
+| `crates/rt/src/fs.rs` | `tokio::fs` for WebAssembly, straight on `std::fs`: Tokio's needs a thread pool. It works on WASI and fails as unsupported on Workers |
+| `crates/rt/src/process.rs` | `tokio::process` for WebAssembly: a command can be built, and fails to start as unsupported |
+| `crates/http/src/http/no_files.rs` | `ServeFile` and `ServeDir` for WebAssembly: no file is ever found |
 | `crates/http/src/http/connect_info.rs` | Axum's `ConnectInfo`, or a type of the same shape on Workers |
+| `crates/wasi` | `laravel-wasi-entry`, the `wasi:http` entry: it serves an Axum router as a component, with the application on a Tokio runtime and wstd only at the edge |
+| `src/entry.rs` | `laravel::main!`: `fn main` natively, the `wasi:http` export on WASI |
+| `src/foundation/appender.rs` | `tracing-appender` for WebAssembly: lines are written as they are logged, and rotating files are refused |
+| `crates/console/src/console/plain.rs` | The table styling calls for WebAssembly, where there is no terminal to style for |
 | `crates/core/tests/` | The discovery suite, run natively, under Wasmtime, Spin and workerd |
 | `DOORS.md` | This file |
 

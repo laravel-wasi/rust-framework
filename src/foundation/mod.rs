@@ -10,6 +10,8 @@
 //! [request lifecycle guide](https://github.com/laravel/rust-framework/blob/0.x/docs/lifecycle.md)
 //! and the [package development guide](https://github.com/laravel/rust-framework/blob/0.x/docs/packages.md).
 
+#[cfg(target_arch = "wasm32")]
+mod appender;
 mod boot;
 mod commands;
 mod connections;

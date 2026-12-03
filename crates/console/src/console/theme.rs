@@ -84,6 +84,7 @@ impl Tone {
     }
 
     /// This tone as a table cell color, for listings.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn table(self, colors: Colors) -> comfy_table::Color {
         match self.code(colors) {
             Code::Rgb([r, g, b]) => comfy_table::Color::Rgb { r, g, b },

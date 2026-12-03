@@ -42,7 +42,7 @@ fn a_crate_re_exports_each_module_of_the_crates_it_depends_on() {
     let mut problems = Vec::new();
     for package in workspace.internal() {
         let dependencies: BTreeSet<&str> = package.internal.values().map(String::as_str).collect();
-        if package.name == CORE || package.name == "laravel-wasi-rt" {
+        if package.name == CORE || package.name == "laravel-wasi-rt" || package.name == "laravel-wasi-entry" {
             continue;
         }
         if !package.globs.contains(CORE) {
@@ -106,6 +106,7 @@ fn crates_that_define_the_same_module_depend_on_each_other() {
 /// by side.
 const GRAPH: &[(&str, &[&str])] = &[
     ("laravel-wasi-rt", &[]),
+    ("laravel-wasi-entry", &[]),
     ("laravel-rust-macro-support", &[]),
     ("laravel-rust-macros", &["laravel-rust-macro-support"]),
     ("laravel-rust-database-macros", &["laravel-rust-macro-support"]),
@@ -232,6 +233,7 @@ const GRAPH: &[(&str, &[&str])] = &[
             "laravel-rust-search",
             "laravel-rust-validation-macros",
             "laravel-rust-workflow",
+            "laravel-wasi-entry",
             "laravel-wasi-rt",
         ],
     ),

@@ -838,7 +838,7 @@ async fn trim_trailing_slashes(request: &mut axum::extract::Request, config: &cr
     let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
     let in_public = config.app.public_path(decoded.trim_start_matches('/'));
     if !decoded.contains("..")
-        && tokio::fs::metadata(&in_public)
+        && crate::rt::fs::metadata(&in_public)
             .await
             .is_ok_and(|metadata| metadata.is_dir())
     {

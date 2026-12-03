@@ -1,3 +1,13 @@
+#![cfg_attr(
+    target_arch = "wasm32",
+    expect(
+        unused_mut,
+        unused_variables,
+        clippy::unnecessary_wraps,
+        reason = "WebAssembly has no signals, so the code that would trap one is compiled out"
+    )
+)]
+
 use super::ConsoleInternals as _;
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -591,10 +601,13 @@ pub async fn shutdown_signal() {
         }
     };
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, target_arch = "wasm32")))]
     let interrupt = async {
         let _ = tokio::signal::ctrl_c().await;
     };
+
+    #[cfg(target_arch = "wasm32")]
+    let interrupt = std::future::pending::<()>();
 
     #[cfg(unix)]
     let terminate = async {

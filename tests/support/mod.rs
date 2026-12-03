@@ -18,9 +18,9 @@ impl TempDir {
     pub fn new(name: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-        let path = std::env::temp_dir().join(format!(
+        let path = temp_dir().join(format!(
             "laravel-{name}-{}-{}",
-            std::process::id(),
+            process_id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&path);
@@ -394,5 +394,31 @@ pub mod queue {
                 )"
             }
         }
+    }
+}
+
+/// `std::env::temp_dir`, which panics on WASI: there the runner names the directory in `TMPDIR`.
+#[allow(dead_code, reason = "not every suite uses it")]
+pub fn temp_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "wasi")]
+    {
+        std::env::var_os("TMPDIR").expect("the runner should set TMPDIR").into()
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        std::env::temp_dir()
+    }
+}
+
+/// `std::process::id`, which panics on WASI: a guest is alone in its directory, so there it is `0`.
+#[allow(dead_code, reason = "not every suite uses it")]
+pub fn process_id() -> u32 {
+    #[cfg(target_os = "wasi")]
+    {
+        0
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        std::process::id()
     }
 }

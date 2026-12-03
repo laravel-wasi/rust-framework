@@ -1464,6 +1464,7 @@ async fn reset_links_keep_working_after_rotating_the_application_key() {
     assert_eq!(reset_error(&reset(&after, &token, &email, "new-password").await), None);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_resets_once_when_requests_race() {
     let (app, _) = with_taylor().await;

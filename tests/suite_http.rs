@@ -31,8 +31,11 @@ mod session_stores;
 mod signed;
 mod social;
 mod sse;
+#[cfg(not(target_arch = "wasm32"))]
 mod storage;
+#[cfg(not(target_arch = "wasm32"))]
 mod storage_http;
+#[cfg(not(target_arch = "wasm32"))]
 mod storage_laravel_cloud;
 #[cfg(feature = "s3")]
 mod storage_s3;

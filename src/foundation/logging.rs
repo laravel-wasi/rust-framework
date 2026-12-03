@@ -3,6 +3,8 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::PoisonError;
 
+#[cfg(target_arch = "wasm32")]
+use super::appender as tracing_appender;
 use serde_json::{Map, Value};
 use tracing::level_filters::LevelFilter;
 use tracing::{Event, Metadata, Subscriber};

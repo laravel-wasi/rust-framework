@@ -38,6 +38,10 @@ tracing.workspace = true
 [target.'cfg(unix)'.dependencies]
 signal-hook.workspace = true
 
+# The terminal's size and colours come from crossterm, which has no WebAssembly build.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+comfy-table = { workspace = true, features = ["tty"] }
+
 [dev-dependencies]
 # The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them
 # against the facade.

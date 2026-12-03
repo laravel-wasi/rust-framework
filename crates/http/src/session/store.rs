@@ -262,7 +262,9 @@ impl SessionStore for FileStore {
         // Rename a complete temporary file so concurrent readers never see a partial session...
         // Each write needs its own file so concurrent requests don't overwrite or rename each other's...
         let write = WRITES.fetch_add(1, Ordering::Relaxed);
-        let temporary = self.directory.join(format!(".{id}.{}.{write}.tmp", std::process::id()));
+        let temporary = self
+            .directory
+            .join(format!(".{id}.{}.{write}.tmp", laravel_core::rt::process_id()));
 
         let written = match laravel_core::rt::fs::write(&temporary, payload).await {
             Ok(()) => laravel_core::rt::fs::rename(&temporary, path).await,

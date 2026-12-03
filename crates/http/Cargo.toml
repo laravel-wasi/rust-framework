@@ -97,7 +97,6 @@ reqwest.workspace = true
 # WASI has Tokio's timers and sockets, so server-sent events keep their keep-alive there. Workers has neither.
 [target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
 axum = { workspace = true, features = ["tokio"] }
-tower-http = { workspace = true, features = ["fs"] }
 
 # The HTTP client is built on reqwest's native API, which Workers lacks; it is exported everywhere else.
 [target.'cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))'.dependencies]
