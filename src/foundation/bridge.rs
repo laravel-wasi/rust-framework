@@ -114,6 +114,10 @@ async fn console(
         .run_command(OsString::from("laravel-wasi"), arguments, &mut console)
         .await;
     let (stdout, stderr) = console.into_output();
+    // `migrate:fresh` and `db:wipe` drop the table the nonce was recorded in, so it is recorded again.
+    if let Err(error) = record(&application, signed.nonce, signed.timestamp + REMEMBERED, now).await {
+        tracing::error!(target: "laravel::bridge", "couldn't record the request's nonce again: {error:#}");
+    }
 
     let mut frames = String::new();
     for frame in [
