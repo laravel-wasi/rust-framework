@@ -54,6 +54,9 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/schedule/src/schedule/{mod.rs,task.rs}`, `crates/notifications/src/mail/attachment.rs` | More `tokio::fs` calls go through `laravel_core::rt::fs` |
 | `crates/core/src/rt.rs`, `src/foundation/kernel.rs`, `crates/http/src/{view/mod.rs,http/request_id.rs}`, `crates/cache/src/cache/{repository.rs,lock.rs}` | The clocks that time a request, a render and a cache call come from `laravel_core::rt`: `std`'s panic on Workers |
 | `crates/http/src/http/{streamed.rs,middleware/limits.rs}`, `crates/cache/src/{cache/lock.rs,rate_limit.rs}` | A stream's producer, the request timeout and two waits use `laravel_core::rt`'s `spawn` and `sleep`, not Tokio's |
+| `crates/client/src/http/client/{sending.rs,stream.rs}` | The HTTP client's clock, timeout and wait between attempts come from `laravel_core::rt` too |
+| `crates/core/Cargo.toml` | Jiff's `js` feature on Workers: without it, a log line's timestamp panics |
+| `crates/core/src/config/{env.rs,dotenv.rs}` | On Workers the default environment starts empty and has no `.env`: `std::env::vars_os` panics there, and the entry adds the Worker's bindings |
 | `Cargo.lock` | Regenerated for the above |
 
 ## New files

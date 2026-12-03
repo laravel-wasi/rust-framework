@@ -50,6 +50,9 @@ pub fn read(path: &Path) -> Result<Option<Vec<(String, String)>>, String> {
     let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        // Workers has no filesystem, so no `.env` either: the bindings are the environment.
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => return Ok(None),
         Err(error) => return Err(format!("`{}` can't be read: {error}", path.display())),
     };
 

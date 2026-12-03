@@ -68,6 +68,11 @@ impl Env {
     }
 
     fn from_process_and_files(files: &[(&str, PathBuf)], keep_dotenv: bool) -> Self {
+        // Workers has no process environment, and `std` panics when asked for one: the entry
+        // adds the Worker's bindings instead.
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let mut env = Self::default();
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let mut env: Self = std::env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
             .collect();

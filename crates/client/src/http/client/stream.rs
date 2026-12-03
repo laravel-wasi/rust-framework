@@ -246,7 +246,7 @@ pub(super) async fn within<T>(
     let outcome = if limit.is_zero() {
         operation.await
     } else {
-        tokio::time::timeout(limit, operation)
+        crate::rt::timeout(limit, operation)
             .await
             .map_err(|_| Error::Connection(ConnectionError::timed_out(url)))?
     };

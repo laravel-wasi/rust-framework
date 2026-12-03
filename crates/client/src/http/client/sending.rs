@@ -1,7 +1,8 @@
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use super::transport as reqwest;
+use crate::rt::Instant;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use http::StatusCode;
@@ -54,7 +55,7 @@ impl Prepared {
                 // wait still counts toward the total timeout, as a real one would...
                 deadline = deadline.and_then(|deadline| deadline.checked_sub(wait));
             } else {
-                tokio::time::sleep(wait).await;
+                crate::rt::sleep(wait).await;
             }
             attempt += 1;
         }

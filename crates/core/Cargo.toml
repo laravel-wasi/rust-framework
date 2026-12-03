@@ -88,6 +88,8 @@ tokio = { workspace = true, features = ["net"] }
 [target.'cfg(all(target_arch = "wasm32", not(target_os = "wasi")))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+# Jiff's clock panics there unless it reads JavaScript's.
+jiff = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 async-trait.workspace = true
