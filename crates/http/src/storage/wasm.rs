@@ -214,7 +214,7 @@ impl Disk {
     pub fn read_stream(&self, path: &str) -> impl Future<Output = Result<ReadFile>> + Send {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
-            let (metadata, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
+            let (metadata, _, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
             Ok(ReadFile {
                 metadata,
                 stream: Box::pin(futures_util::stream::once(async move { Ok(bytes) })),
@@ -246,7 +246,7 @@ impl Disk {
             if metadata.size > limit {
                 return Err(error::too_large(limit));
             }
-            let (_, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
+            let (_, _, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
             if bytes.len() as u64 > limit {
                 return Err(error::too_large(limit));
             }
@@ -397,10 +397,21 @@ impl Disk {
         {
             return Err(error::invalid_path(&path, "can't transfer a file onto itself"));
         }
-        let (metadata, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
+        let (metadata, etag, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
         destination.0.store.put(&to, &bytes, metadata.content_type.as_deref())?;
         if delete {
-            self.0.store.delete(&path)?;
+            // Deletes only what was copied: a write that replaced the source meanwhile is kept.
+            let deleted = match etag {
+                Some(etag) => self.0.store.delete_if(&path, &etag)?,
+                None => self.0.store.delete(&path).map(|()| true)?,
+            };
+            if !deleted {
+                return Err(crate::error::fail(format!(
+                    "`{path}` on disk `{}` changed while it was moved: the earlier version was copied to `{to}`, and \
+                     the new one is kept",
+                    self.0.name
+                )));
+            }
         }
         Ok(())
     }
@@ -559,9 +570,20 @@ mod host {
         }
 
         #[track_caller]
-        pub(super) fn get(&self, key: &str) -> Result<Option<(Metadata, Bytes)>> {
+        /// The object's metadata, its etag and its bytes.
+        pub(super) fn get(&self, key: &str) -> Result<Option<(Metadata, Option<String>, Bytes)>> {
             let object = self.disk.get(key).map_err(|problem| fail(&self.name, key, problem))?;
-            Ok(object.map(|object| (metadata(object.metadata), Bytes::from(object.bytes))))
+            Ok(object.map(|object| {
+                let etag = object.metadata.etag.clone();
+                (metadata(object.metadata), etag, Bytes::from(object.bytes))
+            }))
+        }
+
+        #[track_caller]
+        pub(super) fn delete_if(&self, key: &str, etag: &str) -> Result<bool> {
+            self.disk
+                .delete_if(key, etag)
+                .map_err(|problem| fail(&self.name, key, problem))
         }
 
         #[track_caller]
@@ -618,7 +640,11 @@ impl Store {
         )))
     }
 
-    fn get(&self, _key: &str) -> Result<Option<(Metadata, Bytes)>> {
+    fn get(&self, _key: &str) -> Result<Option<(Metadata, Option<String>, Bytes)>> {
+        match *self {}
+    }
+
+    fn delete_if(&self, _key: &str, _etag: &str) -> Result<bool> {
         match *self {}
     }
 

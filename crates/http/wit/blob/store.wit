@@ -25,7 +25,7 @@ interface store {
         key: string,
         size: u64,
         content-type: option<string>,
-        /// Changes whenever the object's bytes do.
+        /// Changes whenever the object is written.
         etag: option<string>,
         /// Milliseconds since the Unix epoch.
         last-modified: option<u64>,
@@ -46,6 +46,10 @@ interface store {
         put: func(key: string, bytes: list<u8>, content-type: option<string>) -> result<metadata, error>;
         /// Deletes the object at `key`. Deleting a missing key succeeds.
         delete: func(key: string) -> result<_, error>;
+        /// Deletes the object at `key` if it is still the one `etag` (from `get` or `head`) names,
+        /// and says whether it did: false when it is gone or has been replaced since. A move
+        /// deletes its source this way, so a write that lands after the move read it is kept.
+        delete-if: func(key: string, etag: string) -> result<bool, error>;
         /// Whether the object at `key` here and the one at `other-key` on `other` are one object: a
         /// file reached through a link, or through two disks on the same directory or bucket. Writing
         /// one replaces the other, so a move between them would delete the file.
