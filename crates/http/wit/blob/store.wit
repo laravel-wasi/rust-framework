@@ -46,6 +46,10 @@ interface store {
         put: func(key: string, bytes: list<u8>, content-type: option<string>) -> result<metadata, error>;
         /// Deletes the object at `key`. Deleting a missing key succeeds.
         delete: func(key: string) -> result<_, error>;
+        /// Whether the object at `key` here and the one at `other-key` on `other` are one object: a
+        /// file reached through a link, or through two disks on the same directory or bucket. Writing
+        /// one replaces the other, so a move between them would delete the file.
+        same-object: func(key: string, other: borrow<disk>, other-key: string) -> result<bool, error>;
         /// Every object whose key starts with `prefix`, in key order.
         %list: func(prefix: option<string>) -> result<list<metadata>, error>;
     }

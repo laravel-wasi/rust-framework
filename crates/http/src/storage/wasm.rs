@@ -391,8 +391,11 @@ impl Disk {
     async fn transfer(&self, path: &str, destination: &Disk, to: &str, delete: bool) -> Result<()> {
         let path = normalize(path, false)?;
         let to = normalize(to, false)?;
-        if Arc::ptr_eq(&self.0, &destination.0) && path == to {
-            return Err(error::invalid_path(&path, "a file can't be copied onto itself"));
+        // The host knows when two keys are one file: through a link, or two disks on one directory or bucket.
+        if (self.0.name == destination.0.name && path == to)
+            || self.0.store.same_object(&path, &destination.0.store, &to)?
+        {
+            return Err(error::invalid_path(&path, "can't transfer a file onto itself"));
         }
         let (metadata, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
         destination.0.store.put(&to, &bytes, metadata.content_type.as_deref())?;
@@ -581,6 +584,13 @@ mod host {
         }
 
         #[track_caller]
+        pub(super) fn same_object(&self, key: &str, other: &Self, other_key: &str) -> Result<bool> {
+            self.disk
+                .same_object(key, &other.disk, other_key)
+                .map_err(|problem| fail(&self.name, key, problem))
+        }
+
+        #[track_caller]
         pub(super) fn list(&self, prefix: &str) -> Result<Vec<String>> {
             let prefix = (!prefix.is_empty()).then_some(prefix);
             let list = self
@@ -621,6 +631,10 @@ impl Store {
     }
 
     fn delete(&self, _key: &str) -> Result<()> {
+        match *self {}
+    }
+
+    fn same_object(&self, _key: &str, _other: &Self, _other_key: &str) -> Result<bool> {
         match *self {}
     }
 
