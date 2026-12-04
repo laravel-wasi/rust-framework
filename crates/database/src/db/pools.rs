@@ -69,17 +69,12 @@ pub(super) struct Host<DB: Backend> {
 }
 
 impl<DB: Backend> Host<DB> {
-    /// Points the pool at the host's next address after `error`, a refused first connection, unless
-    /// `tried` has covered them all.
-    fn next_address(&self, error: &sqlx::Error, tried: &mut usize) -> bool {
-        if *tried + 1 >= self.addresses.len() || self.pool.size() > 0 || !is_connection_refused(error) {
-            return false;
-        }
-        *tried += 1;
-        let next = (self.address.load(Ordering::Acquire) + 1) % self.addresses.len();
-        self.address.store(next, Ordering::Release);
-        self.pool.set_connect_options(self.addresses[next].clone());
-        true
+    fn attempt(&self) -> super::addresses::Attempt {
+        super::addresses::Attempt::new(&self.address)
+    }
+
+    fn next_address(&self, error: &sqlx::Error, attempt: &mut super::addresses::Attempt) -> bool {
+        is_connection_refused(error) && super::addresses::next(&self.pool, &self.addresses, &self.address, attempt)
     }
 }
 
@@ -459,10 +454,10 @@ impl Group {
             // `Send` checks walk.
             let deadline = tokio::time::Instant::now() + *entry.config.acquire_timeout;
             // A name with several addresses moves on from one that refuses, within the same deadline.
+            let mut attempt = pools[index].attempt();
             let mut result = lease(&pools[index], deadline).await;
-            let mut tried = 0;
             while let Err(error) = &result
-                && pools[index].next_address(error, &mut tried)
+                && pools[index].next_address(error, &mut attempt)
             {
                 result = lease(&pools[index], deadline).await;
             }
@@ -660,14 +655,8 @@ fn lazy_pools<DB: Backend>(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mo
     targets
         .into_iter()
         .map(|(source, host)| {
-            let mut addresses = DB::addresses(&source, &entry.base_path, host)?;
-            let options = addresses
-                .first()
-                .cloned()
-                .ok_or_else(|| crate::error::fail(format!("database `{}` has no address to connect to", entry.name)))?;
-            if addresses.len() < 2 {
-                addresses.clear();
-            }
+            let options = DB::options(&source, &entry.base_path, host)?;
+            let addresses = super::addresses::alternatives::<DB>(&options)?;
             let statements = Arc::new(config.init_sql.clone());
             let pool = match mode {
                 Mode::Configured => PoolOptions::<DB>::new()
@@ -696,7 +685,7 @@ fn lazy_pools<DB: Backend>(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mo
             Ok(Host {
                 pool: pool.min_connections(0).connect_lazy_with(options),
                 parking,
-                addresses: addresses.into(),
+                addresses,
                 address: Arc::new(AtomicUsize::new(0)),
             })
         })

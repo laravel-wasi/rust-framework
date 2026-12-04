@@ -40,6 +40,8 @@ mod error;
 mod fake;
 mod pending;
 mod request;
+#[cfg(target_os = "wasi")]
+mod resolve;
 mod response;
 mod retry;
 mod sending;

@@ -326,7 +326,7 @@ impl Client {
         let mut builder = reqwest::Client::builder();
         #[cfg(target_os = "wasi")]
         {
-            builder = builder.dns_resolver(InlineResolver);
+            builder = builder.dns_resolver(super::resolve::InlineResolver);
         }
         if !self.connect_timeout.is_zero() {
             builder = builder.connect_timeout(self.connect_timeout);
@@ -339,24 +339,6 @@ impl Client {
             .map_err(|error| InvalidRequest::new("the HTTP client couldn't be created").with_source(error));
 
         cache.get_or_init(|| transport).as_ref()
-    }
-}
-
-/// Resolves a name on the calling task. reqwest's default resolver blocks a thread from Tokio's
-/// blocking pool, and WASI has no threads to start one on.
-#[cfg(target_os = "wasi")]
-struct InlineResolver;
-
-#[cfg(target_os = "wasi")]
-impl reqwest::dns::Resolve for InlineResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        use std::net::ToSocketAddrs;
-
-        let addresses = (name.as_str(), 0)
-            .to_socket_addrs()
-            .map(|addresses| Box::new(addresses) as reqwest::dns::Addrs)
-            .map_err(Into::into);
-        Box::pin(std::future::ready(addresses))
     }
 }
 

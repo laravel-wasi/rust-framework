@@ -1,5 +1,6 @@
 //! Database connections and the query builder. The `laravel-rust` package documents them as `laravel::db`.
 
+mod addresses;
 mod backend;
 mod builder;
 #[doc(hidden)]
