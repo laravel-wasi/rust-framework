@@ -78,10 +78,13 @@ extern crate self as laravel;
     not(any(
         feature = "database-sqlite",
         feature = "database-postgres",
-        feature = "database-mysql"
+        feature = "database-mysql",
+        feature = "database-wasi"
     ))
 ))]
-compile_error!("enable a database driver feature: `database-sqlite`, `database-postgres` or `database-mysql`");
+compile_error!(
+    "enable a database driver feature: `database-sqlite`, `database-postgres`, `database-mysql` or `database-wasi`"
+);
 
 pub mod auth;
 pub mod broadcast;

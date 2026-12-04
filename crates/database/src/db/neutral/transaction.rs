@@ -47,13 +47,17 @@ pub enum AnyTransaction<'c> {
     /// A managed SQLite transaction.
     #[cfg(feature = "database-sqlite")]
     Sqlite(Transaction<'c, sqlx::Sqlite>),
+    /// A managed WASI/Workers SQLite-dialect transaction.
+    #[cfg(feature = "database-wasi")]
+    Wasi(Transaction<'c, sqlx_wasi::WasiDb>),
 }
 
 native_from!(
     AnyTransaction<'c>,
     Transaction<'c, sqlx::Postgres>,
     Transaction<'c, sqlx::MySql>,
-    Transaction<'c, sqlx::Sqlite>
+    Transaction<'c, sqlx::Sqlite>,
+    Transaction<'c, sqlx_wasi::WasiDb>
 );
 
 impl AnyTransaction<'_> {

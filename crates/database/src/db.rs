@@ -383,6 +383,8 @@ pub use sqlx;
 ///
 /// `Json(None::<i64>)` binds JSON `null`, and `None::<Json<i64>>` binds SQL NULL.
 pub use sqlx::types::Json;
+#[cfg(feature = "database-wasi")]
+pub use sqlx_wasi;
 
 struct Entry {
     id: u64,

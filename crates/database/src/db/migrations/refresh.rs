@@ -337,6 +337,8 @@ enum Database {
     MySql(sqlx::mysql::MySqlConnectOptions, String),
     #[cfg(feature = "database-sqlite")]
     Sqlite(sqlx::sqlite::SqliteConnectOptions, std::path::PathBuf),
+    #[cfg(feature = "database-wasi")]
+    Wasi(sqlx_wasi::WasiConnectOptions),
 }
 
 impl Database {
@@ -368,6 +370,11 @@ impl Database {
             let path = options.get_filename().to_owned();
             return Ok(Self::Sqlite(options, path));
         }
+        #[cfg(feature = "database-wasi")]
+        if sqlx_wasi::WasiDb::accepts(source) {
+            let options = sqlx_wasi::WasiDb::options(source, &entry.base_path, None)?;
+            return Ok(Self::Wasi(options));
+        }
         Err(unnamed())
     }
 
@@ -380,6 +387,8 @@ impl Database {
             Self::MySql(_, name) => format!("mysql:{name}"),
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(_, path) => format!("sqlite:{}", path.display()),
+            #[cfg(feature = "database-wasi")]
+            Self::Wasi(options) => format!("wasi:{}", options.name()),
         };
         format!("{:016x}", fnv1a(identity.bytes()))
     }
@@ -401,6 +410,8 @@ impl Database {
             Self::MySql(_, name) => Some(name.len()),
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(..) => None,
+            #[cfg(feature = "database-wasi")]
+            Self::Wasi(..) => None,
         };
         // PostgreSQL truncates longer names, and MySQL refuses them. Leave room for an underscore and
         // up to four digits of the slot's number.
@@ -441,6 +452,11 @@ impl Database {
                         .create_if_missing(true),
                 )
             }
+            #[cfg(feature = "database-wasi")]
+            Self::Wasi(options) => {
+                let name = format!("{}_{suffix}", options.name());
+                Source::Wasi(sqlx_wasi::WasiConnectOptions::new(name))
+            }
         }
     }
 }
@@ -453,6 +469,11 @@ fn is_in_memory(entry: &Entry) -> bool {
 
         return sqlx::Sqlite::options(&entry.config.source, &entry.base_path, None)
             .is_ok_and(|options| options.to_url_lossy().as_str().contains("mode=memory"));
+    }
+    #[cfg(feature = "database-wasi")]
+    if sqlx_wasi::WasiDb::accepts(&entry.config.source) {
+        return sqlx_wasi::WasiDb::options(&entry.config.source, &entry.base_path, None)
+            .is_ok_and(|options| options.name() == ":memory:");
     }
     let _ = entry;
     false

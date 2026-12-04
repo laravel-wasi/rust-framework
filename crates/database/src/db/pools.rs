@@ -1,11 +1,21 @@
+#![cfg_attr(
+    not(any(
+        feature = "database-sqlite",
+        feature = "database-postgres",
+        feature = "database-mysql"
+    )),
+    allow(dead_code)
+)]
+
 use std::any::Any;
 use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::future::{BoxFuture, join_all};
+use laravel_rt::Instant;
 use sqlx::pool::{PoolConnection, PoolOptions};
 use sqlx::{ConnectOptions as _, Connection as _, Pool, SqlStr};
 use sqlx_core::transaction::TransactionManager;
@@ -168,10 +178,18 @@ async fn sweep<DB: Backend>(parking: Weak<Parking<DB>>) {
     }
 }
 
+enum LeasedConnection<DB: Backend> {
+    Pooled(PoolConnection<DB>),
+    Direct(DB::Connection),
+}
+
 /// A connection one of the framework's queries or transactions holds. Once marked clean, it's parked
 /// for the next query when dropped. Otherwise it goes back to `SQLx`, which tests it on check-in.
+///
+/// Backends without a `sqlx::Pool` (such as `sqlx_wasi::WasiDb`) use [`Self::direct`], which holds
+/// the connection directly without pooling or background tasks.
 pub struct Lease<DB: Backend> {
-    connection: Option<PoolConnection<DB>>,
+    connection: Option<LeasedConnection<DB>>,
     parking: Option<(Arc<Parking<DB>>, OwnedSemaphorePermit)>,
     leased_at: Instant,
     clean: bool,
@@ -187,6 +205,16 @@ impl<DB: Backend> std::fmt::Debug for Lease<DB> {
 }
 
 impl<DB: Backend> Lease<DB> {
+    /// Wrap a direct, non-pooled connection (used by `sqlx_wasi::WasiDb`).
+    pub(super) fn direct(connection: DB::Connection) -> Self {
+        Self {
+            connection: Some(LeasedConnection::Direct(connection)),
+            parking: None,
+            leased_at: Instant::now(),
+            clean: false,
+        }
+    }
+
     /// Mark the connection free of unread results and open transactions, after a statement on it ran to
     /// completion.
     pub(super) const fn mark_clean(&mut self) {
@@ -196,41 +224,57 @@ impl<DB: Backend> Lease<DB> {
     /// Close the connection when the lease drops instead of reusing it.
     pub(super) fn close_on_drop(&mut self) {
         self.clean = false;
-        self.connection
-            .as_mut()
-            .expect("a lease holds its connection until dropped")
-            .close_on_drop();
+        if let Some(LeasedConnection::Pooled(connection)) = self.connection.as_mut() {
+            connection.close_on_drop();
+        }
     }
 
     /// Hand the connection to application code, which the framework can't tell is clean.
-    pub(super) fn into_native(mut self) -> PoolConnection<DB> {
-        self.connection
+    pub(super) fn into_native(mut self) -> Result<PoolConnection<DB>> {
+        match self
+            .connection
             .take()
             .expect("a lease holds its connection until dropped")
+        {
+            LeasedConnection::Pooled(connection) => Ok(connection),
+            LeasedConnection::Direct(_) => Err(crate::error::fail(
+                "this database backend uses direct transport connections and has no `sqlx::Pool`",
+            )),
+        }
     }
 }
 
 impl<DB: Backend> Deref for Lease<DB> {
-    type Target = PoolConnection<DB>;
+    type Target = DB::Connection;
 
     fn deref(&self) -> &Self::Target {
-        self.connection
+        match self
+            .connection
             .as_ref()
             .expect("a lease holds its connection until dropped")
+        {
+            LeasedConnection::Pooled(connection) => connection,
+            LeasedConnection::Direct(connection) => connection,
+        }
     }
 }
 
 impl<DB: Backend> DerefMut for Lease<DB> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.connection
+        match self
+            .connection
             .as_mut()
             .expect("a lease holds its connection until dropped")
+        {
+            LeasedConnection::Pooled(connection) => connection,
+            LeasedConnection::Direct(connection) => connection,
+        }
     }
 }
 
 impl<DB: Backend> Drop for Lease<DB> {
     fn drop(&mut self) {
-        let Some(connection) = self.connection.take() else {
+        let Some(LeasedConnection::Pooled(connection)) = self.connection.take() else {
             return;
         };
         // Park before the permit drops, so the query that gets the permit finds the connection.
@@ -529,7 +573,9 @@ fn lease<DB: Backend>(
         let Some(parking) = parking else {
             let probe = probe.filter(|_| pool.size() == 0);
             return Ok(Lease {
-                connection: Some(acquire_from_pool(&pool, deadline, probe).await?),
+                connection: Some(LeasedConnection::Pooled(
+                    acquire_from_pool(&pool, deadline, probe).await?,
+                )),
                 parking: None,
                 leased_at: Instant::now(),
                 clean: false,
@@ -545,7 +591,7 @@ fn lease<DB: Backend>(
             None => (acquire_from_pool(&pool, deadline, probe).await?, Instant::now()),
         };
         Ok(Lease {
-            connection: Some(connection),
+            connection: Some(LeasedConnection::Pooled(connection)),
             parking: Some((parking, permit)),
             leased_at,
             clean: false,
@@ -769,6 +815,10 @@ fn test_pool<DB: Backend>(
 fn is_sqlite(source: &Source) -> bool {
     #[cfg(feature = "database-sqlite")]
     if sqlx::Sqlite::accepts(source) {
+        return true;
+    }
+    #[cfg(feature = "database-wasi")]
+    if sqlx_wasi::WasiDb::accepts(source) {
         return true;
     }
     let _ = source;

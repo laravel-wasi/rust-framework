@@ -1,0 +1,263 @@
+#![cfg(feature = "database-wasi")]
+
+use std::sync::Arc;
+
+use laravel::Application;
+use laravel::config::Env;
+use laravel::config::database::{ConnectionConfig, Database};
+use laravel::db::sqlx_wasi::{self, MemorySqlTransport, SqlTransport, WasiConnectOptions};
+use laravel::db::{self, DatabaseManager, Driver, Json, col, is_unique_violation, values};
+
+fn app_with_wasi_memory() -> Application {
+    let transport: Arc<dyn SqlTransport> = Arc::new(MemorySqlTransport::new());
+    Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.database.default = "wasi".into();
+            config.database.connections.insert(
+                "wasi".into(),
+                ConnectionConfig::wasi_transport("test-mem", Arc::clone(&transport)),
+            );
+        })
+        .create()
+}
+
+#[tokio::test]
+async fn wasi_schema_crud_query_builder_and_aggregates() -> laravel::Result<()> {
+    let app = app_with_wasi_memory();
+    app.scope(async || {
+        let conn = db::default_connection()?;
+        assert_eq!(conn.driver(), Driver::Sqlite);
+
+        // No sqlx::Pool on WasiDb: acquiring a native PoolConnection returns a clear error.
+        let typed = conn.typed::<sqlx_wasi::WasiDb>()?;
+        let pool_err = typed.acquire().await.expect_err("WasiDb must not use sqlx::Pool");
+        assert!(
+            pool_err.to_string().contains("sqlx::Pool"),
+            "unexpected error: {pool_err}"
+        );
+
+        // Schema creation via connection.schema()
+        conn.schema()
+            .create("users", |table| {
+                table.id();
+                table.string("name");
+                table.string("email").unique();
+                table.integer("age").nullable();
+                table.boolean("active").default(true);
+            })
+            .await?;
+
+        conn.schema()
+            .create("posts", |table| {
+                table.id();
+                table.integer("user_id");
+                table.string("title");
+                table.integer("views").default(0);
+            })
+            .await?;
+
+        // Insert via query builder
+        let alice_id = db::table("users")
+            .insert_get_id(
+                values! {
+                    "name": "Alice",
+                    "email": "alice@example.com",
+                    "age": 30_i64,
+                    "active": true,
+                },
+                "id",
+            )
+            .await?;
+        let bob_id = db::table("users")
+            .insert_get_id(
+                values! {
+                    "name": "Bob",
+                    "email": "bob@example.com",
+                    "age": 25_i64,
+                    "active": false,
+                },
+                "id",
+            )
+            .await?;
+        assert_eq!(alice_id, 1);
+        assert_eq!(bob_id, 2);
+
+        // Unique violation detection
+        let dup = db::table("users")
+            .insert(values! {
+                "name": "Alice 2",
+                "email": "alice@example.com",
+            })
+            .await
+            .expect_err("duplicate email must fail");
+        assert!(is_unique_violation(&dup), "expected unique violation, got: {dup}");
+
+        // Query builder selects, filters, ordering, and limits
+        let active_rows: Vec<(i64, String, Option<i64>)> = db::table("users")
+            .select(["id", "name", "age"])
+            .filter(col("active").eq(true))
+            .order_by("id")
+            .get()
+            .await?;
+        assert_eq!(active_rows.len(), 1);
+        assert_eq!(active_rows[0].1, "Alice");
+        assert_eq!(active_rows[0].2, Some(30));
+
+        // Update & delete
+        let updated = db::table("users")
+            .filter(col("id").eq(bob_id))
+            .update(values! { "age": 26_i64 })
+            .await?;
+        assert_eq!(updated, 1);
+
+        // Posts + JOIN + aggregates
+        db::table("posts")
+            .insert([
+                values! { "user_id": alice_id, "title": "Hello WASI", "views": 100_i64 },
+                values! { "user_id": alice_id, "title": "Hello Workers", "views": 250_i64 },
+                values! { "user_id": bob_id, "title": "Draft", "views": 5_i64 },
+            ])
+            .await?;
+
+        assert_eq!(db::table("posts").count().await?, 3);
+        assert_eq!(db::table("posts").filter(col("user_id").eq(alice_id)).count().await?, 2);
+
+        let joined = db::query!(
+            "SELECT u.name, p.title, p.views FROM posts p JOIN users u ON u.id = p.user_id ORDER BY p.views DESC"
+        )
+        .select()
+        .await?;
+        assert_eq!(joined.len(), 3);
+        assert_eq!(joined[0].try_get::<String>("name")?, "Alice");
+        assert_eq!(joined[0].try_get::<String>("title")?, "Hello Workers");
+        assert_eq!(joined[0].try_get::<i64>("views")?, 250);
+
+        let deleted = db::table("posts").filter(col("user_id").eq(bob_id)).delete().await?;
+        assert_eq!(deleted, 1);
+        assert_eq!(db::table("posts").count().await?, 2);
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_transactions_savepoints_and_json_types() -> laravel::Result<()> {
+    let app = app_with_wasi_memory();
+    app.scope(async || {
+        db::query!("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, meta TEXT)")
+            .statement()
+            .await?;
+
+        // Committed transaction
+        db::transaction(async |tx| {
+            let label = "committed";
+            let payload = Json(serde_json::json!({ "env": "wasi", "ok": true }));
+            db::query!(tx, "INSERT INTO items (label, meta) VALUES ({label}, {payload})")
+                .insert()
+                .await?;
+            Ok(())
+        })
+        .await?;
+
+        // Rolled back transaction
+        let res: laravel::Result<()> = db::transaction(async |tx| {
+            let label = "rolled_back";
+            db::query!(tx, "INSERT INTO items (label) VALUES ({label})")
+                .insert()
+                .await?;
+            Err(anyhow::anyhow!("force rollback").into())
+        })
+        .await;
+        assert!(res.is_err());
+
+        // Nested savepoint rollback inside committed outer transaction
+        db::transaction(async |tx| {
+            db::query!(tx, "INSERT INTO items (label) VALUES ('outer')")
+                .insert()
+                .await?;
+
+            let inner: laravel::Result<()> = db::transaction(async |sp| {
+                db::query!(sp, "INSERT INTO items (label) VALUES ('inner_aborted')")
+                    .insert()
+                    .await?;
+                Err(anyhow::anyhow!("abort savepoint").into())
+            })
+            .await;
+            assert!(inner.is_err());
+
+            Ok(())
+        })
+        .await?;
+
+        let rows = db::query!("SELECT label, meta FROM items ORDER BY id ASC")
+            .select()
+            .await?;
+        let labels: Vec<String> = rows
+            .iter()
+            .map(|r| r.try_get::<String>("label"))
+            .collect::<laravel::Result<_>>()?;
+        assert_eq!(labels, vec!["committed", "outer"]);
+
+        let meta: Json<serde_json::Value> = rows[0].try_get("meta")?;
+        assert_eq!(meta.0["env"], "wasi");
+        assert_eq!(meta.0["ok"], true);
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_url_registry_and_batch_only_transport() -> laravel::Result<()> {
+    let transport = Arc::new(MemorySqlTransport::batch_only());
+    sqlx_wasi::register_transport("d1-suite-test", transport);
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.database.default = "d1".into();
+            config
+                .database
+                .connections
+                .insert("d1".into(), ConnectionConfig::new("d1://d1-suite-test"));
+        })
+        .create();
+
+    let result = app
+        .scope(async || {
+            db::query!("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL)")
+                .statement()
+                .await?;
+
+            db::transaction(async |tx| {
+                db::query!(tx, "INSERT INTO events (kind) VALUES ('a')")
+                    .insert()
+                    .await?;
+                db::query!(tx, "INSERT INTO events (kind) VALUES ('b')")
+                    .insert()
+                    .await?;
+                Ok(())
+            })
+            .await?;
+
+            let count: i64 = db::query!("SELECT COUNT(*) AS n FROM events")
+                .select_one()
+                .await?
+                .expect("count row")
+                .try_get("n")?;
+            assert_eq!(count, 2);
+
+            // Standalone DatabaseManager::connect with WasiConnectOptions::in_memory()
+            let direct = DatabaseManager::new(&Database::default(), "/tmp")
+                .connect(ConnectionConfig::wasi(WasiConnectOptions::in_memory()))?;
+            assert_eq!(direct.driver(), Driver::Sqlite);
+
+            Ok(())
+        })
+        .await;
+
+    sqlx_wasi::unregister_transport("d1-suite-test");
+    result
+}

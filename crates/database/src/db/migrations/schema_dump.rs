@@ -1,3 +1,12 @@
+#![cfg_attr(
+    not(any(
+        feature = "database-sqlite",
+        feature = "database-postgres",
+        feature = "database-mysql"
+    )),
+    allow(dead_code, unused_imports, unused_variables, unreachable_code)
+)]
+
 //! Schema dumps: `schema:dump` writes the database's schema to a file with the database's own
 //! command-line client, and `migrate` loads it into a database that no migration has run on.
 
@@ -131,6 +140,12 @@ impl SchemaFile {
 /// Returns an error when the database's client isn't installed or fails, or the file can't be
 /// written.
 pub async fn dump(connection: &AnyConnection, path: &Path, migration_data: bool) -> Result<()> {
+    #[cfg(feature = "database-wasi")]
+    if matches!(connection, AnyConnection::Wasi(_)) {
+        return Err(crate::error::fail(
+            "schema dump is not supported on WASI transport connections",
+        ));
+    }
     let migration_data = migration_data && connection.schema().has_table("migrations").await?;
     let dumped = match connection.driver() {
         #[cfg(feature = "database-postgres")]
@@ -254,6 +269,12 @@ async fn dump_sqlite(connection: &AnyConnection, migration_data: bool) -> Result
 /// Returns an error when the database's client isn't installed or fails, or a statement in the
 /// dump fails.
 pub async fn load(connection: &AnyConnection, dump: &SchemaFile) -> Result<()> {
+    #[cfg(feature = "database-wasi")]
+    if matches!(connection, AnyConnection::Wasi(_)) {
+        let sql = String::from_utf8_lossy(dump.contents()).into_owned();
+        connection.query(sqlx::AssertSqlSafe(sql)).unprepared().await?;
+        return Ok(());
+    }
     match connection.driver() {
         #[cfg(feature = "database-postgres")]
         Driver::Postgres => {

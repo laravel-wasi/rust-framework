@@ -1,0 +1,109 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, OnceLock, RwLock};
+
+use async_trait::async_trait;
+
+/// A dynamically typed SQL parameter or column value exchanged across [`SqlTransport`].
+///
+/// Mirrors the five SQLite storage classes (`NULL`, `INTEGER`, `REAL`, `TEXT`, `BLOB`) and
+/// matches `laravel-wasi-platform::SqlValue` 1:1.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SqlValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+/// One row returned by a SQL query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SqlRow {
+    pub values: Vec<SqlValue>,
+}
+
+/// The result of executing a single SQL statement.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SqlQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<SqlRow>,
+    pub rows_affected: u64,
+    pub last_insert_rowid: Option<i64>,
+}
+
+/// One parameterized statement in a [`SqlTransport::batch`] call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SqlStatement {
+    pub sql: String,
+    pub params: Vec<SqlValue>,
+}
+
+/// Errors returned by a [`SqlTransport`] implementation.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum SqlError {
+    #[error("no such database: {0}")]
+    NoSuchDatabase(String),
+    #[error("database access denied: {0}")]
+    AccessDenied(String),
+    #[error("sql query error: {0}")]
+    Query(String),
+    #[error("unsupported sql operation: {0}")]
+    Unsupported(String),
+    #[error("sql transport I/O error: {0}")]
+    Io(String),
+}
+
+/// The async SQL transport boundary that [`crate::WasiDb`] executes SQLite-dialect SQL against.
+///
+/// Implementations include:
+/// - [`crate::MemorySqlTransport`] for pure-Rust in-memory execution on native, WASI, and Workers.
+/// - Host SQLite / Spin SQLite / Cloudflare D1 adapters (wired in C3).
+#[async_trait]
+pub trait SqlTransport: Send + Sync + fmt::Debug {
+    /// Execute a single SQL statement with positional `?` parameters.
+    async fn execute(&self, statement: &str, params: &[SqlValue]) -> Result<SqlQueryResult, SqlError>;
+
+    /// Execute a batch of statements atomically where supported.
+    async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<SqlQueryResult>, SqlError> {
+        let mut results = Vec::with_capacity(statements.len());
+        for stmt in statements {
+            results.push(self.execute(&stmt.sql, &stmt.params).await?);
+        }
+        Ok(results)
+    }
+
+    /// Whether this transport supports interactive `BEGIN` / `COMMIT` / `ROLLBACK` / `SAVEPOINT`
+    /// statements across separate `execute` calls.
+    ///
+    /// Transports that only support atomic transactions via [`Self::batch`] (such as Cloudflare D1)
+    /// return `false`, causing [`crate::WasiTransactionManager`] to buffer statements until commit.
+    fn supports_interactive_transactions(&self) -> bool {
+        true
+    }
+}
+
+fn registry() -> &'static RwLock<HashMap<String, Arc<dyn SqlTransport>>> {
+    static REGISTRY: OnceLock<RwLock<HashMap<String, Arc<dyn SqlTransport>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Register a named [`SqlTransport`] so URL-based connections (e.g. `wasi-sqlite://default` or
+/// `d1://DB`) resolve to it.
+pub fn register_transport(name: impl Into<String>, transport: Arc<dyn SqlTransport>) {
+    let mut guard = registry().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.insert(name.into(), transport);
+}
+
+/// Look up a previously registered [`SqlTransport`] by logical name.
+#[must_use]
+pub fn get_transport(name: &str) -> Option<Arc<dyn SqlTransport>> {
+    let guard = registry().read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.get(name).cloned()
+}
+
+/// Remove a registered [`SqlTransport`] by logical name.
+pub fn unregister_transport(name: &str) -> Option<Arc<dyn SqlTransport>> {
+    let mut guard = registry().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.remove(name)
+}

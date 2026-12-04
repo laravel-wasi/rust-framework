@@ -152,15 +152,14 @@ fn decode_error(index: usize, error: impl Into<sqlx::error::BoxDynError>) -> sql
 /// `23:17:41.123456`, `1999-12-31 23:17:41.5`, and `2024-02-29T17:47:41+00:00`, with 0, 3, 6, or 9
 /// fractional digits. Reads also accept a `T` or space between the date and time, minutes without
 /// seconds, and a `Z` or `+hh:mm` offset, which a timestamp applies and the others ignore.
-#[cfg(feature = "database-sqlite")]
+#[cfg(any(feature = "database-sqlite", feature = "database-wasi"))]
 pub(super) mod sqlite {
     use std::fmt::Write as _;
 
     use jiff::civil::{Date, DateTime, Time};
     use jiff::tz::Offset;
     use jiff::{Span, Timestamp};
-    use sqlx::sqlite::SqliteRow;
-    use sqlx::{Row as _, TypeInfo as _, ValueRef as _};
+    use sqlx::{ColumnIndex, Decode, Row, TypeInfo as _, ValueRef as _};
 
     use crate::Result;
     use crate::error::fail;
@@ -226,7 +225,12 @@ pub(super) mod sqlite {
         written.expect("writing to a string succeeds");
     }
 
-    pub(in super::super) fn decode_date(row: &SqliteRow, index: usize) -> Result<Date> {
+    pub(in super::super) fn decode_date<R>(row: &R, index: usize) -> Result<Date>
+    where
+        R: Row,
+        usize: ColumnIndex<R>,
+        for<'r> &'r str: Decode<'r, R::Database>,
+    {
         let text = text(row, index)?;
         let mut parser = Parser(text.as_bytes());
         parser
@@ -235,7 +239,12 @@ pub(super) mod sqlite {
             .ok_or_else(|| invalid("date", text))
     }
 
-    pub(in super::super) fn decode_time(row: &SqliteRow, index: usize) -> Result<Time> {
+    pub(in super::super) fn decode_time<R>(row: &R, index: usize) -> Result<Time>
+    where
+        R: Row,
+        usize: ColumnIndex<R>,
+        for<'r> &'r str: Decode<'r, R::Database>,
+    {
         let text = text(row, index)?;
         let mut parser = Parser(text.as_bytes());
         parser
@@ -245,7 +254,14 @@ pub(super) mod sqlite {
     }
 
     /// A date and time in the zone it was written in, ignoring any offset.
-    pub(in super::super) fn decode_datetime(row: &SqliteRow, index: usize) -> Result<DateTime> {
+    pub(in super::super) fn decode_datetime<R>(row: &R, index: usize) -> Result<DateTime>
+    where
+        R: Row,
+        usize: ColumnIndex<R>,
+        for<'r> &'r str: Decode<'r, R::Database>,
+        for<'r> i64: Decode<'r, R::Database>,
+        for<'r> f64: Decode<'r, R::Database>,
+    {
         match number(row, index)? {
             // Civil dates reach further than timestamps, so convert without a `Timestamp`...
             Some((seconds, nanos)) => {
@@ -269,7 +285,14 @@ pub(super) mod sqlite {
     }
 
     /// An instant, where a date and time without an offset is in UTC.
-    pub(in super::super) fn decode_timestamp(row: &SqliteRow, index: usize) -> Result<Timestamp> {
+    pub(in super::super) fn decode_timestamp<R>(row: &R, index: usize) -> Result<Timestamp>
+    where
+        R: Row,
+        usize: ColumnIndex<R>,
+        for<'r> &'r str: Decode<'r, R::Database>,
+        for<'r> i64: Decode<'r, R::Database>,
+        for<'r> f64: Decode<'r, R::Database>,
+    {
         match number(row, index)? {
             Some((seconds, nanos)) => Ok(Timestamp::new(seconds, nanos as i32)?),
             None => {
@@ -280,7 +303,12 @@ pub(super) mod sqlite {
         }
     }
 
-    fn text(row: &SqliteRow, index: usize) -> Result<&str> {
+    fn text<R>(row: &R, index: usize) -> Result<&str>
+    where
+        R: Row,
+        usize: ColumnIndex<R>,
+        for<'r> &'r str: Decode<'r, R::Database>,
+    {
         if row.try_get_raw(index)?.is_null() {
             return Err(native(sqlx::Error::ColumnDecode {
                 index: index.to_string(),
@@ -293,7 +321,13 @@ pub(super) mod sqlite {
 
     /// Unix seconds and nanoseconds from an INTEGER of seconds, or from a REAL Julian day number,
     /// which SQLite's own date and time functions return.
-    fn number(row: &SqliteRow, index: usize) -> Result<Option<(i64, u32)>> {
+    fn number<R>(row: &R, index: usize) -> Result<Option<(i64, u32)>>
+    where
+        R: Row,
+        usize: ColumnIndex<R>,
+        for<'r> i64: Decode<'r, R::Database>,
+        for<'r> f64: Decode<'r, R::Database>,
+    {
         match row.try_get_raw(index)?.type_info().name() {
             "INTEGER" => Ok(Some((row.try_get_unchecked(index)?, 0))),
             "REAL" => julian(row.try_get_unchecked(index)?).map(Some),

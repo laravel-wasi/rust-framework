@@ -427,7 +427,7 @@ impl<'c, DB: Backend> Transaction<'c, DB> {
             }
             callbacks::run_committed(callbacks, cut_off).await
         };
-        let task = tokio::spawn(tracing::Instrument::instrument(commit, tracing::Span::current()));
+        let task = laravel_rt::spawn(tracing::Instrument::instrument(commit, tracing::Span::current()));
         task.await.unwrap_or_else(|error| Err(error.into()))
     }
 
@@ -865,7 +865,7 @@ impl<DB: Backend> Locked<DB> {
         };
         let span = super::query::span(driver, sql.as_str());
         let connection: &mut DB::Connection = &mut self.physical.connection;
-        let started = std::time::Instant::now();
+        let started = laravel_rt::Instant::now();
         let result = tracing::Instrument::instrument(
             async {
                 match command {
@@ -1032,7 +1032,7 @@ impl<DB: Backend> Drop for Physical<DB> {
 /// How a backend turns foreign key checks off and on for one connection. They're a session
 /// setting, and SQLite ignores its setting inside a transaction, so they change before a
 /// transaction begins on the connection and after it ends.
-#[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
+#[cfg(any(feature = "database-mysql", feature = "database-sqlite", feature = "database-wasi"))]
 pub(super) trait ForeignKeyChecks: Backend {
     fn enabled(connection: &mut Self::Connection) -> BoxFuture<'_, Result<bool>>;
     fn set(connection: &mut Self::Connection, enabled: bool) -> BoxFuture<'_, Result<()>>;
@@ -1040,6 +1040,22 @@ pub(super) trait ForeignKeyChecks: Backend {
 
 #[cfg(feature = "database-sqlite")]
 impl ForeignKeyChecks for sqlx::Sqlite {
+    fn enabled(connection: &mut Self::Connection) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move { Ok(sqlx::query_scalar("pragma foreign_keys").fetch_one(connection).await?) })
+    }
+
+    fn set(connection: &mut Self::Connection, enabled: bool) -> BoxFuture<'_, Result<()>> {
+        let sql = if enabled {
+            "pragma foreign_keys = on"
+        } else {
+            "pragma foreign_keys = off"
+        };
+        Box::pin(async move { Ok(sqlx::raw_sql(sql).execute(connection).await.map(drop)?) })
+    }
+}
+
+#[cfg(feature = "database-wasi")]
+impl ForeignKeyChecks for sqlx_wasi::WasiDb {
     fn enabled(connection: &mut Self::Connection) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move { Ok(sqlx::query_scalar("pragma foreign_keys").fetch_one(connection).await?) })
     }
@@ -1077,12 +1093,12 @@ impl ForeignKeyChecks for sqlx::MySql {
 
 /// Foreign key checks turned off on a connection. Dropping it before [`Self::restore`] discards
 /// the connection, so the pool never hands out a connection without checks.
-#[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
+#[cfg(any(feature = "database-mysql", feature = "database-sqlite", feature = "database-wasi"))]
 pub(super) struct ForeignKeysOff<DB: Backend> {
     pinned: Option<Pinned<DB>>,
 }
 
-#[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
+#[cfg(any(feature = "database-mysql", feature = "database-sqlite", feature = "database-wasi"))]
 impl<DB: ForeignKeyChecks> ForeignKeysOff<DB> {
     /// Turn checks off on the connection, outside any transaction. Returns `None` when they were off.
     pub(super) async fn turn_off(pinned: &Pinned<DB>) -> Result<Option<Self>> {
@@ -1112,7 +1128,7 @@ impl<DB: ForeignKeyChecks> ForeignKeysOff<DB> {
     }
 }
 
-#[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
+#[cfg(any(feature = "database-mysql", feature = "database-sqlite", feature = "database-wasi"))]
 impl<DB: Backend> Drop for ForeignKeysOff<DB> {
     fn drop(&mut self) {
         if let Some(pinned) = &self.pinned {

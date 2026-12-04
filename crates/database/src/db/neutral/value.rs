@@ -360,11 +360,19 @@ impl From<&&ZonedDateTime> for Value<'_> {
     }
 }
 
-#[cfg(any(feature = "database-postgres", feature = "database-sqlite"))]
+#[cfg(any(
+    feature = "database-postgres",
+    feature = "database-sqlite",
+    feature = "database-wasi"
+))]
 #[derive(Debug)]
 pub(super) struct SignedInteger(pub u64);
 
-#[cfg(any(feature = "database-postgres", feature = "database-sqlite"))]
+#[cfg(any(
+    feature = "database-postgres",
+    feature = "database-sqlite",
+    feature = "database-wasi"
+))]
 impl<DB: sqlx::Database> sqlx::Type<DB> for SignedInteger
 where
     i64: sqlx::Type<DB>,
@@ -374,7 +382,11 @@ where
     }
 }
 
-#[cfg(any(feature = "database-postgres", feature = "database-sqlite"))]
+#[cfg(any(
+    feature = "database-postgres",
+    feature = "database-sqlite",
+    feature = "database-wasi"
+))]
 impl<'q, DB: sqlx::Database> sqlx::Encode<'q, DB> for SignedInteger
 where
     i64: sqlx::Encode<'q, DB>,
