@@ -26,6 +26,8 @@ minijinja = ["dep:minijinja"]
 opentelemetry = ["laravel_core/opentelemetry", "laravel_client/opentelemetry"]
 redis = ["dep:redis", "laravel_redis/redis", "laravel_cache/redis"]
 s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-smithy-http-client"]
+# Disks on `wasm32-wasip2` through the laravel-wasi host's `laravel-wasi:blob` interface.
+host-blob = ["dep:wit-bindgen"]
 
 [dependencies]
 laravel_client.workspace = true
@@ -102,6 +104,7 @@ reqwest.workspace = true
 # WASI has Tokio's timers and sockets, so server-sent events keep their keep-alive there. Workers has neither.
 [target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
 axum = { workspace = true, features = ["tokio"] }
+wit-bindgen = { version = "0.57", optional = true }
 
 [dev-dependencies]
 # The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them

@@ -3,6 +3,8 @@
 mod bucket;
 mod disk;
 mod error;
+#[cfg(test)]
+mod keys;
 mod laravel_cloud;
 mod local;
 #[cfg(feature = "s3")]

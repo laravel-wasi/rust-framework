@@ -39,7 +39,9 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/http/src/http/{file.rs,request.rs,middleware/proxies.rs}`, `crates/http/src/routing/table.rs` | `ServeFile` and `ServeDir` are imported from the stand-ins on WebAssembly, and `ConnectInfo` on Workers |
 | `crates/http/src/{http/sse.rs,view/reload.rs}` | No keep-alive timer on Workers, where Axum's needs Tokio's |
 | `tests/workspace_layout.rs`, `tests/module_layers.rs` | Register `crates/rt`, `crates/wasi` and `vendor/vite` |
-| `src/lib.rs`, `Cargo.toml` | Declare `entry`, which holds `laravel::main!`, and link `laravel-wasi-entry`. `storage` is the HTTP crate's stand-in on WebAssembly. Axum's `http1` and `tokio`, which `axum::serve` needs, are named for the facade; `tracing-appender` is native-only |
+| `src/lib.rs`, `Cargo.toml` | Declare `entry`, which holds `laravel::main!`, and link `laravel-wasi-entry`. `storage` is the HTTP crate's WebAssembly module, public there, and `host-blob` turns on its host disks. Axum's `http1` and `tokio`, which `axum::serve` needs, are named for the facade; `tracing-appender` is native-only |
+| `crates/http/src/storage.rs` | Declares `storage/keys.rs` for tests, so its tests run natively |
+| `crates/http/Cargo.toml` | The `host-blob` feature, which links `wit-bindgen` on WASI for `storage/wasm.rs` |
 | `src/foundation/{mod.rs,logging.rs}` | On WebAssembly `tracing_appender` names `appender.rs` |
 | `src/foundation/console.rs`, `crates/rt/Cargo.toml` | The runtime `run` blocks on comes from `laravel_rt::runtime`: Tokio's multi-thread one natively, a current-thread one on WASI |
 | `crates/schedule/src/{process/driver.rs,process/mod.rs,schedule/commands.rs,schedule/task.rs}`, `crates/core/src/rt.rs` | `tokio::process` is named through `laravel_core::rt::process` |
@@ -77,7 +79,9 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 |---|---|
 | `crates/rt` | `laravel_rt`, the runtime shim core links on Workers: spawn, timers and clocks over JavaScript there, Tokio elsewhere |
 | `crates/core/src/rt.rs` | The one place core picks its runtime: Tokio natively and on WASI, `laravel_rt` on Workers |
-| `crates/http/src/storage/wasm.rs` | Stands in for `storage` on WebAssembly until disks are backed by the host's blob stores: the same names, and every operation fails as unsupported |
+| `crates/http/src/storage/wasm.rs` | `storage` on WebAssembly: the same names, with each disk the laravel-wasi host's disk of that name over `laravel-wasi:blob/store` under the `host-blob` feature on WASI. Without it, and on Workers, opening a disk fails as unsupported |
+| `crates/http/src/storage/keys.rs` | A WebAssembly disk's paths normalized to keys, and its listings grouped from keys |
+| `crates/http/wit/blob/store.wit` | A copy of the laravel-wasi host's `laravel-wasi:blob/store@0.1.0`, which `host-blob` binds |
 | `crates/rt/src/fs.rs` | `tokio::fs` for WebAssembly, straight on `std::fs`: Tokio's needs a thread pool. It works on WASI and fails as unsupported on Workers |
 | `crates/rt/src/process.rs` | `tokio::process` for WebAssembly: a command can be built, and fails to start as unsupported |
 | `crates/http/src/http/no_files.rs` | `ServeFile` and `ServeDir` for WebAssembly: no file is ever found |
