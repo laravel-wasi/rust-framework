@@ -266,11 +266,25 @@ fn postgres_address(options: sqlx::postgres::PgConnectOptions) -> Result<sqlx::p
     {
         return Ok(options);
     }
-    let address = (host, options.get_port())
+    let addresses: Vec<_> = (host, options.get_port())
         .to_socket_addrs()
-        .ok()
-        .and_then(|mut addresses| addresses.next())
-        .ok_or_else(|| crate::error::fail(format!("the database host `{host}` couldn't be resolved")))?;
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    // SQLx connects to one address, so a name with several (`localhost` as `::1` and `127.0.0.1`)
+    // uses the first that accepts a connection, as a resolving client would.
+    let address = match addresses.as_slice() {
+        [] => {
+            return Err(crate::error::fail(format!(
+                "the database host `{host}` couldn't be resolved"
+            )));
+        }
+        [only] => *only,
+        [first, ..] => addresses
+            .iter()
+            .copied()
+            .find(|address| std::net::TcpStream::connect(address).is_ok())
+            .unwrap_or(*first),
+    };
     Ok(options.hostaddr(address.ip()))
 }
 
