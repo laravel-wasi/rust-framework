@@ -357,6 +357,107 @@ async fn wasi_memory_url_persists_state_across_leases_and_isolates_connections()
             .try_get("n")?;
         assert_eq!(count, 1);
 
+        // Documented outside_transaction() audit pattern: rollback preserves outside writes,
+        // and commit preserves both enclosing and outside writes.
+        db::query!("CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)")
+            .statement()
+            .await?;
+        db::query!("CREATE TABLE audits (id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL)")
+            .statement()
+            .await?;
+        db::query!("INSERT INTO accounts (id, balance) VALUES (1, 100)")
+            .insert()
+            .await?;
+
+        let rolled_back: laravel::Result<()> = db::transaction(async |tx| {
+            let audit = db::default_connection()?.outside_transaction();
+            audit
+                .query("INSERT INTO audits (action) VALUES ('attempt_rollback')")
+                .insert()
+                .await?;
+            db::query!(tx, "UPDATE accounts SET balance = balance - 10 WHERE id = 1")
+                .update()
+                .await?;
+            Err(anyhow::anyhow!("rollback account update").into())
+        })
+        .await;
+        assert!(rolled_back.is_err());
+
+        let balance: i64 = db::query!("SELECT balance FROM accounts WHERE id = 1")
+            .select_one()
+            .await?
+            .expect("account")
+            .try_get("balance")?;
+        assert_eq!(balance, 100);
+        let audit_count: i64 = db::query!("SELECT COUNT(*) AS n FROM audits WHERE action = 'attempt_rollback'")
+            .select_one()
+            .await?
+            .expect("audit count")
+            .try_get("n")?;
+        assert_eq!(audit_count, 1);
+
+        db::transaction(async |tx| {
+            let audit = db::default_connection()?.outside_transaction();
+            audit
+                .query("INSERT INTO audits (action) VALUES ('attempt_commit')")
+                .insert()
+                .await?;
+            db::query!(tx, "UPDATE accounts SET balance = balance - 25 WHERE id = 1")
+                .update()
+                .await?;
+            Ok(())
+        })
+        .await?;
+
+        let balance_after: i64 = db::query!("SELECT balance FROM accounts WHERE id = 1")
+            .select_one()
+            .await?
+            .expect("account")
+            .try_get("balance")?;
+        assert_eq!(balance_after, 75);
+        let total_audits: i64 = db::query!("SELECT COUNT(*) AS n FROM audits")
+            .select_one()
+            .await?
+            .expect("total audits")
+            .try_get("n")?;
+        assert_eq!(total_audits, 2);
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_memory_url_initialize_runs_once_per_shared_session() -> laravel::Result<()> {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.database.default = "flags".into();
+            config.database.connections.insert(
+                "flags".into(),
+                ConnectionConfig::new("wasi-sqlite::memory:")
+                    .initialize("CREATE TABLE flags (enabled INTEGER NOT NULL)"),
+            );
+        })
+        .create();
+
+    app.scope(async || {
+        // First lease initializes the shared in-memory session; second and third must not re-run CREATE TABLE.
+        db::query!("INSERT INTO flags (enabled) VALUES (1)").insert().await?;
+        let first: i64 = db::query!("SELECT enabled FROM flags")
+            .select_one()
+            .await?
+            .expect("row")
+            .try_get("enabled")?;
+        assert_eq!(first, 1);
+
+        let second: i64 = db::query!("SELECT COUNT(*) AS n FROM flags")
+            .select_one()
+            .await?
+            .expect("count")
+            .try_get("n")?;
+        assert_eq!(second, 1);
+
         Ok(())
     })
     .await

@@ -163,9 +163,10 @@ impl ConnectOptions for WasiConnectOptions {
     }
 
     fn connect(&self) -> impl Future<Output = Result<Self::Connection, Error>> + Send + '_ {
-        let result = self
-            .resolve_transport()
-            .map(|transport| WasiConnection::new(transport, self.log_settings.clone()));
+        let result = self.resolve_transport().map(|transport| {
+            let session = transport.open_session().unwrap_or(transport);
+            WasiConnection::new(session, self.log_settings.clone())
+        });
         async move { result }
     }
 

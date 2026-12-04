@@ -90,6 +90,16 @@ pub trait SqlTransport: Send + Sync + fmt::Debug {
     fn try_sync_rollback(&self, _sql: &str) -> bool {
         false
     }
+
+    /// Open an isolated connection session sharing this transport's committed database state.
+    ///
+    /// Transports that hold in-process transaction state (such as [`crate::MemorySqlTransport`])
+    /// override this to return `Some(session)` so each [`crate::WasiConnection`] gets its own
+    /// transaction/savepoint state while sharing committed tables and rows. Returning `None`
+    /// reuses `self`.
+    fn open_session(&self) -> Option<Arc<dyn SqlTransport>> {
+        None
+    }
 }
 
 fn registry() -> &'static RwLock<HashMap<String, Arc<dyn SqlTransport>>> {

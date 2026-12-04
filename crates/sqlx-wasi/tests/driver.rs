@@ -195,7 +195,21 @@ async fn batch_only_nested_rollback_and_fail_closed_guardrails() {
         .unwrap();
     assert_eq!(count, 1);
 
-    // 4. Reading after buffered writes inside a batch-only transaction fails closed
+    // 4. CTE read using scalar replace() inside a batch-only transaction is classified as a read
+    {
+        let mut tx = conn.begin().await.unwrap();
+        let name: String =
+            query("WITH normalized AS (SELECT replace('cat', 'c', 'b') AS name) SELECT name FROM normalized")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap()
+                .try_get("name")
+                .unwrap();
+        assert_eq!(name, "bat");
+        tx.commit().await.unwrap();
+    }
+
+    // 5. Reading after buffered writes inside a batch-only transaction fails closed
     {
         let mut tx = conn.begin().await.unwrap();
         query("INSERT INTO items (label) VALUES ('buffered')")

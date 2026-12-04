@@ -219,29 +219,61 @@ impl<DB: Backend> Connection<DB> {
                 .unwrap_or_else(|| self.entry.writer_source()),
             _ => self.entry.writer_source(),
         };
-        let source = match raw_source {
+        let (source, run_init) = match raw_source {
             crate::config::database::Source::Url(ref url) => {
-                let mut cache = self
+                let cached = self
                     .entry
                     .wasi_memory_options
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(cached) = cache.get(url) {
-                    crate::config::database::Source::Wasi(cached.clone())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(url)
+                    .cloned();
+                if let Some(cached) = cached {
+                    (crate::config::database::Source::Wasi(cached), false)
                 } else if let Ok(parsed) = url.parse::<sqlx_wasi::WasiConnectOptions>()
                     && parsed.name() == ":memory:"
                 {
-                    cache.insert(url.clone(), parsed.clone());
-                    crate::config::database::Source::Wasi(parsed)
+                    let options = DB::options(
+                        &crate::config::database::Source::Wasi(parsed.clone()),
+                        &self.entry.base_path,
+                        None,
+                    )?;
+                    let mut connection = options.connect().await?;
+                    if !self.entry.config.init_sql.is_empty() {
+                        DB::initialize(&mut connection, &self.entry.config.init_sql).await?;
+                    }
+                    let existing = {
+                        let mut cache = self
+                            .entry
+                            .wasi_memory_options
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(existing) = cache.get(url).cloned() {
+                            Some(existing)
+                        } else {
+                            cache.insert(url.clone(), parsed);
+                            None
+                        }
+                    };
+                    if let Some(existing) = existing {
+                        let options = DB::options(
+                            &crate::config::database::Source::Wasi(existing),
+                            &self.entry.base_path,
+                            None,
+                        )?;
+                        let connection = options.connect().await?;
+                        return Ok(Lease::direct(connection));
+                    }
+                    return Ok(Lease::direct(connection));
                 } else {
-                    raw_source
+                    (raw_source, true)
                 }
             }
-            other => other,
+            other => (other, true),
         };
         let options = DB::options(&source, &self.entry.base_path, None)?;
         let mut connection = options.connect().await?;
-        if !self.entry.config.init_sql.is_empty() {
+        if run_init && !self.entry.config.init_sql.is_empty() {
             DB::initialize(&mut connection, &self.entry.config.init_sql).await?;
         }
         Ok(Lease::direct(connection))

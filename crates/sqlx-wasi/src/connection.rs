@@ -165,33 +165,113 @@ enum BatchTxStmt {
     Read,
 }
 
+enum SqlToken {
+    Word(String),
+    LParen,
+    RParen,
+    Comma,
+}
+
 fn classify_batch_tx_statement(sql: &str) -> BatchTxStmt {
-    let words = collect_sql_keywords(sql);
-    let Some(first) = words.first().map(String::as_str) else {
+    let tokens = collect_sql_tokens(sql);
+    let mut idx = 0;
+
+    if matches!(tokens.get(idx), Some(SqlToken::Word(w)) if w == "WITH") {
+        idx += 1;
+        if matches!(tokens.get(idx), Some(SqlToken::Word(w)) if w == "RECURSIVE") {
+            idx += 1;
+        }
+        // Skip CTE definitions: name [(cols)] AS [NOT] [MATERIALIZED] ( ... ) [, ...]
+        loop {
+            // CTE name
+            if matches!(tokens.get(idx), Some(SqlToken::Word(_))) {
+                idx += 1;
+            } else {
+                break;
+            }
+            // Optional column list (...)
+            if matches!(tokens.get(idx), Some(SqlToken::LParen)) {
+                idx = skip_balanced_parens(&tokens, idx);
+            }
+            // AS
+            if matches!(tokens.get(idx), Some(SqlToken::Word(w)) if w == "AS") {
+                idx += 1;
+            } else {
+                break;
+            }
+            // Optional [NOT] [MATERIALIZED]
+            if matches!(tokens.get(idx), Some(SqlToken::Word(w)) if w == "NOT") {
+                idx += 1;
+            }
+            if matches!(tokens.get(idx), Some(SqlToken::Word(w)) if w == "MATERIALIZED") {
+                idx += 1;
+            }
+            // CTE body (...)
+            if matches!(tokens.get(idx), Some(SqlToken::LParen)) {
+                idx = skip_balanced_parens(&tokens, idx);
+            } else {
+                break;
+            }
+            if matches!(tokens.get(idx), Some(SqlToken::Comma)) {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+    }
+
+    let Some(SqlToken::Word(verb)) = tokens.get(idx) else {
         return BatchTxStmt::Read;
     };
-    let is_write = match first {
-        "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CREATE" | "DROP" | "ALTER" => true,
-        "WITH" => words
-            .iter()
-            .skip(1)
-            .any(|w| matches!(w.as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE")),
-        _ => false,
-    };
+    let is_write = matches!(
+        verb.as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CREATE" | "DROP" | "ALTER"
+    );
     if !is_write {
         return BatchTxStmt::Read;
     }
-    if words.iter().any(|w| w == "RETURNING") {
-        BatchTxStmt::ReturningWrite
-    } else {
-        BatchTxStmt::BufferableWrite
+
+    // Check for top-level RETURNING after the main statement verb.
+    let mut depth = 0usize;
+    for tok in &tokens[idx + 1..] {
+        match tok {
+            SqlToken::LParen => depth += 1,
+            SqlToken::RParen => depth = depth.saturating_sub(1),
+            SqlToken::Word(w) if depth == 0 && w == "RETURNING" => {
+                return BatchTxStmt::ReturningWrite;
+            }
+            _ => {}
+        }
     }
+    BatchTxStmt::BufferableWrite
 }
 
-/// Extract uppercased SQL keywords outside string literals, quoted identifiers, and comments.
-fn collect_sql_keywords(sql: &str) -> Vec<String> {
+fn skip_balanced_parens(tokens: &[SqlToken], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < tokens.len() {
+        match tokens[i] {
+            SqlToken::LParen => depth += 1,
+            SqlToken::RParen => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Extract SQL keywords and structural punctuation outside string literals, quoted identifiers,
+/// and comments.
+fn collect_sql_tokens(sql: &str) -> Vec<SqlToken> {
     let bytes = sql.as_bytes();
-    let mut words = Vec::new();
+    let mut tokens = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
@@ -210,12 +290,11 @@ fn collect_sql_keywords(sql: &str) -> Vec<String> {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            let quote = b;
+        if b == b'\'' {
             i += 1;
             while i < bytes.len() {
-                if bytes[i] == quote {
-                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
                         i += 2;
                         continue;
                     }
@@ -226,25 +305,63 @@ fn collect_sql_keywords(sql: &str) -> Vec<String> {
             }
             continue;
         }
+        if matches!(b, b'"' | b'`') {
+            let quote = b;
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    tokens.push(SqlToken::Word(sql[start..i].to_ascii_uppercase()));
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
         if b == b'[' {
+            let start = i + 1;
             i += 1;
             while i < bytes.len() && bytes[i] != b']' {
                 i += 1;
             }
+            tokens.push(SqlToken::Word(sql[start..i].to_ascii_uppercase()));
             i = (i + 1).min(bytes.len());
             continue;
+        }
+        match b {
+            b'(' => {
+                tokens.push(SqlToken::LParen);
+                i += 1;
+                continue;
+            }
+            b')' => {
+                tokens.push(SqlToken::RParen);
+                i += 1;
+                continue;
+            }
+            b',' => {
+                tokens.push(SqlToken::Comma);
+                i += 1;
+                continue;
+            }
+            _ => {}
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            words.push(sql[start..i].to_ascii_uppercase());
+            tokens.push(SqlToken::Word(sql[start..i].to_ascii_uppercase()));
             continue;
         }
         i += 1;
     }
-    words
+    tokens
 }
 
 fn convert_result(result: SqlQueryResult) -> Vec<Either<WasiQueryResult, WasiRow>> {
@@ -560,7 +677,29 @@ impl<'c> Executor<'c> for &'c mut WasiConnection {
 
 #[cfg(test)]
 mod tests {
-    use super::split_sql_statements;
+    use super::{BatchTxStmt, classify_batch_tx_statement, split_sql_statements};
+
+    #[test]
+    fn classify_cte_distinguishes_reads_from_writes() {
+        assert!(matches!(
+            classify_batch_tx_statement(
+                "WITH normalized AS (SELECT replace('cat', 'c', 'b') AS name) SELECT name FROM normalized"
+            ),
+            BatchTxStmt::Read
+        ));
+        assert!(matches!(
+            classify_batch_tx_statement(
+                "WITH src (x) AS MATERIALIZED (SELECT 1) INSERT INTO items (qty) SELECT x FROM src"
+            ),
+            BatchTxStmt::BufferableWrite
+        ));
+        assert!(matches!(
+            classify_batch_tx_statement(
+                "WITH src AS (SELECT 1) INSERT INTO items (qty) SELECT * FROM src RETURNING id"
+            ),
+            BatchTxStmt::ReturningWrite
+        ));
+    }
 
     #[test]
     fn split_preserves_create_trigger_bodies() {

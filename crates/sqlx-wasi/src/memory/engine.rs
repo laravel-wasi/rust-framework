@@ -47,7 +47,7 @@ struct Snapshot {
     indexes: BTreeMap<String, IndexDef>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Database {
     data: Snapshot,
     tx_snapshot: Option<Snapshot>,
@@ -1026,6 +1026,61 @@ impl Database {
     }
 
     fn exec_select_stmt(&self, p: &mut Parser<'_>) -> Result<SqlQueryResult, SqlError> {
+        if p.eat_keyword("WITH") {
+            p.eat_keyword("RECURSIVE");
+            let mut temp_db = self.clone();
+            loop {
+                let cte_name = p.expect_ident()?;
+                let alias_cols = if p.peek_punct("(") {
+                    Some(parse_paren_idents(p)?)
+                } else {
+                    None
+                };
+                p.expect_keyword("AS")?;
+                p.eat_keyword("NOT");
+                p.eat_keyword("MATERIALIZED");
+                p.expect_punct("(")?;
+                let cte_res = temp_db.exec_select_stmt(p)?;
+                p.expect_punct(")")?;
+                let col_names = alias_cols.unwrap_or(cte_res.columns);
+                let columns = col_names
+                    .into_iter()
+                    .map(|name| ColumnDef {
+                        name,
+                        col_type: "TEXT".to_owned(),
+                        not_null: false,
+                        primary_key: false,
+                        unique: false,
+                        autoincrement: false,
+                        default: None,
+                    })
+                    .collect();
+                let rows = cte_res
+                    .rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, r)| ((i + 1) as i64, r.values))
+                    .collect();
+                let next_rowid = 1;
+                temp_db.data.tables.insert(
+                    cte_name.to_ascii_lowercase(),
+                    Table {
+                        name: cte_name,
+                        sql: String::new(),
+                        columns,
+                        unique_constraints: Vec::new(),
+                        primary_key_cols: Vec::new(),
+                        rows,
+                        next_rowid,
+                    },
+                );
+                if !p.eat_punct(",") {
+                    break;
+                }
+            }
+            return temp_db.exec_select_stmt(p);
+        }
+
         let mut left = self.exec_select_core(p)?;
         while p.eat_keyword("UNION") {
             let all = p.eat_keyword("ALL");
@@ -2829,6 +2884,16 @@ fn eval_scalar_func(name: &str, args: &[SqlValue], db: &Database) -> Result<SqlV
             Some(SqlValue::Null) | None => Ok(SqlValue::Null),
             Some(v) => Ok(SqlValue::Text(value_to_string(v).to_lowercase())),
         },
+        "REPLACE" => {
+            if args.len() < 3 || args.iter().take(3).any(|a| matches!(a, SqlValue::Null)) {
+                Ok(SqlValue::Null)
+            } else {
+                let s = value_to_string(&args[0]);
+                let from = value_to_string(&args[1]);
+                let to = value_to_string(&args[2]);
+                Ok(SqlValue::Text(s.replace(&from, &to)))
+            }
+        }
         "UPPER" => match args.first() {
             Some(SqlValue::Null) | None => Ok(SqlValue::Null),
             Some(v) => Ok(SqlValue::Text(value_to_string(v).to_uppercase())),
