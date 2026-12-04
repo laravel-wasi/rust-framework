@@ -36,6 +36,16 @@ pub trait Backend:
         base_path: &Path,
         host: Option<&str>,
     ) -> Result<<Self::Connection as sqlx::Connection>::Options>;
+    /// [`Backend::options`] at each address its host resolves to, in order, for a pool that moves to
+    /// the next when one refuses a connection. Without a lookup of its own, that is just `options`.
+    #[doc(hidden)]
+    fn addresses(
+        source: &Source,
+        base_path: &Path,
+        host: Option<&str>,
+    ) -> Result<Vec<<Self::Connection as sqlx::Connection>::Options>> {
+        Ok(vec![Self::options(source, base_path, host)?])
+    }
     #[doc(hidden)]
     fn rows_affected(result: &Self::QueryResult) -> u64;
     #[doc(hidden)]
@@ -219,15 +229,14 @@ impl Backend for sqlx::Postgres {
         }
     }
     fn options(source: &Source, _: &Path, host: Option<&str>) -> Result<sqlx::postgres::PgConnectOptions> {
-        let options = connect_options::<Self>(source)?;
-        let options = match host.map(host_and_port).transpose()? {
-            Some((host, Some(port))) => options.host(host).port(port),
-            Some((host, None)) => options.host(host),
-            None => options,
-        };
+        let options = postgres_options(source, host)?;
         #[cfg(target_os = "wasi")]
-        let options = postgres_address(options)?;
+        let options = postgres_addresses(options)?.swap_remove(0);
         Ok(options)
+    }
+    #[cfg(target_os = "wasi")]
+    fn addresses(source: &Source, _: &Path, host: Option<&str>) -> Result<Vec<sqlx::postgres::PgConnectOptions>> {
+        postgres_addresses(postgres_options(source, host)?)
     }
     fn rows_affected(result: &Self::QueryResult) -> u64 {
         result.rows_affected()
@@ -247,10 +256,21 @@ impl Backend for sqlx::Postgres {
     }
 }
 
-/// Resolves the server's host name to the address SQLx connects to, keeping the name for TLS.
-/// SQLx resolves names through Tokio's blocking pool, and WASI has no threads to start one on.
+#[cfg(feature = "database-postgres")]
+fn postgres_options(source: &Source, host: Option<&str>) -> Result<sqlx::postgres::PgConnectOptions> {
+    let options = connect_options::<sqlx::Postgres>(source)?;
+    Ok(match host.map(host_and_port).transpose()? {
+        Some((host, Some(port))) => options.host(host).port(port),
+        Some((host, None)) => options.host(host),
+        None => options,
+    })
+}
+
+/// `options` at each address the server's host name resolves to, keeping the name for TLS. SQLx
+/// resolves names through Tokio's blocking pool, and WASI has no threads to start one on. Nothing is
+/// connected to here: the pool moves to the next address when one refuses, within its own timeout.
 #[cfg(all(feature = "database-postgres", target_os = "wasi"))]
-fn postgres_address(options: sqlx::postgres::PgConnectOptions) -> Result<sqlx::postgres::PgConnectOptions> {
+fn postgres_addresses(options: sqlx::postgres::PgConnectOptions) -> Result<Vec<sqlx::postgres::PgConnectOptions>> {
     use sqlx::ConnectOptions;
     use std::net::{IpAddr, ToSocketAddrs};
 
@@ -264,28 +284,20 @@ fn postgres_address(options: sqlx::postgres::PgConnectOptions) -> Result<sqlx::p
         || literal.parse::<IpAddr>().is_ok()
         || options.to_url_lossy().query_pairs().any(|(key, _)| key == "hostaddr")
     {
-        return Ok(options);
+        return Ok(vec![options]);
     }
-    let addresses: Vec<_> = (host, options.get_port())
-        .to_socket_addrs()
-        .map(Iterator::collect)
-        .unwrap_or_default();
-    // SQLx connects to one address, so a name with several (`localhost` as `::1` and `127.0.0.1`)
-    // uses the first that accepts a connection, as a resolving client would.
-    let address = match addresses.as_slice() {
-        [] => {
-            return Err(crate::error::fail(format!(
-                "the database host `{host}` couldn't be resolved"
-            )));
+    let mut ips: Vec<IpAddr> = Vec::new();
+    for address in (host, options.get_port()).to_socket_addrs().into_iter().flatten() {
+        if !ips.contains(&address.ip()) {
+            ips.push(address.ip());
         }
-        [only] => *only,
-        [first, ..] => addresses
-            .iter()
-            .copied()
-            .find(|address| std::net::TcpStream::connect(address).is_ok())
-            .unwrap_or(*first),
-    };
-    Ok(options.hostaddr(address.ip()))
+    }
+    if ips.is_empty() {
+        return Err(crate::error::fail(format!(
+            "the database host `{host}` couldn't be resolved"
+        )));
+    }
+    Ok(ips.into_iter().map(|ip| options.clone().hostaddr(ip)).collect())
 }
 
 #[cfg(feature = "database-mysql")]
