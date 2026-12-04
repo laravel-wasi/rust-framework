@@ -91,6 +91,9 @@ runtime-wasi = ["laravel_core/runtime-wasi", "laravel_rt/runtime-wasi"]
 runtime-workers = ["laravel_core/runtime-workers", "laravel_rt/runtime-workers"]
 ## WASI/Workers SQL transport database backend (`sqlx-wasi`).
 database-wasi = ["database", "laravel_core/database-wasi"]
+## Storage disks on `wasm32-wasip2`, served by the laravel-wasi host through `laravel-wasi:blob`. A component built
+## with it starts on that host only.
+host-blob = ["laravel_http/host-blob"]
 ## S3-compatible object storage, with the AWS default credential chain.
 s3 = ["dep:aws-sdk-s3", "dep:aws-smithy-http-client", "laravel_http/s3", "laravel_queue/s3", "laravel_notifications/s3"]
 ## First-party Inertia support: `laravel::inertia`.

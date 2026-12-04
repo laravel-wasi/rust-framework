@@ -59,6 +59,7 @@
 //! | `database-sqlite`, `database-postgres`, `database-mysql` | Database connections for each driver, in `laravel::db`, and models in `laravel::model` |
 //! | `redis` | Redis connections, in `laravel::redis`, and the `redis` cache store, session driver, and queue driver |
 //! | `s3` | S3-compatible file storage |
+//! | `host-blob` | Storage disks on `wasm32-wasip2`, served by the laravel-wasi host. The component then starts on that host only |
 //! | `sqs` | The `sqs` and `cloud` queue drivers |
 //! | `ses` | The `ses` mail transport |
 //! | `opentelemetry` | Trace export over OTLP, configured by the `OTEL_*` variables |
@@ -141,7 +142,7 @@ pub mod sms;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod storage;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use laravel_http::storage;
+pub use laravel_http::storage;
 pub mod str;
 pub mod stream;
 pub mod task;
