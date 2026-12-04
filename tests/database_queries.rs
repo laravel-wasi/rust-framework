@@ -960,6 +960,44 @@ async fn postgres_queries_waiting_for_a_connection_survive_another_querys_lost_c
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_connects_to_its_hostaddr_without_looking_up_its_name() -> laravel::Result<()> {
+    use sqlx::Postgres;
+    // `.invalid` names never resolve: the connection has only its `hostaddr` to go on.
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?
+        .replace("@localhost:", "@laravel-wasi-test.invalid:")
+        .replace("@127.0.0.1:", "@laravel-wasi-test.invalid:");
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let config = ConnectionConfig::new(format!("{url}{separator}hostaddr=127.0.0.1"));
+    let connection = DatabaseManager::new(&Database::default(), "/tmp")
+        .connect(config)?
+        .typed::<Postgres>()?;
+    assert_eq!(connection.query("SELECT 1").scalar::<i32>().await?, Some(1));
+    connection.close().await;
+    Ok(())
+}
+
+/// Where `localhost` resolves to `::1` first and the server listens only on `127.0.0.1`, as on CI,
+/// the first connection is refused, and must reach the second address before an acquire timeout
+/// shorter than the pool's usual wait for a refusal.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_reaches_a_names_second_address_within_a_short_acquire_timeout() -> laravel::Result<()> {
+    use sqlx::Postgres;
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?.replace("@127.0.0.1:", "@localhost:");
+    let mut config = ConnectionConfig::new(url);
+    config.acquire_timeout = std::time::Duration::from_secs(1).into();
+    let connection = DatabaseManager::new(&Database::default(), "/tmp")
+        .connect(config)?
+        .typed::<Postgres>()?;
+    assert_eq!(connection.query("SELECT 1").scalar::<i32>().await?, Some(1));
+    connection.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_reports_the_idle_timeout_that_ended_a_transaction() -> laravel::Result<()> {
     use sqlx::Postgres;
     let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);

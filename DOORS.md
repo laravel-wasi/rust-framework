@@ -67,7 +67,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/core/src/config/database.rs` | On WebAssembly a connection's pool holds 2 connections by default, with no idle timeout or maximum lifetime: an instance serves one request at a time |
 | `tests/model_users.rs`, `tests/database_joining.rs` | On WebAssembly the tests of users in a model use PostgreSQL, and the joining tests ask for no second thread |
 | `crates/client/src/http/{client.rs,client/service.rs}` | On WASI the HTTP client resolves host names with `client/resolve.rs` |
-| `crates/database/src/{db.rs,db/backend.rs,db/pools.rs}`, `Cargo.toml` | On WASI a PostgreSQL host name goes through `db/addresses.rs`: its options carry the first address as `hostaddr`, and a pool keeps the others to move to when one refuses. SQLx is 0.9.1, which has `hostaddr` |
+| `crates/database/src/{db.rs,db/backend.rs,db/pools.rs}`, `Cargo.toml` | On WASI a PostgreSQL host name goes through `db/addresses.rs`: its options carry the first address as `hostaddr`, and a pool keeps the others from the same lookup to move to when one refuses, probing at once so a short acquire timeout still gets there. A `hostaddr` of the application's own is used as given. SQLx is 0.9.1, which has `hostaddr` |
 | `tests/http_client.rs`, `tests/fixtures/postgres_proxy.rs` | A request to `localhost`, and the PostgreSQL test proxy resolves its server's name before it connects |
 | `.gitignore` | A vendored crate's own lockfile and build directory |
 | `Cargo.lock` | Regenerated for the above |
