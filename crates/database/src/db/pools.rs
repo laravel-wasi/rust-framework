@@ -523,9 +523,11 @@ fn lease<DB: Backend>(
 ) -> impl Future<Output = sqlx::Result<Lease<DB>>> + 'static {
     let pool = host.pool.clone();
     let parking = host.parking.clone();
+    let probe = (!matches!(DB::DRIVER, Driver::Sqlite))
+        .then(|| super::addresses::probe_delay(&host.addresses, &pool, REFUSED_PROBE_DELAY));
     async move {
         let Some(parking) = parking else {
-            let probe = !matches!(DB::DRIVER, Driver::Sqlite) && pool.size() == 0;
+            let probe = probe.filter(|_| pool.size() == 0);
             return Ok(Lease {
                 connection: Some(acquire_from_pool(&pool, deadline, probe).await?),
                 parking: None,
@@ -540,10 +542,7 @@ fn lease<DB: Backend>(
         let (connection, leased_at) = match parking.take() {
             Some(parked) => (parked.connection, parked.leased_at),
             // `SQLx`'s own acquire timeout stays as a backstop.
-            None => (
-                acquire_from_pool(&pool, deadline, !matches!(DB::DRIVER, Driver::Sqlite)).await?,
-                Instant::now(),
-            ),
+            None => (acquire_from_pool(&pool, deadline, probe).await?, Instant::now()),
         };
         Ok(Lease {
             connection: Some(connection),
@@ -561,16 +560,16 @@ const REFUSED_PROBE_DELAY: Duration = Duration::from_secs(3);
 async fn acquire_from_pool<DB: Backend>(
     pool: &Pool<DB>,
     deadline: tokio::time::Instant,
-    probe_refused: bool,
+    probe_refused: Option<Duration>,
 ) -> sqlx::Result<PoolConnection<DB>> {
     let acquire = pool.acquire();
     let future = async {
-        if !probe_refused {
+        let Some(delay) = probe_refused else {
             return acquire.await;
-        }
+        };
 
         let probe = async {
-            tokio::time::sleep(REFUSED_PROBE_DELAY).await;
+            tokio::time::sleep(delay).await;
             let options = pool.connect_options();
             match options.connect().await {
                 Ok(connection) => {
@@ -655,8 +654,7 @@ fn lazy_pools<DB: Backend>(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mo
     targets
         .into_iter()
         .map(|(source, host)| {
-            let options = DB::options(&source, &entry.base_path, host)?;
-            let addresses = super::addresses::alternatives::<DB>(&options)?;
+            let (options, addresses) = super::addresses::pooled::<DB>(|| DB::options(&source, &entry.base_path, host))?;
             let statements = Arc::new(config.init_sql.clone());
             let pool = match mode {
                 Mode::Configured => PoolOptions::<DB>::new()

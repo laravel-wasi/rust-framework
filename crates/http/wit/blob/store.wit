@@ -1,0 +1,60 @@
+package laravel-wasi:blob@0.1.0;
+
+/// Object storage on the laravel-wasi host: the disks a manifest declares under
+/// `[storage.disks.<name>]`, kept in a directory (`local`, `blob`) or an S3 bucket (`s3`).
+///
+/// Keys are `/`-separated paths such as `avatars/1.png`: not empty, no leading or trailing `/`, no
+/// empty, `.` or `..` segment, no `\` and no NUL.
+interface store {
+    variant error {
+        /// The host serves no disk by that name.
+        no-such-disk,
+        /// The disk refused the guest.
+        access-denied,
+        /// The key is not a valid key.
+        invalid-key(string),
+        /// The request's deadline passed first. A write that reports it did not land. A write that
+        /// reached S3 but was answered too late reports `other` instead: it may have landed, so
+        /// compare the object's etag (`head`) before writing it again.
+        deadline,
+        /// Anything else, in words.
+        other(string),
+    }
+
+    record metadata {
+        key: string,
+        size: u64,
+        content-type: option<string>,
+        /// Changes whenever the object is written.
+        etag: option<string>,
+        /// Milliseconds since the Unix epoch.
+        last-modified: option<u64>,
+    }
+
+    record object {
+        metadata: metadata,
+        bytes: list<u8>,
+    }
+
+    resource disk {
+        open: static func(name: string) -> result<disk, error>;
+        /// The object at `key`, or none.
+        get: func(key: string) -> result<option<object>, error>;
+        /// The metadata of the object at `key`, or none.
+        head: func(key: string) -> result<option<metadata>, error>;
+        /// Writes the object at `key`, replacing one there.
+        put: func(key: string, bytes: list<u8>, content-type: option<string>) -> result<metadata, error>;
+        /// Deletes the object at `key`. Deleting a missing key succeeds.
+        delete: func(key: string) -> result<_, error>;
+        /// Deletes the object at `key` if it is still the one `etag` (from `get` or `head`) names,
+        /// and says whether it did: false when it is gone or has been replaced since. A move
+        /// deletes its source this way, so a write that lands after the move read it is kept.
+        delete-if: func(key: string, etag: string) -> result<bool, error>;
+        /// Whether the object at `key` here and the one at `other-key` on `other` are one object: a
+        /// file reached through a link, or through two disks on the same directory or bucket. Writing
+        /// one replaces the other, so a move between them would delete the file.
+        same-object: func(key: string, other: borrow<disk>, other-key: string) -> result<bool, error>;
+        /// Every object whose key starts with `prefix`, in key order.
+        %list: func(prefix: option<string>) -> result<list<metadata>, error>;
+    }
+}

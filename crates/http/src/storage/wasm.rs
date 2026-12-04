@@ -1,73 +1,710 @@
-//! Stands in for [`storage`](https://docs.rs/laravel-rust/latest/laravel/storage) on WebAssembly, where there is no
-//! local directory to keep files in. Disks there are backed by the host's blob stores, and arrive with the platform
-//! adapters. Until then no disk and no file response can exist: looking a disk up fails, and the rest keeps the
-//! code that looks for one compiling.
+//! [`storage`](https://docs.rs/laravel-rust/latest/laravel/storage) on WebAssembly, where there is no local directory to
+//! keep files in.
+//!
+//! With the `host-blob` feature on `wasm32-wasip2`, each disk is the laravel-wasi host's disk of the same name, which
+//! its `laravel.toml` declares under `[storage.disks.<name>]` and serves through `laravel-wasi:blob/store`: a
+//! directory or an S3 bucket the host reaches itself. A component built with it starts on the laravel-wasi host only,
+//! not on Spin or `wasmtime serve`. Without the feature, and on Workers, no disk exists and looking one up fails.
+//!
+//! A disk keeps objects by key, so directories are the prefixes of keys: one exists while a file is in it, and
+//! [`Disk::make_directory`] has nothing to make. Reads and writes are whole: a write is sent in one piece and a stream
+//! reads one chunk. Disk URLs, file responses, and fakes are not available.
 
+#[path = "error.rs"]
+#[allow(dead_code, reason = "shared with the native disks, which raise every error")]
+mod error;
+#[path = "keys.rs"]
+mod keys;
+
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use bytes::Bytes;
+use futures_util::{Stream, StreamExt as _};
 
+pub use self::error::{InvalidPath, NotFound, TooLarge};
+use self::keys::{entries, normalize};
 use crate::Result;
 use crate::config::filesystems::Filesystems;
+use crate::container::Inject;
 
-/// The application's disks. There are none on WebAssembly yet.
-#[derive(Debug)]
-pub struct StorageManager(());
+/// A stream of a file's contents, in chunks.
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send + 'static>>;
+/// A stream of file or directory paths, relative to the disk's root.
+pub type EntryStream = Pin<Box<dyn Stream<Item = Result<String>> + Send + 'static>>;
 
-impl StorageManager {
-    /// Creates a manager with no disks.
-    #[must_use]
-    pub fn new(_config: &Filesystems, _base_path: &Path) -> Self {
-        Self(())
+/// A file's size, MIME type, and modification time.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Metadata {
+    /// The file's size in bytes.
+    pub size: u64,
+    /// The file's MIME type, or `None` when the disk doesn't know it.
+    pub content_type: Option<String>,
+    /// When the file was last modified, or `None` when the disk doesn't report it.
+    pub last_modified: Option<SystemTime>,
+}
+
+/// An open file, which [`Disk::read_stream`] returns.
+#[non_exhaustive]
+pub struct ReadFile {
+    /// The file's size, MIME type, and modification time.
+    pub metadata: Metadata,
+    /// The file's contents.
+    pub stream: ByteStream,
+}
+
+impl std::fmt::Debug for ReadFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadFile")
+            .field("metadata", &self.metadata)
+            .finish_non_exhaustive()
     }
 }
 
-/// A disk. None can be made on WebAssembly yet.
-#[derive(Clone, Copy, Debug)]
-pub enum Disk {}
+/// What [`Disk::put`] writes. Owned bytes or text are taken without copying, and a borrowed `&str`, `&String`,
+/// `&[u8]`, or `&Vec<u8>` is copied.
+pub trait Contents {
+    /// Converts the contents into the bytes to write.
+    fn into_bytes(self) -> Bytes;
+}
 
-impl Disk {
-    /// Reads a file of at most `limit` bytes.
+macro_rules! owned_contents {
+    ($($type:ty),*) => {$(
+        impl Contents for $type {
+            fn into_bytes(self) -> Bytes {
+                Bytes::from(self)
+            }
+        }
+    )*};
+}
+
+owned_contents!(Bytes, Vec<u8>, String, Box<[u8]>);
+
+macro_rules! borrowed_contents {
+    ($($type:ty),*) => {$(
+        impl Contents for &$type {
+            fn into_bytes(self) -> Bytes {
+                Bytes::copy_from_slice(AsRef::<[u8]>::as_ref(self))
+            }
+        }
+    )*};
+}
+
+borrowed_contents!(str, String, [u8], Vec<u8>, Bytes);
+
+impl<const N: usize> Contents for &[u8; N] {
+    fn into_bytes(self) -> Bytes {
+        Bytes::copy_from_slice(self)
+    }
+}
+
+/// The application's disks, by name.
+#[derive(Debug)]
+pub struct StorageManager {
+    default: String,
+    disks: Mutex<BTreeMap<String, Disk>>,
+}
+
+impl StorageManager {
+    /// Creates a manager whose default disk is the one `config` names. Every other setting of a disk is the host's.
+    #[must_use]
+    pub fn new(config: &Filesystems, _base_path: &Path) -> Self {
+        Self {
+            default: config.default.clone(),
+            disks: Mutex::default(),
+        }
+    }
+
+    /// Returns the host's disk with this name. The first lookup opens it, and later lookups share it.
     ///
     /// # Errors
     ///
-    /// Never returns: no disk exists to call it on.
-    #[expect(clippy::unused_async, reason = "the same shape as the disk it stands in for")]
-    pub async fn get_with_limit(&self, _path: &str, _limit: u64) -> Result<Bytes> {
+    /// Fails when the host serves no disk by that name, or without the `host-blob` feature.
+    #[track_caller]
+    pub fn disk(&self, name: &str) -> Result<Disk> {
+        let mut disks = self.disks.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(disk) = disks.get(name) {
+            return Ok(disk.clone());
+        }
+        let disk = Disk(Arc::new(Inner {
+            name: name.to_owned(),
+            store: Store::open(name)?,
+        }));
+        disks.insert(name.to_owned(), disk.clone());
+        Ok(disk)
+    }
+
+    /// Returns the default disk, which `config.filesystems.default` names.
+    ///
+    /// # Errors
+    ///
+    /// Fails when [`disk`](Self::disk) fails for that name.
+    #[track_caller]
+    pub fn default_disk(&self) -> Result<Disk> {
+        self.disk(&self.default)
+    }
+}
+
+/// A disk the host keeps objects on. Clones are cheap and share the same disk.
+#[derive(Clone, Debug)]
+pub struct Disk(Arc<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    name: String,
+    store: Store,
+}
+
+impl Disk {
+    /// The disk's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    /// Writes `contents` to a file, replacing any file there. Its MIME type is guessed from its extension.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`] for an invalid path, or when the host can't write it.
+    #[track_caller]
+    pub fn put(&self, path: &str, contents: impl Contents) -> impl Future<Output = Result<()>> + Send {
+        let bytes = contents.into_bytes();
+        crate::error::returned_here(async move {
+            let path = normalize(path, false)?;
+            let content_type = mime_guess::from_path(&path).first_raw().map(str::to_owned);
+            self.0.store.put(&path, &bytes, content_type.as_deref())
+        })
+    }
+
+    /// Writes a stream to a file, replacing any file there once the stream ends.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`] for an invalid path, when the stream fails, or when the host can't write it.
+    #[track_caller]
+    pub fn write_stream<S, E>(&self, path: &str, stream: S) -> impl Future<Output = Result<()>> + Send
+    where
+        S: Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
+        E: Into<crate::Error> + Send + 'static,
+    {
+        crate::error::returned_here(async move {
+            let path = normalize(path, false)?;
+            let mut stream = Box::pin(stream);
+            let mut bytes = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                bytes.extend_from_slice(&chunk.map_err(Into::into)?);
+            }
+            let content_type = mime_guess::from_path(&path).first_raw().map(str::to_owned);
+            self.0.store.put(&path, &bytes, content_type.as_deref())
+        })
+    }
+
+    /// Opens a file, read in one chunk.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`NotFound`] when the file doesn't exist, with [`InvalidPath`] for an invalid path, or when the host
+    /// can't read it.
+    #[track_caller]
+    pub fn read_stream(&self, path: &str) -> impl Future<Output = Result<ReadFile>> + Send {
+        crate::error::returned_here(async move {
+            let path = normalize(path, false)?;
+            let (metadata, _, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
+            Ok(ReadFile {
+                metadata,
+                stream: Box::pin(futures_util::stream::once(async move { Ok(bytes) })),
+            })
+        })
+    }
+
+    /// Reads a file of up to 8 MiB into memory.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`get_with_limit`](Self::get_with_limit) does.
+    #[track_caller]
+    pub fn get(&self, path: &str) -> impl Future<Output = Result<Bytes>> + Send {
+        crate::error::returned_here(async move { self.get_with_limit(path, 8 * 1024 * 1024).await })
+    }
+
+    /// Reads a file of up to `limit` bytes into memory.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`NotFound`] when the file doesn't exist, with [`TooLarge`] when it's over `limit`, with
+    /// [`InvalidPath`] for an invalid path, or when the host can't read it.
+    #[track_caller]
+    pub fn get_with_limit(&self, path: &str, limit: u64) -> impl Future<Output = Result<Bytes>> + Send {
+        crate::error::returned_here(async move {
+            let path = normalize(path, false)?;
+            let metadata = self.0.store.head(&path)?.ok_or_else(|| error::not_found(&path))?;
+            if metadata.size > limit {
+                return Err(error::too_large(limit));
+            }
+            let (_, _, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
+            if bytes.len() as u64 > limit {
+                return Err(error::too_large(limit));
+            }
+            Ok(bytes)
+        })
+    }
+
+    /// Reads a JSON file of up to 8 MiB as a `T`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when [`get`](Self::get) fails, or when the file isn't JSON that matches `T`.
+    #[track_caller]
+    pub fn json<T: serde::de::DeserializeOwned>(&self, path: &str) -> impl Future<Output = Result<T>> + Send {
+        crate::error::returned_here(async move {
+            let bytes = self.get(path).await?;
+            Ok(serde_json::from_slice(&bytes)?)
+        })
+    }
+
+    /// Reads a file's size, MIME type, and modification time.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`NotFound`] when the file doesn't exist, with [`InvalidPath`] for an invalid path, or when the host
+    /// can't read it.
+    #[track_caller]
+    pub fn metadata(&self, path: &str) -> impl Future<Output = Result<Metadata>> + Send {
+        crate::error::returned_here(async move {
+            let path = normalize(path, false)?;
+            self.0.store.head(&path)?.ok_or_else(|| error::not_found(&path))
+        })
+    }
+
+    /// Whether a file exists.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`] for an invalid path, or when the host can't read it.
+    #[track_caller]
+    pub fn exists(&self, path: &str) -> impl Future<Output = Result<bool>> + Send {
+        crate::error::returned_here(async move {
+            let path = normalize(path, false)?;
+            Ok(self.0.store.head(&path)?.is_some())
+        })
+    }
+
+    /// Whether a file doesn't exist.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`exists`](Self::exists) does.
+    #[track_caller]
+    pub fn missing(&self, path: &str) -> impl Future<Output = Result<bool>> + Send {
+        crate::error::returned_here(async move { Ok(!self.exists(path).await?) })
+    }
+
+    /// A file's size in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`metadata`](Self::metadata) does.
+    #[track_caller]
+    pub fn size(&self, path: &str) -> impl Future<Output = Result<u64>> + Send {
+        crate::error::returned_here(async move { Ok(self.metadata(path).await?.size) })
+    }
+
+    /// When a file was last modified, or `None` when the host doesn't report it.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`metadata`](Self::metadata) does.
+    #[track_caller]
+    pub fn last_modified(&self, path: &str) -> impl Future<Output = Result<Option<SystemTime>>> + Send {
+        crate::error::returned_here(async move { Ok(self.metadata(path).await?.last_modified) })
+    }
+
+    /// A file's MIME type, or `None` when the host doesn't know it.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`metadata`](Self::metadata) does.
+    #[track_caller]
+    pub fn mime_type(&self, path: &str) -> impl Future<Output = Result<Option<String>>> + Send {
+        crate::error::returned_here(async move { Ok(self.metadata(path).await?.content_type) })
+    }
+
+    /// Deletes a file. Deleting a missing file succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`] for an invalid path, or when the host can't delete it.
+    #[track_caller]
+    pub fn delete(&self, path: &str) -> impl Future<Output = Result<()>> + Send {
+        crate::error::returned_here(async move {
+            let path = normalize(path, false)?;
+            self.0.store.delete(&path)
+        })
+    }
+
+    /// Copies a file to `destination` on this disk, replacing any file there.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`NotFound`] when the file doesn't exist, with [`InvalidPath`] for an invalid path or a copy onto
+    /// itself, or when the host can't read or write it.
+    #[track_caller]
+    pub fn copy(&self, path: &str, destination: &str) -> impl Future<Output = Result<()>> + Send {
+        crate::error::returned_here(async move { self.transfer(path, self, destination, false).await })
+    }
+
+    /// Moves a file to `destination` on this disk, replacing any file there.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`copy`](Self::copy) does, or when the host can't delete the original.
+    #[track_caller]
+    pub fn move_to(&self, path: &str, destination: &str) -> impl Future<Output = Result<()>> + Send {
+        crate::error::returned_here(async move { self.transfer(path, self, destination, true).await })
+    }
+
+    /// Copies a file to the same path on another disk.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`copy`](Self::copy) does.
+    #[track_caller]
+    pub fn copy_to_disk(&self, destination: &Disk, path: &str) -> impl Future<Output = Result<()>> + Send {
+        crate::error::returned_here(async move { self.transfer(path, destination, path, false).await })
+    }
+
+    /// Moves a file to the same path on another disk.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`move_to`](Self::move_to) does.
+    #[track_caller]
+    pub fn move_to_disk(&self, destination: &Disk, path: &str) -> impl Future<Output = Result<()>> + Send {
+        crate::error::returned_here(async move { self.transfer(path, destination, path, true).await })
+    }
+
+    async fn transfer(&self, path: &str, destination: &Disk, to: &str, delete: bool) -> Result<()> {
+        let path = normalize(path, false)?;
+        let to = normalize(to, false)?;
+        // The host knows when two keys are one file: through a link, or two disks on one directory or bucket.
+        if (self.0.name == destination.0.name && path == to)
+            || self.0.store.same_object(&path, &destination.0.store, &to)?
+        {
+            return Err(error::invalid_path(&path, "can't transfer a file onto itself"));
+        }
+        let (metadata, etag, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
+        destination.0.store.put(&to, &bytes, metadata.content_type.as_deref())?;
+        if delete {
+            // Deletes only what was copied: a write that replaced the source meanwhile is kept.
+            let deleted = match etag {
+                Some(etag) => self.0.store.delete_if(&path, &etag)?,
+                None => self.0.store.delete(&path).map(|()| true)?,
+            };
+            if !deleted {
+                return Err(crate::error::fail(format!(
+                    "`{path}` on disk `{}` changed while it was moved: the earlier version was copied to `{to}`, and \
+                     the new one is kept",
+                    self.0.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists the files directly in the directory at `path`. An empty `path` lists the root.
+    #[track_caller]
+    pub fn files(&self, path: &str) -> EntryStream {
+        self.list(path, false, false)
+    }
+
+    /// Lists the files in the directory at `path` and its subdirectories. An empty `path` lists the root.
+    #[track_caller]
+    pub fn all_files(&self, path: &str) -> EntryStream {
+        self.list(path, true, false)
+    }
+
+    /// Lists the directories directly in the directory at `path`. An empty `path` lists the root.
+    #[track_caller]
+    pub fn directories(&self, path: &str) -> EntryStream {
+        self.list(path, false, true)
+    }
+
+    /// Lists the directories in the directory at `path` and its subdirectories. An empty `path` lists the root.
+    #[track_caller]
+    pub fn all_directories(&self, path: &str) -> EntryStream {
+        self.list(path, true, true)
+    }
+
+    #[track_caller]
+    fn list(&self, path: &str, recursive: bool, directories: bool) -> EntryStream {
+        let entries = normalize(path, true).and_then(|path| {
+            let prefix = if path.is_empty() { path } else { format!("{path}/") };
+            let keys = self.0.store.list(&prefix)?;
+            Ok(entries(&prefix, &keys, recursive, directories))
+        });
+        match entries {
+            Ok(entries) => Box::pin(futures_util::stream::iter(entries.into_iter().map(Ok))),
+            Err(error) => Box::pin(futures_util::stream::once(async { Err(error) })),
+        }
+    }
+
+    /// Succeeds without writing: a directory exists while a file is in it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`] for an invalid path.
+    #[track_caller]
+    pub fn make_directory(&self, path: &str) -> impl Future<Output = Result<()>> + Send {
+        crate::error::returned_here(async move { normalize(path, false).map(drop) })
+    }
+
+    /// Whether any file is in the directory at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`] for an invalid path, or when the host can't list it.
+    #[track_caller]
+    pub fn directory_exists(&self, path: &str) -> impl Future<Output = Result<bool>> + Send {
+        crate::error::returned_here(async move {
+            let path = normalize(path, false)?;
+            Ok(!self.0.store.list(&format!("{path}/"))?.is_empty())
+        })
+    }
+
+    /// Deletes every file in the directory at `path` and its subdirectories.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`] for an invalid path, including the disk's root, or when the host can't delete a
+    /// file.
+    #[track_caller]
+    pub fn delete_directory(&self, path: &str) -> impl Future<Output = Result<()>> + Send {
+        crate::error::returned_here(async move {
+            let path = normalize(path, false)?;
+            for key in self.0.store.list(&format!("{path}/"))? {
+                self.0.store.delete(&key)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(all(target_os = "wasi", feature = "host-blob"))]
+#[allow(clippy::all, clippy::pedantic, clippy::nursery, missing_docs, unreachable_pub)]
+mod bindings {
+    wit_bindgen::generate!({
+        inline: "
+            package laravel-rust:storage;
+
+            world host {
+                import laravel-wasi:blob/store@0.1.0;
+            }
+        ",
+        path: "wit/blob",
+        generate_all,
+    });
+}
+
+/// The host's disk.
+#[cfg(all(target_os = "wasi", feature = "host-blob"))]
+struct Store {
+    name: String,
+    disk: bindings::laravel_wasi::blob::store::Disk,
+}
+
+#[cfg(all(target_os = "wasi", feature = "host-blob"))]
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(target_os = "wasi", feature = "host-blob"))]
+mod host {
+    use std::time::{Duration, SystemTime};
+
+    use bytes::Bytes;
+
+    use super::bindings::laravel_wasi::blob::store;
+    use super::{Metadata, Store, error};
+    use crate::Result;
+
+    #[track_caller]
+    fn fail(disk: &str, key: &str, problem: store::Error) -> crate::Error {
+        match problem {
+            store::Error::NoSuchDisk => error::unknown_disk(disk),
+            store::Error::InvalidKey(reason) => error::invalid_path(key, reason),
+            store::Error::AccessDenied => {
+                crate::error::fail(format!("the host denied disk `{disk}` access to `{key}`"))
+            }
+            store::Error::Deadline => crate::error::fail(format!("the request's deadline passed using disk `{disk}`")),
+            store::Error::Other(reason) => crate::error::fail(format!("disk `{disk}`: {reason}")),
+        }
+    }
+
+    fn metadata(metadata: store::Metadata) -> Metadata {
+        Metadata {
+            size: metadata.size,
+            content_type: metadata.content_type,
+            last_modified: metadata
+                .last_modified
+                .map(|millis| SystemTime::UNIX_EPOCH + Duration::from_millis(millis)),
+        }
+    }
+
+    impl Store {
+        #[track_caller]
+        pub(super) fn open(name: &str) -> Result<Self> {
+            let disk = store::Disk::open(name).map_err(|problem| fail(name, "", problem))?;
+            Ok(Self {
+                name: name.to_owned(),
+                disk,
+            })
+        }
+
+        #[track_caller]
+        /// The object's metadata, its etag and its bytes.
+        pub(super) fn get(&self, key: &str) -> Result<Option<(Metadata, Option<String>, Bytes)>> {
+            let object = self.disk.get(key).map_err(|problem| fail(&self.name, key, problem))?;
+            Ok(object.map(|object| {
+                let etag = object.metadata.etag.clone();
+                (metadata(object.metadata), etag, Bytes::from(object.bytes))
+            }))
+        }
+
+        #[track_caller]
+        pub(super) fn delete_if(&self, key: &str, etag: &str) -> Result<bool> {
+            self.disk
+                .delete_if(key, etag)
+                .map_err(|problem| fail(&self.name, key, problem))
+        }
+
+        #[track_caller]
+        pub(super) fn head(&self, key: &str) -> Result<Option<Metadata>> {
+            let head = self.disk.head(key).map_err(|problem| fail(&self.name, key, problem))?;
+            Ok(head.map(metadata))
+        }
+
+        #[track_caller]
+        pub(super) fn put(&self, key: &str, bytes: &[u8], content_type: Option<&str>) -> Result<()> {
+            self.disk
+                .put(key, bytes, content_type)
+                .map(drop)
+                .map_err(|problem| fail(&self.name, key, problem))
+        }
+
+        #[track_caller]
+        pub(super) fn delete(&self, key: &str) -> Result<()> {
+            self.disk.delete(key).map_err(|problem| fail(&self.name, key, problem))
+        }
+
+        #[track_caller]
+        pub(super) fn same_object(&self, key: &str, other: &Self, other_key: &str) -> Result<bool> {
+            self.disk
+                .same_object(key, &other.disk, other_key)
+                .map_err(|problem| fail(&self.name, key, problem))
+        }
+
+        #[track_caller]
+        pub(super) fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            let prefix = (!prefix.is_empty()).then_some(prefix);
+            let list = self
+                .disk
+                .list(prefix)
+                .map_err(|problem| fail(&self.name, prefix.unwrap_or(""), problem))?;
+            Ok(list.into_iter().map(|metadata| metadata.key).collect())
+        }
+    }
+}
+
+/// No disk: there is no host to keep files on.
+#[cfg(not(all(target_os = "wasi", feature = "host-blob")))]
+#[derive(Debug)]
+enum Store {}
+
+#[cfg(not(all(target_os = "wasi", feature = "host-blob")))]
+#[allow(clippy::unused_self, clippy::trivially_copy_pass_by_ref)]
+impl Store {
+    #[track_caller]
+    fn open(name: &str) -> Result<Self> {
+        Err(crate::error::fail(format!(
+            "the `{name}` disk is not available: on WebAssembly, disks need the laravel-wasi host and the `host-blob` \
+             feature"
+        )))
+    }
+
+    fn get(&self, _key: &str) -> Result<Option<(Metadata, Option<String>, Bytes)>> {
+        match *self {}
+    }
+
+    fn delete_if(&self, _key: &str, _etag: &str) -> Result<bool> {
+        match *self {}
+    }
+
+    fn head(&self, _key: &str) -> Result<Option<Metadata>> {
+        match *self {}
+    }
+
+    fn put(&self, _key: &str, _bytes: &[u8], _content_type: Option<&str>) -> Result<()> {
+        match *self {}
+    }
+
+    fn delete(&self, _key: &str) -> Result<()> {
+        match *self {}
+    }
+
+    fn same_object(&self, _key: &str, _other: &Self, _other_key: &str) -> Result<bool> {
+        match *self {}
+    }
+
+    fn list(&self, _prefix: &str) -> Result<Vec<String>> {
         match *self {}
     }
 }
 
-/// The error of a read past its limit. No read happens on WebAssembly yet, so none is ever raised.
-#[derive(Debug)]
-pub struct TooLarge(());
-
-impl std::fmt::Display for TooLarge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the file is larger than the read's limit")
-    }
+/// Resolves the application's storage manager from the application context.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
+pub fn manager() -> Inject<StorageManager> {
+    crate::container::built("laravel::storage::manager()")
 }
 
-impl std::error::Error for TooLarge {}
-
-/// Looks up a disk by name.
+/// Returns the host's disk with this name, as [`StorageManager::disk`] does.
 ///
 /// # Errors
 ///
-/// Always fails: disks are not available on WebAssembly yet.
+/// Fails when the host serves no disk by that name.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
 pub fn disk(name: &str) -> Result<Disk> {
-    Err(crate::error::fail(format!(
-        "the `{name}` disk is not available: storage disks are not supported on WebAssembly yet"
-    )))
+    manager().disk(name)
 }
 
-/// Looks up the default disk.
+/// Returns the default disk, as [`StorageManager::default_disk`] does.
 ///
 /// # Errors
 ///
-/// Always fails: disks are not available on WebAssembly yet.
+/// Fails when the host serves no disk by the default's name.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
 pub fn default_disk() -> Result<Disk> {
-    disk("default")
+    manager().default_disk()
 }
 
 #[doc(hidden)]
