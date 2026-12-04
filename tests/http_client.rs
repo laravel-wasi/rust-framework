@@ -147,6 +147,18 @@ async fn requests_send_their_json_bodies_query_and_headers() {
 }
 
 #[tokio::test]
+async fn host_names_are_resolved() {
+    let (url, _) = server().await;
+    let url = url.replace("127.0.0.1", "localhost");
+    let app = application();
+    app.scope(async || {
+        let response = client::get(format!("{url}/not-modified")).await.unwrap();
+        assert_eq!(response.status(), 304);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn requests_send_forms_raw_bodies_and_basic_credentials() {
     let (url, _) = server().await;
     let app = application();

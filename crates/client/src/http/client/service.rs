@@ -324,6 +324,10 @@ impl Client {
         }
 
         let mut builder = reqwest::Client::builder();
+        #[cfg(target_os = "wasi")]
+        {
+            builder = builder.dns_resolver(super::resolve::InlineResolver);
+        }
         if !self.connect_timeout.is_zero() {
             builder = builder.connect_timeout(self.connect_timeout);
         }

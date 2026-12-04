@@ -221,9 +221,9 @@ impl Backend for sqlx::Postgres {
     fn options(source: &Source, _: &Path, host: Option<&str>) -> Result<sqlx::postgres::PgConnectOptions> {
         let options = connect_options::<Self>(source)?;
         let Some(address) = host else {
-            return Ok(options);
+            return super::addresses::resolved(options);
         };
-        Ok(match host_and_port(address)? {
+        super::addresses::resolved(match host_and_port(address)? {
             (host, Some(port)) => options.host(host).port(port),
             (host, None) => options.host(host),
         })

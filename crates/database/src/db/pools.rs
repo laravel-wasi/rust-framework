@@ -25,7 +25,7 @@ trait ManagedPools: Any + Send + Sync {
 
 impl<DB: Backend> ManagedPools for Vec<Host<DB>> {
     fn retire(&self) {
-        for Host { pool, parking } in self {
+        for Host { pool, parking, .. } in self {
             let closing = pool.is_closed();
             // Initiate closure even if there is no runtime available to await the drain...
             drop(pool.close());
@@ -62,6 +62,20 @@ pub(super) struct Host<DB: Backend> {
     pool: Pool<DB>,
     /// `None` for a test's pool, whose checkout and release hooks run on every query.
     parking: Option<Arc<Parking<DB>>>,
+    /// The host's connect options at each address its name resolves to, when there are several.
+    addresses: Arc<[<DB::Connection as sqlx::Connection>::Options]>,
+    /// Which of `addresses` the pool connects to.
+    address: Arc<AtomicUsize>,
+}
+
+impl<DB: Backend> Host<DB> {
+    fn attempt(&self) -> super::addresses::Attempt {
+        super::addresses::Attempt::new(&self.address)
+    }
+
+    fn next_address(&self, error: &sqlx::Error, attempt: &mut super::addresses::Attempt) -> bool {
+        is_connection_refused(error) && super::addresses::next(&self.pool, &self.addresses, &self.address, attempt)
+    }
 }
 
 /// How long a connection stays parked before it goes back to `SQLx`, which closes it once it has been
@@ -439,7 +453,15 @@ impl Group {
             // this future, which keeps that depth out of every future that acquires, which rustc's layout and
             // `Send` checks walk.
             let deadline = tokio::time::Instant::now() + *entry.config.acquire_timeout;
-            match lease(&pools[index], deadline).await {
+            // A name with several addresses moves on from one that refuses, within the same deadline.
+            let mut attempt = pools[index].attempt();
+            let mut result = lease(&pools[index], deadline).await;
+            while let Err(error) = &result
+                && pools[index].next_address(error, &mut attempt)
+            {
+                result = lease(&pools[index], deadline).await;
+            }
+            match result {
                 Ok(connection) => {
                     if let Some(state) = state {
                         *state.reader.lock().unwrap_or_else(PoisonError::into_inner) = Some((self.id, index));
@@ -634,6 +656,7 @@ fn lazy_pools<DB: Backend>(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mo
         .into_iter()
         .map(|(source, host)| {
             let options = DB::options(&source, &entry.base_path, host)?;
+            let addresses = super::addresses::alternatives::<DB>(&options)?;
             let statements = Arc::new(config.init_sql.clone());
             let pool = match mode {
                 Mode::Configured => PoolOptions::<DB>::new()
@@ -662,6 +685,8 @@ fn lazy_pools<DB: Backend>(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mo
             Ok(Host {
                 pool: pool.min_connections(0).connect_lazy_with(options),
                 parking,
+                addresses,
+                address: Arc::new(AtomicUsize::new(0)),
             })
         })
         .collect()
