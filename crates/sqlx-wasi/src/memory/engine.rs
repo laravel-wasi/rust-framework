@@ -493,13 +493,26 @@ impl Database {
                 if p.eat_keyword("TO") {
                     let new_name = p.expect_ident()?;
                     let new_key = new_name.to_ascii_lowercase();
+                    if !self.data.tables.contains_key(&key) {
+                        return Err(SqlError::Query(format!("no such table: {table_name}")));
+                    }
+                    if new_key != key && self.data.tables.contains_key(&new_key) {
+                        return Err(SqlError::Query(format!(
+                            "there is already another table or index with this name: {new_name}"
+                        )));
+                    }
                     let mut table = self
                         .data
                         .tables
                         .remove(&key)
                         .ok_or_else(|| SqlError::Query(format!("no such table: {table_name}")))?;
-                    table.name = new_name;
+                    table.name.clone_from(&new_name);
                     self.data.tables.insert(new_key, table);
+                    for idx in self.data.indexes.values_mut() {
+                        if idx.table.eq_ignore_ascii_case(&table_name) {
+                            idx.table.clone_from(&new_name);
+                        }
+                    }
                 } else {
                     p.eat_keyword("COLUMN");
                     let old_col = p.expect_ident()?;
@@ -531,7 +544,24 @@ impl Database {
                     .iter()
                     .position(|c| c.name.eq_ignore_ascii_case(&col_name))
                     .ok_or_else(|| SqlError::Query(format!("no such column: {col_name}")))?;
+                if table.primary_key_cols.contains(&pos) || table.unique_constraints.iter().any(|u| u.contains(&pos)) {
+                    return Err(SqlError::Query(format!(
+                        "cannot drop column `{col_name}`: referenced by a PRIMARY KEY or UNIQUE constraint"
+                    )));
+                }
                 table.columns.remove(pos);
+                for idx in &mut table.primary_key_cols {
+                    if *idx > pos {
+                        *idx -= 1;
+                    }
+                }
+                for ucols in &mut table.unique_constraints {
+                    for idx in ucols {
+                        if *idx > pos {
+                            *idx -= 1;
+                        }
+                    }
+                }
                 for (_, row) in &mut table.rows {
                     row.remove(pos);
                 }
@@ -636,11 +666,13 @@ impl Database {
             eval_rows.push(vals);
         }
 
-        let table = self
+        let mut working = self
             .data
             .tables
-            .get_mut(&table_key)
-            .ok_or_else(|| SqlError::Query(format!("no such table: {table_name}")))?;
+            .get(&table_key)
+            .ok_or_else(|| SqlError::Query(format!("no such table: {table_name}")))?
+            .clone();
+        let table = &mut working;
 
         let col_indices: Vec<usize> = match &target_cols {
             Some(names) => {
@@ -762,7 +794,8 @@ impl Database {
             last_rowid = rowid;
         }
 
-        let col_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+        let col_names: Vec<String> = working.columns.iter().map(|c| c.name.clone()).collect();
+        self.data.tables.insert(table_key, working);
         self.last_insert_rowid = last_rowid;
         self.last_changes = rows_affected;
 
@@ -848,13 +881,57 @@ impl Database {
             }
         }
 
-        let table = self.data.tables.get_mut(&table_key).expect("table verified above");
+        let mut working = table_clone;
         let rows_affected = updates.len() as u64;
         let mut returned_rows = Vec::with_capacity(updates.len());
+        let mut updated_indices = Vec::with_capacity(updates.len());
         for (row_idx, rowid, new_row) in updates {
-            table.rows[row_idx].1 = new_row.clone();
+            for (idx, col) in working.columns.iter().enumerate() {
+                if (col.not_null || col.primary_key) && matches!(new_row[idx], SqlValue::Null) {
+                    return Err(SqlError::Query(format!(
+                        "NOT NULL constraint failed: {}.{}",
+                        working.name, col.name
+                    )));
+                }
+            }
+            working.rows[row_idx].1 = new_row.clone();
+            updated_indices.push(row_idx);
             returned_rows.push((rowid, new_row));
         }
+
+        // Validate PRIMARY KEY and UNIQUE constraints against the post-UPDATE table state.
+        for &row_idx in &updated_indices {
+            let candidate = &working.rows[row_idx].1;
+            if !working.primary_key_cols.is_empty() {
+                for (other_idx, (_, existing)) in working.rows.iter().enumerate() {
+                    if other_idx == row_idx {
+                        continue;
+                    }
+                    let all_match = working
+                        .primary_key_cols
+                        .iter()
+                        .all(|&c| !matches!(candidate[c], SqlValue::Null) && existing[c] == candidate[c]);
+                    if all_match {
+                        return Err(SqlError::Query(format!("UNIQUE constraint failed: {}", working.name)));
+                    }
+                }
+            }
+            for ucols in &working.unique_constraints {
+                for (other_idx, (_, existing)) in working.rows.iter().enumerate() {
+                    if other_idx == row_idx {
+                        continue;
+                    }
+                    let all_match = ucols
+                        .iter()
+                        .all(|&c| !matches!(candidate[c], SqlValue::Null) && existing[c] == candidate[c]);
+                    if all_match {
+                        return Err(SqlError::Query(format!("UNIQUE constraint failed: {}", working.name)));
+                    }
+                }
+            }
+        }
+
+        self.data.tables.insert(table_key, working);
         self.last_changes = rows_affected;
 
         let (columns, rows) = if let Some(items) = returning {
@@ -3005,12 +3082,12 @@ fn sqlite_like(text: &str, pattern: &str) -> bool {
     let (mut star_p, mut star_t) = (None, 0);
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
+        if pi < p.len() && p[pi] == '%' {
             star_p = Some(pi);
             star_t = ti;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti += 1;
             pi += 1;
         } else if let Some(sp) = star_p {
             pi = sp + 1;

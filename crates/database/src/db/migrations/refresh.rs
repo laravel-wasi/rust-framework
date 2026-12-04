@@ -455,7 +455,11 @@ impl Database {
             #[cfg(feature = "database-wasi")]
             Self::Wasi(options) => {
                 let name = format!("{}_{suffix}", options.name());
-                Source::Wasi(sqlx_wasi::WasiConnectOptions::new(name))
+                let slot_options = match options.transport() {
+                    Some(transport) => sqlx_wasi::WasiConnectOptions::from_transport(name, Arc::clone(transport)),
+                    None => sqlx_wasi::WasiConnectOptions::new(name),
+                };
+                Source::Wasi(slot_options)
             }
         }
     }

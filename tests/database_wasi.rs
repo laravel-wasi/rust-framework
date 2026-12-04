@@ -254,10 +254,110 @@ async fn wasi_url_registry_and_batch_only_transport() -> laravel::Result<()> {
                 .connect(ConnectionConfig::wasi(WasiConnectOptions::in_memory()))?;
             assert_eq!(direct.driver(), Driver::Sqlite);
 
+            // Nested savepoint rollback on batch-only transport discards inner writes
+            db::transaction(async |tx| {
+                db::query!(tx, "INSERT INTO events (kind) VALUES ('outer')")
+                    .insert()
+                    .await?;
+                let inner: laravel::Result<()> = db::transaction(async |sp| {
+                    db::query!(sp, "INSERT INTO events (kind) VALUES ('inner_aborted')")
+                        .insert()
+                        .await?;
+                    Err(anyhow::anyhow!("abort inner").into())
+                })
+                .await;
+                assert!(inner.is_err());
+                Ok(())
+            })
+            .await?;
+
+            let kinds: Vec<String> = db::query!("SELECT kind FROM events ORDER BY id ASC")
+                .select()
+                .await?
+                .iter()
+                .map(|r| r.try_get::<String>("kind"))
+                .collect::<laravel::Result<_>>()?;
+            assert_eq!(kinds, vec!["a", "b", "outer"]);
+
+            // Documented order-with-RETURNING pattern fails closed on batch-only transport
+            let returning_res: laravel::Result<()> = db::transaction(async |tx| {
+                let _id: i64 = db::query!(tx, "INSERT INTO events (kind) VALUES ('escaped') RETURNING id")
+                    .select_one()
+                    .await?
+                    .expect("id row")
+                    .try_get("id")?;
+                Ok(())
+            })
+            .await;
+            assert!(returning_res.is_err());
+            let after_count: i64 = db::query!("SELECT COUNT(*) AS n FROM events")
+                .select_one()
+                .await?
+                .expect("count row")
+                .try_get("n")?;
+            assert_eq!(after_count, 3);
+
             Ok(())
         })
         .await;
 
     sqlx_wasi::unregister_transport("d1-suite-test");
     result
+}
+
+#[tokio::test]
+async fn wasi_memory_url_persists_state_across_leases_and_isolates_connections() -> laravel::Result<()> {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.database.default = "primary".into();
+            config
+                .database
+                .connections
+                .insert("primary".into(), ConnectionConfig::new("wasi-sqlite::memory:"));
+            config
+                .database
+                .connections
+                .insert("secondary".into(), ConnectionConfig::new("wasi-sqlite::memory:"));
+        })
+        .create();
+
+    app.scope(async || {
+        // Schema creation and subsequent query run on separate direct leases, sharing state.
+        db::query!("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
+            .statement()
+            .await?;
+        db::query!("INSERT INTO items (name) VALUES ('persisted')")
+            .insert()
+            .await?;
+        let name: String = db::query!("SELECT name FROM items")
+            .select_one()
+            .await?
+            .expect("row")
+            .try_get("name")?;
+        assert_eq!(name, "persisted");
+
+        // A second managed connection configured with the same URL stays isolated.
+        let secondary = db::connection("secondary")?;
+        let missing = secondary.query("SELECT name FROM items").select().await;
+        assert!(missing.is_err(), "secondary in-memory URL connection must be isolated");
+
+        // Dropping an uncommitted transaction rolls back cleanly for the next lease.
+        {
+            let mut tx = db::default_connection()?.begin().await?;
+            db::query!(tx, "INSERT INTO items (name) VALUES ('abandoned')")
+                .insert()
+                .await?;
+            drop(tx);
+        }
+        let count: i64 = db::query!("SELECT COUNT(*) AS n FROM items")
+            .select_one()
+            .await?
+            .expect("count")
+            .try_get("n")?;
+        assert_eq!(count, 1);
+
+        Ok(())
+    })
+    .await
 }

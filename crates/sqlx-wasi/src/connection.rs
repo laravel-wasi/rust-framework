@@ -31,7 +31,23 @@ pub struct WasiConnection {
     pub(crate) transaction_depth: usize,
     pub(crate) pending_rollbacks: Vec<String>,
     pub(crate) pending_batch: Vec<SqlStatement>,
+    pub(crate) batch_checkpoints: Vec<usize>,
     pub(crate) _log_settings: LogSettings,
+}
+
+impl Drop for WasiConnection {
+    fn drop(&mut self) {
+        if self.transport.supports_interactive_transactions() {
+            for sql in self.pending_rollbacks.drain(..) {
+                let _ = self.transport.try_sync_rollback(&sql);
+            }
+            while self.transaction_depth > 0 {
+                let sql = sqlx_core::transaction::rollback_ansi_transaction_sql(self.transaction_depth);
+                self.transaction_depth -= 1;
+                let _ = self.transport.try_sync_rollback(sql.as_str());
+            }
+        }
+    }
 }
 
 impl fmt::Debug for WasiConnection {
@@ -53,6 +69,7 @@ impl WasiConnection {
             transaction_depth: 0,
             pending_rollbacks: Vec::new(),
             pending_batch: Vec::new(),
+            batch_checkpoints: Vec::new(),
             _log_settings: log_settings,
         }
     }
@@ -85,13 +102,34 @@ impl WasiConnection {
     ) -> Result<Vec<Either<WasiQueryResult, WasiRow>>, Error> {
         self.flush_pending_rollbacks().await?;
 
-        if !self.transport.supports_interactive_transactions() && self.transaction_depth > 0 && is_bufferable_write(sql)
-        {
-            self.pending_batch.push(SqlStatement {
-                sql: sql.to_owned(),
-                params: params.to_vec(),
-            });
-            return Ok(vec![Either::Left(WasiQueryResult::default())]);
+        if !self.transport.supports_interactive_transactions() && self.transaction_depth > 0 {
+            match classify_batch_tx_statement(sql) {
+                BatchTxStmt::BufferableWrite => {
+                    self.pending_batch.push(SqlStatement {
+                        sql: sql.to_owned(),
+                        params: params.to_vec(),
+                    });
+                    return Ok(vec![Either::Left(WasiQueryResult::default())]);
+                }
+                BatchTxStmt::ReturningWrite => {
+                    return Err(Error::Protocol(
+                        "batch-only WASI SQL transports do not support write statements with \
+                         RETURNING inside a transaction because results are unavailable until \
+                         commit and immediate execution would escape rollback"
+                            .into(),
+                    ));
+                }
+                BatchTxStmt::Read => {
+                    if !self.pending_batch.is_empty() {
+                        return Err(Error::Protocol(
+                            "batch-only WASI SQL transports cannot run reads after buffered \
+                             writes inside a transaction because uncommitted writes are not \
+                             visible until commit"
+                                .into(),
+                        ));
+                    }
+                }
+            }
         }
 
         let result = self.execute_transport(sql, params).await?;
@@ -121,15 +159,92 @@ impl WasiConnection {
     }
 }
 
-fn is_bufferable_write(sql: &str) -> bool {
-    let upper = sql.trim_start().to_ascii_uppercase();
-    let is_dml = upper.starts_with("INSERT")
-        || upper.starts_with("UPDATE")
-        || upper.starts_with("DELETE")
-        || upper.starts_with("CREATE")
-        || upper.starts_with("DROP")
-        || upper.starts_with("ALTER");
-    is_dml && !upper.contains("RETURNING")
+enum BatchTxStmt {
+    BufferableWrite,
+    ReturningWrite,
+    Read,
+}
+
+fn classify_batch_tx_statement(sql: &str) -> BatchTxStmt {
+    let words = collect_sql_keywords(sql);
+    let Some(first) = words.first().map(String::as_str) else {
+        return BatchTxStmt::Read;
+    };
+    let is_write = match first {
+        "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CREATE" | "DROP" | "ALTER" => true,
+        "WITH" => words
+            .iter()
+            .skip(1)
+            .any(|w| matches!(w.as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE")),
+        _ => false,
+    };
+    if !is_write {
+        return BatchTxStmt::Read;
+    }
+    if words.iter().any(|w| w == "RETURNING") {
+        BatchTxStmt::ReturningWrite
+    } else {
+        BatchTxStmt::BufferableWrite
+    }
+}
+
+/// Extract uppercased SQL keywords outside string literals, quoted identifiers, and comments.
+fn collect_sql_keywords(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'[' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b']' {
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            words.push(sql[start..i].to_ascii_uppercase());
+            continue;
+        }
+        i += 1;
+    }
+    words
 }
 
 fn convert_result(result: SqlQueryResult) -> Vec<Either<WasiQueryResult, WasiRow>> {
@@ -159,7 +274,8 @@ fn convert_result(result: SqlQueryResult) -> Vec<Either<WasiQueryResult, WasiRow
     items
 }
 
-/// Split semicolon-separated SQL statements while respecting quotes and comments.
+/// Split semicolon-separated SQL statements while respecting quotes, comments, and
+/// `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ...; END` bodies.
 pub(crate) fn split_sql_statements(sql: &str) -> Vec<&str> {
     let bytes = sql.as_bytes();
     let mut statements = Vec::new();
@@ -167,8 +283,24 @@ pub(crate) fn split_sql_statements(sql: &str) -> Vec<&str> {
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_bracket = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
+    let mut stmt_words: Vec<String> = Vec::new();
+    let mut in_trigger_body = false;
+    let mut case_depth: usize = 0;
+
+    let is_create_trigger = |words: &[String]| -> bool {
+        if words.first().map(String::as_str) != Some("CREATE") {
+            return false;
+        }
+        match words.get(1).map(String::as_str) {
+            Some("TRIGGER") => true,
+            Some("TEMP" | "TEMPORARY") => words.get(2).map(String::as_str) == Some("TRIGGER"),
+            _ => false,
+        }
+    };
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -210,6 +342,24 @@ pub(crate) fn split_sql_statements(sql: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bracket {
+            if b == b']' {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
 
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             in_line_comment = true;
@@ -231,12 +381,50 @@ pub(crate) fn split_sql_statements(sql: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
-        if b == b';' {
+        if b == b'`' {
+            in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_bracket = true;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let word_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = sql[word_start..i].to_ascii_uppercase();
+            if stmt_words.len() < 4 {
+                stmt_words.push(word.clone());
+            }
+            if is_create_trigger(&stmt_words) {
+                if !in_trigger_body && word == "BEGIN" {
+                    in_trigger_body = true;
+                    case_depth = 0;
+                } else if in_trigger_body {
+                    if word == "CASE" {
+                        case_depth += 1;
+                    } else if word == "END" {
+                        if case_depth > 0 {
+                            case_depth -= 1;
+                        } else {
+                            in_trigger_body = false;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if b == b';' && !in_trigger_body {
             let chunk = sql[start..i].trim();
             if !chunk.is_empty() {
                 statements.push(chunk);
             }
             start = i + 1;
+            stmt_words.clear();
         }
         i += 1;
     }
@@ -367,5 +555,31 @@ impl<'c> Executor<'c> for &'c mut WasiConnection {
                 columns: Vec::new(),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_sql_statements;
+
+    #[test]
+    fn split_preserves_create_trigger_bodies() {
+        let script = "\
+            CREATE TABLE audit (msg TEXT);
+            CREATE TRIGGER log_insert AFTER INSERT ON items BEGIN
+                INSERT INTO audit (msg) VALUES (CASE WHEN NEW.qty > 0 THEN 'pos' ELSE 'zero' END);
+                INSERT INTO audit (msg) VALUES ('done');
+            END;
+            CREATE TEMP TRIGGER log_delete AFTER DELETE ON items BEGIN
+                INSERT INTO audit (msg) VALUES ('deleted');
+            END;
+            INSERT INTO audit (msg) VALUES ('tail');
+        ";
+        let stmts = split_sql_statements(script);
+        assert_eq!(stmts.len(), 4, "got statements: {stmts:#?}");
+        assert!(stmts[0].starts_with("CREATE TABLE audit"));
+        assert!(stmts[1].starts_with("CREATE TRIGGER log_insert") && stmts[1].ends_with("END"));
+        assert!(stmts[2].starts_with("CREATE TEMP TRIGGER log_delete") && stmts[2].ends_with("END"));
+        assert_eq!(stmts[3], "INSERT INTO audit (msg) VALUES ('tail')");
     }
 }

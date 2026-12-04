@@ -274,19 +274,36 @@ impl<DB: Backend> DerefMut for Lease<DB> {
 
 impl<DB: Backend> Drop for Lease<DB> {
     fn drop(&mut self) {
-        let Some(LeasedConnection::Pooled(connection)) = self.connection.take() else {
-            return;
-        };
-        // Park before the permit drops, so the query that gets the permit finds the connection.
-        if let Some((parking, _permit)) = self.parking.take()
-            && self.clean
-            && self.leased_at.elapsed() < LEASE_MAX
-        {
-            parking.park(Parked {
-                connection,
-                parked_at: Instant::now(),
-                leased_at: self.leased_at,
-            });
+        match self.connection.take() {
+            Some(LeasedConnection::Pooled(connection)) => {
+                // Park before the permit drops, so the query that gets the permit finds the connection.
+                if let Some((parking, _permit)) = self.parking.take()
+                    && self.clean
+                    && self.leased_at.elapsed() < LEASE_MAX
+                {
+                    parking.park(Parked {
+                        connection,
+                        parked_at: Instant::now(),
+                        leased_at: self.leased_at,
+                    });
+                }
+            }
+            Some(LeasedConnection::Direct(connection)) => {
+                use sqlx::Connection as _;
+
+                if connection.should_flush() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let mut connection = connection;
+                        handle.spawn(async move {
+                            let _ = connection.flush().await;
+                        });
+                        return;
+                    }
+                    drop(connection);
+                }
+            }
+            None => {}
         }
     }
 }

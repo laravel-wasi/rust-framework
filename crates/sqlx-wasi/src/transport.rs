@@ -81,6 +81,15 @@ pub trait SqlTransport: Send + Sync + fmt::Debug {
     fn supports_interactive_transactions(&self) -> bool {
         true
     }
+
+    /// Synchronously apply a rollback statement (e.g. `ROLLBACK` or `ROLLBACK TO SAVEPOINT ...`)
+    /// when a transaction is dropped without awaiting `.rollback().await`.
+    ///
+    /// Returns `true` if the rollback was applied synchronously; returns `false` if the caller
+    /// should queue the statement and flush it asynchronously.
+    fn try_sync_rollback(&self, _sql: &str) -> bool {
+        false
+    }
 }
 
 fn registry() -> &'static RwLock<HashMap<String, Arc<dyn SqlTransport>>> {

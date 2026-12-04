@@ -31,8 +31,11 @@ impl TransactionManager for WasiTransactionManager {
                 None => begin_ansi_transaction_sql(depth),
             };
             conn.execute_transport(sql.as_str(), &[]).await?;
-        } else if depth > 0 && statement.is_some() {
-            return Err(Error::InvalidSavePointStatement);
+        } else {
+            if depth > 0 && statement.is_some() {
+                return Err(Error::InvalidSavePointStatement);
+            }
+            conn.batch_checkpoints.push(conn.pending_batch.len());
         }
         conn.transaction_depth = depth + 1;
         Ok(())
@@ -46,16 +49,21 @@ impl TransactionManager for WasiTransactionManager {
         if conn.transport.supports_interactive_transactions() {
             let sql = commit_ansi_transaction_sql(depth);
             conn.execute_transport(sql.as_str(), &[]).await?;
-        } else if depth == 1 {
-            let statements = std::mem::take(&mut conn.pending_batch);
-            if !statements.is_empty() {
-                conn.transport
-                    .batch(&statements)
-                    .await
-                    .map_err(crate::error::WasiDatabaseError::into_sqlx_error)?;
+            conn.transaction_depth = depth - 1;
+        } else {
+            conn.batch_checkpoints.pop();
+            conn.transaction_depth = depth - 1;
+            if depth == 1 {
+                conn.batch_checkpoints.clear();
+                let statements = std::mem::take(&mut conn.pending_batch);
+                if !statements.is_empty() {
+                    conn.transport
+                        .batch(&statements)
+                        .await
+                        .map_err(crate::error::WasiDatabaseError::into_sqlx_error)?;
+                }
             }
         }
-        conn.transaction_depth = depth - 1;
         Ok(())
     }
 
@@ -67,6 +75,8 @@ impl TransactionManager for WasiTransactionManager {
         if conn.transport.supports_interactive_transactions() {
             let sql = rollback_ansi_transaction_sql(depth);
             conn.execute_transport(sql.as_str(), &[]).await?;
+        } else if let Some(checkpoint) = conn.batch_checkpoints.pop() {
+            conn.pending_batch.truncate(checkpoint);
         } else if depth == 1 {
             conn.pending_batch.clear();
         }
@@ -82,7 +92,11 @@ impl TransactionManager for WasiTransactionManager {
         conn.transaction_depth = depth - 1;
         if conn.transport.supports_interactive_transactions() {
             let sql = rollback_ansi_transaction_sql(depth);
-            conn.pending_rollbacks.push(sql.as_str().to_owned());
+            if !conn.transport.try_sync_rollback(sql.as_str()) {
+                conn.pending_rollbacks.push(sql.as_str().to_owned());
+            }
+        } else if let Some(checkpoint) = conn.batch_checkpoints.pop() {
+            conn.pending_batch.truncate(checkpoint);
         } else if depth == 1 {
             conn.pending_batch.clear();
         }

@@ -68,4 +68,13 @@ impl SqlTransport for MemorySqlTransport {
     fn supports_interactive_transactions(&self) -> bool {
         self.interactive_transactions
     }
+
+    fn try_sync_rollback(&self, sql: &str) -> bool {
+        if !self.interactive_transactions {
+            return false;
+        }
+        let mut db = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = db.execute(sql, &[]);
+        true
+    }
 }

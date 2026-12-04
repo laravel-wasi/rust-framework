@@ -205,7 +205,7 @@ impl<DB: Backend> Connection<DB> {
     pub(super) async fn acquire_direct(&self, side: Side<'_>) -> Result<Lease<DB>> {
         use sqlx::ConnectOptions as _;
 
-        let source = match side {
+        let raw_source = match side {
             Side::Reader(state) if !self.uses_writer(state, false) => self
                 .entry
                 .config
@@ -218,6 +218,26 @@ impl<DB: Backend> Connection<DB> {
                 })
                 .unwrap_or_else(|| self.entry.writer_source()),
             _ => self.entry.writer_source(),
+        };
+        let source = match raw_source {
+            crate::config::database::Source::Url(ref url) => {
+                let mut cache = self
+                    .entry
+                    .wasi_memory_options
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(cached) = cache.get(url) {
+                    crate::config::database::Source::Wasi(cached.clone())
+                } else if let Ok(parsed) = url.parse::<sqlx_wasi::WasiConnectOptions>()
+                    && parsed.name() == ":memory:"
+                {
+                    cache.insert(url.clone(), parsed.clone());
+                    crate::config::database::Source::Wasi(parsed)
+                } else {
+                    raw_source
+                }
+            }
+            other => other,
         };
         let options = DB::options(&source, &self.entry.base_path, None)?;
         let mut connection = options.connect().await?;

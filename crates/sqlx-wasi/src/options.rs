@@ -75,6 +75,12 @@ impl WasiConnectOptions {
         &self.name
     }
 
+    /// Inline [`SqlTransport`] attached directly to these options, if any.
+    #[must_use]
+    pub fn transport(&self) -> Option<&Arc<dyn SqlTransport>> {
+        self.transport.as_ref()
+    }
+
     /// Resolve the backing [`SqlTransport`] for these options.
     ///
     /// # Errors
