@@ -437,6 +437,27 @@ async fn find_referencing_table(
 ) -> Result<Option<String>> {
     let schema = table.schema.as_deref().unwrap_or("main");
     let escaped_schema = schema.replace('"', "\"\"");
+    let pk_columns: Vec<String> = if dropped_columns.is_some() {
+        let escaped_table = table.name.replace('"', "\"\"");
+        let info = connection
+            .query(sqlx::AssertSqlSafe(format!(
+                "pragma \"{escaped_schema}\".table_info(\"{escaped_table}\")"
+            )))
+            .use_write_connection()
+            .at(location)
+            .select()
+            .await?;
+        let mut pks = Vec::new();
+        for col in info {
+            let pk: i64 = col.try_get("pk")?;
+            if pk > 0 {
+                pks.push(col.try_get("name")?);
+            }
+        }
+        pks
+    } else {
+        Vec::new()
+    };
     let tables = connection
         .query(sqlx::AssertSqlSafe(format!(
             "select name from \"{escaped_schema}\".sqlite_master where type = 'table'"
@@ -472,10 +493,13 @@ async fn find_referencing_table(
                 None => return Ok(Some(other)),
                 Some(cols) => {
                     let target: Option<String> = fk.try_get("to")?;
-                    if target
-                        .as_deref()
-                        .is_none_or(|col| cols.iter().any(|dropped| dropped.eq_ignore_ascii_case(col)))
-                    {
+                    let matches = match target.as_deref() {
+                        Some(col) => cols.iter().any(|dropped| dropped.eq_ignore_ascii_case(col)),
+                        None => pk_columns
+                            .iter()
+                            .any(|pk| cols.iter().any(|dropped| dropped.eq_ignore_ascii_case(pk))),
+                    };
+                    if matches {
                         return Ok(Some(other));
                     }
                 }
