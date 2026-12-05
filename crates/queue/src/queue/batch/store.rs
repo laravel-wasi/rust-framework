@@ -204,10 +204,15 @@ impl Store {
         } else {
             // Batch-only WASI transports (SQLite/D1) may serve a follow-up SELECT from a lagging
             // read replica; UPDATE ... RETURNING reads the updated row atomically from the primary.
-            let table = self.table.replace('`', "``");
+            let table: String = self
+                .table
+                .split('.')
+                .map(|part| format!("`{}`", part.replace('`', "``")))
+                .collect::<Vec<_>>()
+                .join(".");
             self.connection
                 .query(crate::db::sqlx::AssertSqlSafe(format!(
-                    "UPDATE `{table}` \
+                    "UPDATE {table} \
                      SET total_jobs = total_jobs + ?, pending_jobs = pending_jobs - ?, failed_jobs = failed_jobs + ? \
                      WHERE id = ? \
                      RETURNING pending_jobs, failed_jobs, cancelled_at, finished_at, options"
