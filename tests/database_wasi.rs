@@ -686,7 +686,7 @@ async fn wasi_batch_only_rejects_dropping_referenced_parent_table_under_enforced
             })
             .await?;
         conn.schema()
-            .create("orders", |table| {
+            .create("sqliteOrders", |table| {
                 table.id();
                 table
                     .integer("account_id")
@@ -698,26 +698,27 @@ async fn wasi_batch_only_rejects_dropping_referenced_parent_table_under_enforced
         db::table("accounts")
             .insert(values! { "id": 1_i64, "name": "Acme" })
             .await?;
-        db::table("orders")
+        db::table("sqliteOrders")
             .insert(values! { "id": 10_i64, "account_id": 1_i64 })
             .await?;
 
         // Dropping the referenced parent table must fail closed before DROP TABLE runs,
-        // preserving both tables and preventing ON DELETE CASCADE from deleting orders.
+        // including when the referencing table name starts with `sqlite` (not `sqlite_`),
+        // preserving both tables and preventing ON DELETE CASCADE from deleting child rows.
         let err = conn
             .schema()
             .drop("accounts")
             .await
             .expect_err("dropping referenced parent table on batch-only transport must fail");
         assert!(
-            err.to_string().contains("cannot drop table `accounts`") && err.to_string().contains("orders"),
+            err.to_string().contains("cannot drop table `accounts`") && err.to_string().contains("sqliteOrders"),
             "unexpected error: {err}"
         );
         assert_eq!(db::table("accounts").count().await?, 1);
-        assert_eq!(db::table("orders").count().await?, 1);
+        assert_eq!(db::table("sqliteOrders").count().await?, 1);
 
         // Once the referencing child table is dropped, dropping the parent succeeds.
-        conn.schema().drop("orders").await?;
+        conn.schema().drop("sqliteOrders").await?;
         conn.schema().drop("accounts").await?;
         Ok(())
     })

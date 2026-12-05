@@ -437,6 +437,7 @@ async fn run_batch_only_wasi_schema(
 ) -> Result<()> {
     let fk_enabled = connection
         .query("pragma foreign_keys")
+        .use_write_connection()
         .at(location)
         .scalar::<i64>()
         .await?
@@ -446,34 +447,28 @@ async fn run_batch_only_wasi_schema(
     if fk_enabled {
         match operation {
             Operation::Drop { table, .. } => {
-                let master = match &table.schema {
-                    Some(schema) => format!("\"{}\".sqlite_master", schema.replace('"', "\"\"")),
-                    None => "sqlite_master".to_owned(),
-                };
+                let schema = table.schema.as_deref().unwrap_or("main");
+                let escaped_schema = schema.replace('"', "\"\"");
                 let tables = connection
                     .query(sqlx::AssertSqlSafe(format!(
-                        "select name from {master} where type = 'table' and name not like 'sqlite_%'"
+                        "select name from \"{escaped_schema}\".sqlite_master where type = 'table'"
                     )))
+                    .use_write_connection()
                     .at(location)
                     .select()
                     .await?;
                 for row in tables {
                     let other: String = row.try_get("name")?;
-                    if other.eq_ignore_ascii_case(&table.name) {
+                    if other.eq_ignore_ascii_case(&table.name)
+                        || (other.len() >= 7 && other[..7].eq_ignore_ascii_case("sqlite_"))
+                    {
                         continue;
                     }
                     let escaped_other = other.replace('"', "\"\"");
-                    let pragma = match &table.schema {
-                        Some(schema) => {
-                            format!(
-                                "pragma \"{}\".foreign_key_list(\"{escaped_other}\")",
-                                schema.replace('"', "\"\"")
-                            )
-                        }
-                        None => format!("pragma foreign_key_list(\"{escaped_other}\")"),
-                    };
+                    let pragma = format!("pragma \"{escaped_schema}\".foreign_key_list(\"{escaped_other}\")");
                     let fks = connection
                         .query(sqlx::AssertSqlSafe(pragma))
+                        .use_write_connection()
                         .at(location)
                         .select()
                         .await?;
@@ -489,7 +484,11 @@ async fn run_batch_only_wasi_schema(
                     }
                 }
             }
-            Operation::Alter(_) if steps.iter().any(|step| matches!(step, Step::Sqlite(_))) => {
+            Operation::Alter(_)
+                if steps
+                    .iter()
+                    .any(|step| matches!(step, Step::Sqlite(sqlite::Task::Rebuild(_)))) =>
+            {
                 return Err(crate::error::fail(
                     "table-rebuilding ALTER TABLE is not supported on batch-only SQLite transports \
                      while foreign key checks are enabled",
