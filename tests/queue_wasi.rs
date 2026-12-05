@@ -1,0 +1,592 @@
+#![cfg(feature = "database-wasi")]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use laravel::Application;
+use laravel::config::Env;
+use laravel::config::database::ConnectionConfig as DbConfig;
+use laravel::config::queue::{ConnectionConfig as QueueConfig, DatabaseFailedJobs, DatabaseQueue, FailedJobs};
+use laravel::container::Inject;
+use laravel::db;
+use laravel::queue::events::JobOutcome;
+use laravel::queue::{self, Attempt, DeliveryAction, Queueable, TickOptions, job};
+use laravel::time::ToSpan;
+use sqlx_wasi::{MemorySqlTransport, SqlTransport};
+
+const TEST_APP_KEY_B64: &str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<String>>>);
+
+impl Log {
+    fn push(&self, entry: impl Into<String>) {
+        self.0.lock().unwrap().push(entry.into());
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[derive(Queueable)]
+struct WasiRecordJob {
+    label: String,
+}
+
+#[job(name = "wasi.record")]
+impl WasiRecordJob {
+    async fn handle(self, log: Inject<Log>, attempt: &Attempt) {
+        log.push(format!(
+            "{}@{}/{}#{}",
+            self.label,
+            attempt.connection(),
+            attempt.queue(),
+            attempt.number()
+        ));
+    }
+}
+
+#[derive(Queueable)]
+struct WasiFlakyJob {
+    label: String,
+    fail_times: u32,
+}
+
+#[job(name = "wasi.flaky", tries = 3, backoff = [10.seconds(), 1.minutes()])]
+impl WasiFlakyJob {
+    async fn handle(self, log: Inject<Log>, attempt: &Attempt) -> laravel::Result<()> {
+        log.push(format!("flaky:{}#{}", self.label, attempt.number()));
+        if attempt.number() <= self.fail_times {
+            return Err(laravel::abort_with(500, format!("boom {}", attempt.number())));
+        }
+        Ok(())
+    }
+
+    async fn failed(self, error: &laravel::Error, log: Inject<Log>) {
+        log.push(format!("failed:{}:{error}", self.label));
+    }
+}
+
+#[derive(Queueable)]
+struct WasiAlwaysFailJob {
+    label: String,
+}
+
+#[job(name = "wasi.always_fail", tries = 2)]
+impl WasiAlwaysFailJob {
+    async fn handle(self, log: Inject<Log>, attempt: &Attempt) -> laravel::Result<()> {
+        log.push(format!("fail_job:{}#{}", self.label, attempt.number()));
+        Err(laravel::abort_with(500, format!("permanent {}", self.label)))
+    }
+
+    async fn failed(self, error: &laravel::Error, log: Inject<Log>) {
+        log.push(format!("failed_hook:{}:{error}", self.label));
+    }
+}
+
+fn build_app(transport_name: &'static str, batch_only: bool) -> (Application, Log) {
+    let transport: Arc<dyn SqlTransport> = if batch_only {
+        Arc::new(MemorySqlTransport::batch_only())
+    } else {
+        Arc::new(MemorySqlTransport::new())
+    };
+    let log = Log::default();
+    let log_for_app = log.clone();
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.app.env = laravel::config::app::Environment::Local;
+            config.app.key = Some(TEST_APP_KEY_B64.into());
+            config.database.default = "wasi".into();
+            config.database.connections.insert(
+                "wasi".into(),
+                DbConfig::wasi_transport(transport_name, Arc::clone(&transport)),
+            );
+            config.queue.default = "database".into();
+            config.queue.connections.insert(
+                "database".into(),
+                QueueConfig::Database(DatabaseQueue {
+                    connection: Some("wasi".into()),
+                    table: "jobs".into(),
+                    queue: "default".into(),
+                }),
+            );
+            config.queue.failed = FailedJobs::Database(DatabaseFailedJobs {
+                connection: Some("wasi".into()),
+                table: "failed_jobs".into(),
+            });
+        })
+        .with_services(move |services| {
+            services.instance(log_for_app);
+        })
+        .create();
+    (app, log)
+}
+
+async fn create_queue_tables() -> laravel::Result<()> {
+    let conn = db::default_connection()?;
+    conn.query(
+        "CREATE TABLE IF NOT EXISTS jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            queue VARCHAR(255) NOT NULL,
+            payload TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            reserved_at TIMESTAMP(6),
+            available_at TIMESTAMP(6) NOT NULL,
+            created_at TIMESTAMP(6) NOT NULL
+        )",
+    )
+    .statement()
+    .await?;
+    conn.query(
+        "CREATE TABLE IF NOT EXISTS failed_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id VARCHAR(36) NOT NULL UNIQUE,
+            connection VARCHAR(255) NOT NULL,
+            queue VARCHAR(255) NOT NULL,
+            payload TEXT NOT NULL,
+            error TEXT NOT NULL,
+            failed_at TIMESTAMP(6) NOT NULL
+        )",
+    )
+    .statement()
+    .await?;
+    Ok(())
+}
+
+async fn exercise_tick_bounds(transport_name: &'static str, batch_only: bool) -> laravel::Result<()> {
+    let (app, log) = build_app(transport_name, batch_only);
+    app.scope(async || {
+        create_queue_tables().await?;
+
+        WasiRecordJob { label: "first".into() }.dispatch().await?;
+        WasiRecordJob { label: "second".into() }.dispatch().await?;
+        WasiRecordJob { label: "third".into() }.dispatch().await?;
+
+        let tick1 = queue::work_tick(TickOptions {
+            max_jobs: 2,
+            ..TickOptions::default()
+        })
+        .await?;
+        assert_eq!(tick1.processed, 2);
+        assert_eq!(tick1.failed, 0);
+        assert!(tick1.remaining_hint);
+
+        let tick2 = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(tick2.processed, 1);
+        assert_eq!(tick2.failed, 0);
+        assert!(!tick2.remaining_hint);
+
+        let tick3 = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(tick3.processed, 0);
+        assert_eq!(tick3.failed, 0);
+        assert!(!tick3.remaining_hint);
+
+        assert_eq!(
+            log.all(),
+            vec![
+                "first@database/default#1",
+                "second@database/default#1",
+                "third@database/default#1",
+            ]
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_database_queue_tick_interactive() -> laravel::Result<()> {
+    exercise_tick_bounds("queue-wasi-interactive", false).await
+}
+
+#[tokio::test]
+async fn wasi_database_queue_tick_batch_only() -> laravel::Result<()> {
+    exercise_tick_bounds("queue-wasi-batch-only", true).await
+}
+
+#[tokio::test]
+async fn wasi_database_queue_retries_backoff_and_failed_jobs() -> laravel::Result<()> {
+    let (app, log) = build_app("queue-wasi-retries", false);
+    app.freeze_time();
+
+    app.scope(async || {
+        create_queue_tables().await?;
+
+        WasiFlakyJob {
+            label: "recover".into(),
+            fail_times: 2,
+        }
+        .dispatch()
+        .await?;
+        WasiAlwaysFailJob { label: "doomed".into() }.dispatch().await?;
+
+        // Tick 1: both run attempt #1; flaky backs off 10s, doomed retries immediately (backoff 0).
+        let t1 = queue::work_tick(TickOptions {
+            max_jobs: 2,
+            ..TickOptions::default()
+        })
+        .await?;
+        assert_eq!(t1.processed, 2);
+        assert_eq!(t1.failed, 0);
+
+        // Tick 2: doomed runs attempt #2 and permanently fails; flaky is still delayed by 10s.
+        let t2 = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(t2.processed, 1);
+        assert_eq!(t2.failed, 1);
+        assert!(!t2.remaining_hint);
+
+        let failed_count: i64 = db::default_connection()?
+            .query("SELECT COUNT(*) FROM failed_jobs")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+        assert_eq!(failed_count, 1);
+
+        // Advance 10s: flaky runs attempt #2, fails, backs off 60s.
+        app.travel(Duration::from_secs(10));
+        let t3 = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(t3.processed, 1);
+        assert_eq!(t3.failed, 0);
+
+        // Advance 60s: flaky runs attempt #3 and succeeds.
+        app.travel(Duration::from_secs(60));
+        let t4 = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(t4.processed, 1);
+        assert_eq!(t4.failed, 0);
+
+        let entries = log.all();
+        assert!(entries.contains(&"flaky:recover#1".to_owned()));
+        assert!(entries.contains(&"flaky:recover#2".to_owned()));
+        assert!(entries.contains(&"flaky:recover#3".to_owned()));
+        assert!(entries.contains(&"fail_job:doomed#1".to_owned()));
+        assert!(entries.contains(&"fail_job:doomed#2".to_owned()));
+        assert!(entries.iter().any(|line| line.starts_with("failed_hook:doomed:")));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_database_queue_bulk_delay_and_sizes() -> laravel::Result<()> {
+    let (app, log) = build_app("queue-wasi-bulk", false);
+    app.freeze_time();
+
+    app.scope(async || {
+        create_queue_tables().await?;
+
+        queue::bulk([
+            WasiRecordJob { label: "b1".into() },
+            WasiRecordJob { label: "b2".into() },
+        ])
+        .await?;
+        WasiRecordJob {
+            label: "delayed".into(),
+        }
+        .dispatch()
+        .delay(30.seconds())
+        .await?;
+
+        let sizes = queue::manager()
+            .sizes("database", "default")
+            .await?
+            .expect("database driver reports sizes");
+        assert_eq!(sizes.pending, 2);
+        assert_eq!(sizes.delayed, 1);
+        assert_eq!(sizes.reserved, 0);
+
+        let t1 = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(t1.processed, 2);
+        assert!(!t1.remaining_hint);
+
+        app.travel(Duration::from_secs(30));
+        let t2 = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(t2.processed, 1);
+        assert_eq!(
+            log.all(),
+            vec![
+                "b1@database/default#1",
+                "b2@database/default#1",
+                "delayed@database/default#1",
+            ]
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_process_delivery_ack_retry_and_fail() -> laravel::Result<()> {
+    let (app, log) = build_app("queue-wasi-delivery", false);
+
+    app.scope(async || {
+        create_queue_tables().await?;
+
+        WasiRecordJob {
+            label: "push-ok".into(),
+        }
+        .dispatch()
+        .await?;
+        WasiFlakyJob {
+            label: "push-flaky".into(),
+            fail_times: 2,
+        }
+        .dispatch()
+        .await?;
+        WasiAlwaysFailJob {
+            label: "push-fail".into(),
+        }
+        .dispatch()
+        .await?;
+
+        let payloads: Vec<String> = db::default_connection()?
+            .table("jobs")
+            .order_by("id")
+            .pluck("payload")
+            .await?;
+        assert_eq!(payloads.len(), 3);
+
+        let ok = queue::process_delivery("workers", "default", payloads[0].clone(), 1).await?;
+        assert_eq!(ok.outcome, JobOutcome::Succeeded);
+        assert_eq!(ok.action, DeliveryAction::Ack);
+
+        let retry = queue::process_delivery("workers", "default", payloads[1].clone(), 1).await?;
+        assert_eq!(retry.outcome, JobOutcome::Retrying);
+        assert_eq!(
+            retry.action,
+            DeliveryAction::Retry {
+                delay: Duration::from_secs(10)
+            }
+        );
+
+        let fail = queue::process_delivery("workers", "default", payloads[2].clone(), 2).await?;
+        assert_eq!(fail.outcome, JobOutcome::Failed);
+        assert_eq!(fail.action, DeliveryAction::Fail);
+
+        let failed_count: i64 = db::default_connection()?
+            .query("SELECT COUNT(*) FROM failed_jobs")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+        assert_eq!(failed_count, 1);
+        assert!(log.all().contains(&"push-ok@workers/default#1".to_owned()));
+        assert!(log.all().iter().any(|line| line.starts_with("failed_hook:push-fail:")));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_batch_only_completes_batches() -> laravel::Result<()> {
+    let (app, log) = build_app("queue-wasi-batch-complete", true);
+    app.scope(async || {
+        create_queue_tables().await?;
+        let conn = db::default_connection()?;
+        conn.query(
+            "CREATE TABLE job_batches (
+                id VARCHAR(36) PRIMARY KEY,
+                name VARCHAR(255),
+                total_jobs INTEGER NOT NULL,
+                pending_jobs INTEGER NOT NULL,
+                failed_jobs INTEGER NOT NULL,
+                options TEXT NOT NULL,
+                created_at TIMESTAMP(6) NOT NULL,
+                cancelled_at TIMESTAMP(6),
+                finished_at TIMESTAMP(6)
+            )",
+        )
+        .statement()
+        .await?;
+        conn.query(
+            "CREATE TABLE job_batch_jobs (
+                batch_id VARCHAR(36) NOT NULL,
+                job_id VARCHAR(36) NOT NULL,
+                status VARCHAR(16) NOT NULL,
+                PRIMARY KEY (batch_id, job_id)
+            )",
+        )
+        .statement()
+        .await?;
+
+        let batch_id = queue::batch([
+            WasiRecordJob { label: "b1".into() },
+            WasiRecordJob { label: "b2".into() },
+        ])
+        .await?;
+
+        let tick = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(tick.processed, 2);
+        assert_eq!(tick.failed, 0);
+        assert!(!tick.remaining_hint);
+
+        let batch = queue::find_batch(batch_id).await?.expect("batch exists");
+        assert!(
+            batch.is_finished(),
+            "batch should be marked finished on batch-only WASI"
+        );
+        assert_eq!(batch.pending_jobs(), 0);
+        assert_eq!(batch.failed_jobs(), 0);
+        assert_eq!(log.all().len(), 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_work_tick_respects_maintenance_pause() -> laravel::Result<()> {
+    let (app, log) = build_app("queue-wasi-pause", false);
+    app.scope(async || {
+        create_queue_tables().await?;
+        WasiRecordJob { label: "p1".into() }.dispatch().await?;
+
+        laravel::cache::put("laravel:queue-paused:database:default", &true, Duration::from_secs(60)).await?;
+        let paused = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(paused.processed, 0);
+        assert!(!paused.remaining_hint);
+        assert!(log.all().is_empty());
+
+        laravel::cache::forget("laravel:queue-paused:database:default").await?;
+        let resumed = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(resumed.processed, 1);
+        assert_eq!(log.all().len(), 1);
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sign_headers(target: &str, nonce: &str, body: &[u8]) -> (String, String) {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::{Digest, Sha256};
+    use std::time::UNIX_EPOCH;
+
+    const TEST_APP_KEY_RAW: [u8; 32] = [0_u8; 32];
+    let mut k = Hmac::<Sha256>::new_from_slice(&TEST_APP_KEY_RAW).unwrap();
+    k.update(b"laravel-wasi:internal-route:v1");
+    let derived = k.finalize().into_bytes();
+
+    let timestamp = laravel_rt::system_time()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    let body_hash = hex::encode(Sha256::digest(body));
+    let canonical = format!("POST\n{target}\n{timestamp}\n{nonce}\n{body_hash}");
+
+    let mut mac = Hmac::<Sha256>::new_from_slice(&derived).unwrap();
+    mac.update(canonical.as_bytes());
+    let signature = format!("v1={}", hex::encode(mac.finalize().into_bytes()));
+    (timestamp, signature)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[tokio::test]
+async fn wasi_bridge_queue_work_route_signing_and_execution() -> laravel::Result<()> {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use laravel::queue::TickReport;
+    use tower::ServiceExt as _;
+    let (app, log) = build_app("queue-wasi-bridge", false);
+    app.scope(async || {
+        create_queue_tables().await?;
+        WasiRecordJob { label: "h1".into() }.dispatch().await?;
+        WasiRecordJob { label: "h2".into() }.dispatch().await?;
+        WasiRecordJob { label: "h3".into() }.dispatch().await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
+    let router = app.into_bridge_router();
+
+    // 1. Unsigned request -> 401
+    let unsigned = Request::builder()
+        .method("POST")
+        .uri("/__laravel/queue/work")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let resp = router.clone().oneshot(unsigned).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Signed malformed JSON -> 400
+    let bad_body = b"{not-json";
+    let nonce1 = "00000000000000000000000000000001";
+    let (ts1, sig1) = sign_headers("/__laravel/queue/work", nonce1, bad_body);
+    let bad_req = Request::builder()
+        .method("POST")
+        .uri("/__laravel/queue/work")
+        .header("content-type", "application/json")
+        .header("x-laravel-wasi-timestamp", &ts1)
+        .header("x-laravel-wasi-nonce", nonce1)
+        .header("x-laravel-wasi-signature", &sig1)
+        .body(Body::from(bad_body.to_vec()))
+        .unwrap();
+    let resp = router.clone().oneshot(bad_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Signed valid tick (max_jobs = 2) -> 200
+    let body = br#"{"max_jobs":2,"max_time_ms":5000}"#;
+    let nonce2 = "00000000000000000000000000000002";
+    let (ts2, sig2) = sign_headers("/__laravel/queue/work", nonce2, body);
+    let req2 = Request::builder()
+        .method("POST")
+        .uri("/__laravel/queue/work")
+        .header("content-type", "application/json")
+        .header("x-laravel-wasi-timestamp", &ts2)
+        .header("x-laravel-wasi-nonce", nonce2)
+        .header("x-laravel-wasi-signature", &sig2)
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let resp = router.clone().oneshot(req2).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let report: TickReport = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(report.processed, 2);
+    assert_eq!(report.failed, 0);
+    assert!(report.remaining_hint);
+
+    // 4. Replaying the same nonce -> 401
+    let replay = Request::builder()
+        .method("POST")
+        .uri("/__laravel/queue/work")
+        .header("content-type", "application/json")
+        .header("x-laravel-wasi-timestamp", &ts2)
+        .header("x-laravel-wasi-nonce", nonce2)
+        .header("x-laravel-wasi-signature", &sig2)
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let resp = router.clone().oneshot(replay).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Signed empty body drains the remaining job
+    let nonce3 = "00000000000000000000000000000003";
+    let (ts3, sig3) = sign_headers("/__laravel/queue/work", nonce3, b"");
+    let drain = Request::builder()
+        .method("POST")
+        .uri("/__laravel/queue/work")
+        .header("x-laravel-wasi-timestamp", &ts3)
+        .header("x-laravel-wasi-nonce", nonce3)
+        .header("x-laravel-wasi-signature", &sig3)
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.oneshot(drain).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let report: TickReport = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(report.processed, 1);
+    assert_eq!(report.failed, 0);
+    assert!(!report.remaining_hint);
+
+    assert_eq!(
+        log.all(),
+        vec![
+            "h1@database/default#1",
+            "h2@database/default#1",
+            "h3@database/default#1",
+        ]
+    );
+    Ok(())
+}

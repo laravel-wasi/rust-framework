@@ -221,6 +221,32 @@ impl Signals {
     }
 }
 
+/// Returns the subset of `queues` on `connection` that are not currently paused via `queue:pause`.
+pub(crate) async fn active_queues(connection: &str, queues: &[String]) -> Vec<String> {
+    let keys: Vec<String> = [ALL_PAUSED.to_owned()]
+        .into_iter()
+        .chain(queues.iter().map(|queue| paused_key(connection, queue)))
+        .collect();
+    match crate::cache::many::<Value>(&keys).await {
+        Ok(values) => {
+            let mut values = values.into_iter();
+            if values.next().flatten().is_some() {
+                return Vec::new();
+            }
+            queues
+                .iter()
+                .zip(values)
+                .filter(|(_, paused)| paused.is_none())
+                .map(|(queue, _)| queue.clone())
+                .collect()
+        }
+        Err(error) => {
+            unreadable(&error);
+            queues.to_vec()
+        }
+    }
+}
+
 fn unreadable(error: &Error) {
     crate::foundation::telemetry::logging(error, || {
         tracing::warn!(

@@ -140,81 +140,117 @@ impl Store {
         rest: &[Uuid],
         joined: &[Uuid],
     ) -> Result<Option<Reached>> {
-        self.connection
-            .transaction(async |_| {
-                let batch = id.to_string();
-                let member = member.to_string();
-                let mut changed = self.set_status(&batch, &member, "pending", ended).await?;
-                let retried = ended == Ended::Succeeded
-                    && changed == 0
-                    && self.set_status(&batch, &member, "failed", ended).await? > 0;
-                let (skipped, revived) = match ended {
-                    Ended::Failed | Ended::Skipped => (self.move_all(&batch, rest, "pending", "skipped").await?, 0),
-                    Ended::Succeeded if retried => (0, self.move_all(&batch, rest, "skipped", "pending").await?),
-                    Ended::Succeeded => (0, 0),
-                };
-                if retried {
-                    changed = 1;
-                }
-                if changed == 0 && skipped == 0 {
-                    return Ok(None);
-                }
-                let joined = if ended == Ended::Succeeded { joined } else { &[] };
-                self.insert_members(&batch, joined).await?;
+        if crate::db::supports_interactive_transactions(&self.connection).await? {
+            self.connection
+                .transaction(async |_| self.record_inner(id, member, ended, rest, joined, true).await)
+                .await
+        } else {
+            self.record_inner(id, member, ended, rest, joined, false).await
+        }
+    }
 
-                let failed_by = match (ended, retried) {
-                    (Ended::Failed, _) => count_u64(changed),
-                    (Ended::Succeeded, true) => -1,
-                    _ => 0,
-                };
-                let pending_by = match ended {
-                    Ended::Failed => 0,
-                    Ended::Succeeded | Ended::Skipped => count_u64(changed),
-                } + count_u64(skipped)
-                    - count_u64(revived)
-                    - count(joined.len());
-                self.batch(&batch)
-                    .update(values! {
-                        total_jobs: col("total_jobs") + count(joined.len()),
-                        pending_jobs: col("pending_jobs") - pending_by,
-                        failed_jobs: col("failed_jobs") + failed_by,
-                    })
-                    .await?;
+    async fn record_inner(
+        &self,
+        id: BatchId,
+        member: Uuid,
+        ended: Ended,
+        rest: &[Uuid],
+        joined: &[Uuid],
+        interactive: bool,
+    ) -> Result<Option<Reached>> {
+        let batch = id.to_string();
+        let member = member.to_string();
+        let mut changed = self.set_status(&batch, &member, "pending", ended).await?;
+        let retried =
+            ended == Ended::Succeeded && changed == 0 && self.set_status(&batch, &member, "failed", ended).await? > 0;
+        let (skipped, revived) = match ended {
+            Ended::Failed | Ended::Skipped => (self.move_all(&batch, rest, "pending", "skipped").await?, 0),
+            Ended::Succeeded if retried => (0, self.move_all(&batch, rest, "skipped", "pending").await?),
+            Ended::Succeeded => (0, 0),
+        };
+        if retried {
+            changed = 1;
+        }
+        if changed == 0 && skipped == 0 {
+            return Ok(None);
+        }
+        let joined = if ended == Ended::Succeeded { joined } else { &[] };
+        self.insert_members(&batch, joined).await?;
 
-                let Some((pending, failed, cancelled_at, finished_at, options)) = self
-                    .batch(&batch)
-                    .select(["pending_jobs", "failed_jobs", "cancelled_at", "finished_at", "options"])
-                    .first::<(i64, i64, Option<Timestamp>, Option<Timestamp>, String)>()
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                let (was_pending, was_failed) = (pending + pending_by, failed - failed_by);
-                let mut cancelled = cancelled_at.is_some();
-                let finished = finished_at.is_some();
-                let options = decode_options(&options)?;
-                let now = system_timestamp();
+        let failed_by = match (ended, retried) {
+            (Ended::Failed, _) => count_u64(changed),
+            (Ended::Succeeded, true) => -1,
+            _ => 0,
+        };
+        let pending_by = match ended {
+            Ended::Failed => 0,
+            Ended::Succeeded | Ended::Skipped => count_u64(changed),
+        } + count_u64(skipped)
+            - count_u64(revived)
+            - count(joined.len());
 
-                let failed_now = ended == Ended::Failed && changed > 0;
-                if failed_now && !options.allow_failures && !cancelled {
-                    self.batch(&batch).update(values! { cancelled_at: now }).await?;
-                    cancelled = true;
-                }
-                let finished_now = pending - failed == 0;
-                if finished_now != finished {
-                    let finished_at = finished_now.then_some(now);
-                    self.batch(&batch).update(values! { finished_at: finished_at }).await?;
-                }
+        let row: Option<(i64, i64, Option<Timestamp>, Option<Timestamp>, String)> = if interactive {
+            self.batch(&batch)
+                .update(values! {
+                    total_jobs: col("total_jobs") + count(joined.len()),
+                    pending_jobs: col("pending_jobs") - pending_by,
+                    failed_jobs: col("failed_jobs") + failed_by,
+                })
+                .await?;
+            self.batch(&batch)
+                .select(["pending_jobs", "failed_jobs", "cancelled_at", "finished_at", "options"])
+                .first()
+                .await?
+        } else {
+            // Batch-only WASI transports (SQLite/D1) may serve a follow-up SELECT from a lagging
+            // read replica; UPDATE ... RETURNING reads the updated row atomically from the primary.
+            let table: String = self
+                .table
+                .split('.')
+                .map(|part| format!("`{}`", part.replace('`', "``")))
+                .collect::<Vec<_>>()
+                .join(".");
+            self.connection
+                .query(crate::db::sqlx::AssertSqlSafe(format!(
+                    "UPDATE {table} \
+                     SET total_jobs = total_jobs + ?, pending_jobs = pending_jobs - ?, failed_jobs = failed_jobs + ? \
+                     WHERE id = ? \
+                     RETURNING pending_jobs, failed_jobs, cancelled_at, finished_at, options"
+                )))
+                .bind(count(joined.len()))
+                .bind(pending_by)
+                .bind(failed_by)
+                .bind(&batch)
+                .update_returning_as()
+                .await?
+        };
+        let Some((pending, failed, cancelled_at, finished_at, options)) = row else {
+            return Ok(None);
+        };
+        let (was_pending, was_failed) = (pending + pending_by, failed - failed_by);
+        let mut cancelled = cancelled_at.is_some();
+        let finished = finished_at.is_some();
+        let options = decode_options(&options)?;
+        let now = system_timestamp();
 
-                Ok(Some(Reached {
-                    then: !cancelled && was_pending > 0 && pending == 0,
-                    catch: failed_now && was_failed == 0,
-                    finally: finished_now && !finished,
-                    cancelled,
-                    options,
-                }))
-            })
-            .await
+        let failed_now = ended == Ended::Failed && changed > 0;
+        if failed_now && !options.allow_failures && !cancelled {
+            self.batch(&batch).update(values! { cancelled_at: now }).await?;
+            cancelled = true;
+        }
+        let finished_now = pending - failed == 0;
+        if finished_now != finished {
+            let finished_at = finished_now.then_some(now);
+            self.batch(&batch).update(values! { finished_at: finished_at }).await?;
+        }
+
+        Ok(Some(Reached {
+            then: !cancelled && was_pending > 0 && pending == 0,
+            catch: failed_now && was_failed == 0,
+            finally: finished_now && !finished,
+            cancelled,
+            options,
+        }))
     }
 
     async fn move_all(&self, batch: &str, members: &[Uuid], from: &str, to: &str) -> Result<u64> {

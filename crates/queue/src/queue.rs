@@ -74,6 +74,9 @@ pub use self::payload::{Outcome, Payload, Place, Ran};
 pub use self::queueable::{MissingModels, Queueable};
 #[doc(hidden)]
 pub use self::queueable::{restore_error, store as store_queueable};
+pub use self::worker::{
+    DEFAULT_TICK_MAX_JOBS, DEFAULT_TICK_MAX_TIME_MS, DeliveryAction, DeliveryOutcome, TickOptions, TickReport,
+};
 
 /// What `#[derive(Queueable)]` expands to.
 #[doc(hidden)]
@@ -484,6 +487,93 @@ impl QueueManager {
         self.driver(connection).await?.sizes(queue).await
     }
 
+    /// Run one bounded queue worker tick and return before the platform's request timeout.
+    ///
+    /// Processes up to `options.max_jobs` jobs while elapsed time stays under `options.max_time_ms`,
+    /// stopping early as soon as none of the requested queues has a job available.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the connection isn't defined, its driver can't be created, or reserving/settling a job fails.
+    pub async fn work_tick(&self, options: TickOptions) -> Result<TickReport> {
+        let started = crate::rt::Instant::now();
+        let (connection, default_queue) = self.route(options.connection.as_deref(), None)?;
+        let queues = if options.queues.is_empty() {
+            vec![default_queue]
+        } else {
+            options.queues
+        };
+        let queues = commands::active_queues(&connection, &queues).await;
+        if queues.is_empty() {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(TickReport {
+                processed: 0,
+                failed: 0,
+                remaining_hint: false,
+                elapsed_ms,
+            });
+        }
+        let worker = worker::Worker::new(self, &connection).await?;
+        let max_time = Duration::from_millis(options.max_time_ms);
+
+        let mut processed = 0_u64;
+        let mut failed = 0_u64;
+        let mut drained = false;
+
+        if options.max_jobs == 0 || options.max_time_ms == 0 {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(TickReport {
+                processed: 0,
+                failed: 0,
+                remaining_hint: false,
+                elapsed_ms,
+            });
+        }
+
+        while processed < options.max_jobs && started.elapsed() < max_time {
+            let Some(job) = worker.reserve(&queues).await? else {
+                drained = true;
+                break;
+            };
+            if started.elapsed() >= max_time {
+                let _ = job.release(Duration::ZERO).await;
+                break;
+            }
+            let result = worker.process(job).await?;
+            processed += 1;
+            if matches!(result.outcome, events::JobOutcome::Failed) {
+                failed += 1;
+            }
+        }
+
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(TickReport {
+            processed,
+            failed,
+            remaining_hint: !drained,
+            elapsed_ms,
+        })
+    }
+
+    /// Process one push-delivered job payload (for platforms such as Cloudflare Workers Queues).
+    ///
+    /// Runs the job through the full worker pipeline (middleware, retries, failed hooks, `failed_jobs`,
+    /// and queue events) and returns the settlement [`DeliveryAction`] for the platform consumer.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the failed-job store can't be initialized or the worker fails to settle the job.
+    pub async fn process_delivery(
+        &self,
+        connection: &str,
+        queue: &str,
+        payload: String,
+        attempts: u32,
+    ) -> Result<DeliveryOutcome> {
+        let worker = worker::Worker::for_delivery(self, connection)?;
+        worker.process_delivery(queue, payload, attempts).await
+    }
+
     async fn driver(&self, name: &str) -> Result<Arc<dyn ErasedDriver>> {
         let config = self.connection(name)?;
         if matches!(config, ConnectionConfig::Sync | ConnectionConfig::Discard) {
@@ -798,4 +888,35 @@ pub fn batch<Kind>(jobs: impl IntoBatchJobs<Kind>) -> PendingBatch {
 #[track_caller]
 pub fn dispatch_sync<J: Job>(job: J) -> impl Future<Output = Result<()>> + Send {
     dispatch::run_now(job, std::panic::Location::caller())
+}
+
+/// Run one bounded queue worker tick using the current application's [`QueueManager`].
+///
+/// # Errors
+///
+/// Fails when the connection isn't defined, its driver can't be created, or reserving/settling a job fails.
+///
+/// # Panics
+///
+/// Panics outside a request, a command, or an [`Application::scope`](crate::Application::scope).
+pub async fn work_tick(options: TickOptions) -> Result<TickReport> {
+    manager().work_tick(options).await
+}
+
+/// Process one push-delivered job payload using the current application's [`QueueManager`].
+///
+/// # Errors
+///
+/// Fails when the failed-job store can't be initialized or the worker fails to settle the job.
+///
+/// # Panics
+///
+/// Panics outside a request, a command, or an [`Application::scope`](crate::Application::scope).
+pub async fn process_delivery(
+    connection: &str,
+    queue: &str,
+    payload: String,
+    attempts: u32,
+) -> Result<DeliveryOutcome> {
+    manager().process_delivery(connection, queue, payload, attempts).await
 }

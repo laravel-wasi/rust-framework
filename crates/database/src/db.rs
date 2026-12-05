@@ -66,6 +66,8 @@ pub use self::migrations::schema_dump::SchemaDumps;
 pub use self::migrations::{Migration as __Migration, Step as __Step, StepFuture as __StepFuture};
 #[doc(hidden)]
 pub use self::neutral::__decode_enum;
+#[doc(hidden)]
+pub use self::neutral::supports_interactive_transactions;
 pub use self::neutral::{
     AnyConnection, AnyQuery, AnyQueryResult, AnyResultSet, AnyRow, AnyTransaction, ColumnIndex, Decode, Driver,
     EncodedJson, FromRow, JsonElement, Nullable, Value,

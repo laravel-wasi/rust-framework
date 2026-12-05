@@ -333,6 +333,13 @@ impl Application {
         self.router
     }
 
+    /// Convert the application into its Axum router with the laravel-wasi reserved bridge routes mounted.
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    pub fn into_bridge_router(self) -> axum::Router {
+        bridge::mount(&self, self.clone().into_router())
+    }
+
     pub(crate) const fn router(&self) -> &axum::Router {
         &self.router
     }

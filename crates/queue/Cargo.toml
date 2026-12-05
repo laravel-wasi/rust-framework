@@ -21,12 +21,13 @@ database = ["laravel_core/database", "laravel_database/database", "laravel_cache
 database-mysql = ["database", "laravel_core/database-mysql", "laravel_database/database-mysql", "laravel_cache/database-mysql"]
 database-postgres = ["database", "laravel_core/database-postgres", "laravel_database/database-postgres", "laravel_cache/database-postgres"]
 database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_cache/database-sqlite"]
+database-wasi = ["database", "laravel_core/database-wasi", "laravel_database/database-wasi", "laravel_cache/database-wasi"]
 inertia = ["laravel_core/inertia", "laravel_database/inertia"]
 opentelemetry = ["laravel_core/opentelemetry", "laravel_client/opentelemetry"]
 redis = ["dep:redis", "laravel_redis/redis", "laravel_cache/redis"]
 s3 = ["dep:aws-config", "dep:aws-smithy-http-client"]
 ses = ["dep:aws-config", "dep:aws-smithy-http-client"]
-sqs = ["dep:aws-config", "dep:aws-sdk-sqs", "dep:aws-smithy-http-client"]
+sqs = ["dep:aws-config", "dep:aws-sdk-sqs", "dep:aws-smithy-http-client", "dep:reqwest"]
 
 [dependencies]
 laravel_core.workspace = true
@@ -45,7 +46,7 @@ inventory.workspace = true
 jiff.workspace = true
 laravel-rust-queue-macros.workspace = true
 redis = { workspace = true, optional = true }
-reqwest.workspace = true
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

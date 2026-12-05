@@ -1,6 +1,7 @@
 #[cfg(feature = "database")]
 mod batches;
 mod control;
+pub(crate) use control::active_queues;
 #[cfg(feature = "database")]
 mod failed;
 
@@ -9,9 +10,8 @@ use crate::console::ConsoleInternals as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::rt::JoinHandle;
+use crate::rt::{Instant, JoinHandle};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use tokio::time::Instant;
 use tracing::Instrument;
 
 use self::control::{Next, Signals};
@@ -154,7 +154,7 @@ impl Work {
                 biased;
                 Ok(()) = stop.changed() => {}
                 Some(finished) = running.next(), if !running.is_empty() => lost = lost.or(write(finished, console)),
-                () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
+                () = crate::rt::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
             }
         }
 
