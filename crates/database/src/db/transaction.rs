@@ -1057,6 +1057,12 @@ impl ForeignKeyChecks for sqlx::Sqlite {
 #[cfg(feature = "database-wasi")]
 impl ForeignKeyChecks for sqlx_wasi::WasiDb {
     fn enabled(connection: &mut Self::Connection) -> BoxFuture<'_, Result<bool>> {
+        // Batch-only transports (such as Cloudflare D1) execute each call statelessly and cannot
+        // persist per-connection `PRAGMA foreign_keys = off` across round-trips or run
+        // `PRAGMA foreign_key_check` after buffered writes before commit.
+        if !connection.transport().supports_interactive_transactions() {
+            return Box::pin(async { Ok(false) });
+        }
         Box::pin(async move { Ok(sqlx::query_scalar("pragma foreign_keys").fetch_one(connection).await?) })
     }
 

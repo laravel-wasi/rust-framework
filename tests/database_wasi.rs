@@ -522,3 +522,34 @@ async fn wasi_memory_url_initialize_runs_once_per_shared_session() -> laravel::R
     })
     .await
 }
+
+#[tokio::test]
+async fn wasi_batch_only_schema_create_and_drop() -> laravel::Result<()> {
+    let transport: Arc<dyn SqlTransport> = Arc::new(MemorySqlTransport::batch_only());
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.database.default = "d1".into();
+            config.database.connections.insert(
+                "d1".into(),
+                ConnectionConfig::wasi_transport("d1-schema", Arc::clone(&transport)),
+            );
+        })
+        .create();
+
+    app.scope(async || {
+        let conn = db::default_connection()?;
+        conn.schema().drop_if_exists("d1_widgets").await?;
+        conn.schema()
+            .create("d1_widgets", |table| {
+                table.id();
+                table.string("name");
+            })
+            .await?;
+        db::table("d1_widgets").insert(values! { "name": "sprocket" }).await?;
+        assert_eq!(db::table("d1_widgets").count().await?, 1);
+        conn.schema().drop_if_exists("d1_widgets").await?;
+        Ok(())
+    })
+    .await
+}
