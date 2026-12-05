@@ -186,10 +186,19 @@ pub async fn run_tick(options: ScheduleTickOptions) -> Result<ScheduleTickReport
     for index in due_indices {
         let task = &schedule.tasks[index];
         if task.blocking {
-            while let Some(outcome) = running.next().await {
-                record_tick_outcome(&mut report, outcome);
-            }
-            let outcome = invocation.clone().attempt_outcome(index).await;
+            // `Task::blocking` holds back *later* tasks until this one finishes while allowing
+            // already-started earlier tasks to continue making progress.
+            let blocking_fut = invocation.clone().attempt_outcome(index);
+            tokio::pin!(blocking_fut);
+            let outcome = loop {
+                tokio::select! {
+                    biased;
+                    outcome = &mut blocking_fut => break outcome,
+                    Some(earlier) = running.next(), if !running.is_empty() => {
+                        record_tick_outcome(&mut report, earlier);
+                    }
+                }
+            };
             record_tick_outcome(&mut report, outcome);
         } else {
             let invocation = invocation.clone();
@@ -223,6 +232,9 @@ fn record_tick_outcome(report: &mut ScheduleTickReport, outcome: Result<TickOutc
                 report.failed += 1;
             }
         }
+        Ok(TickOutcome::AdmitFailed) => {
+            report.failed += 1;
+        }
         Err(error) => {
             report.ran += 1;
             report.failed += 1;
@@ -235,6 +247,7 @@ enum TickOutcome {
     Ran { failed: bool },
     SkippedLocked { listener_failed: bool },
     SkippedFilter { listener_failed: bool },
+    AdmitFailed,
 }
 
 /// Run due scheduled tasks.
@@ -443,6 +456,7 @@ impl Invocation {
         let (outcome, progress) = self.attempt_detailed(index).await?;
         let failed = match outcome {
             TickOutcome::Ran { failed } => failed,
+            TickOutcome::AdmitFailed => true,
             TickOutcome::SkippedLocked { listener_failed } | TickOutcome::SkippedFilter { listener_failed } => {
                 listener_failed
             }
@@ -487,7 +501,7 @@ impl Invocation {
                         };
                         return async {
                             Context::expect("scheduled filter failure").report_rendered(&error);
-                            Ok((TickOutcome::Ran { failed: true }, Some(fail(result).await)))
+                            Ok((TickOutcome::AdmitFailed, Some(fail(result).await)))
                         }
                         .instrument(span)
                         .await;

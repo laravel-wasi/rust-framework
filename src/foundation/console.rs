@@ -114,7 +114,7 @@ impl Application {
         mut arguments: Vec<OsString>,
         console: &mut Console,
     ) -> u8 {
-        let started = std::time::Instant::now();
+        let started = laravel_rt::Instant::now();
         let context = Context::new(Arc::clone(&self.shared), None);
         context
             .clone()
