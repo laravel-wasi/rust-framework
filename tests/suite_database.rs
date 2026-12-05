@@ -20,6 +20,8 @@ mod database_query_aggregates;
 mod database_query_builder;
 #[cfg(feature = "database-sqlite")]
 mod database_schema;
+#[cfg(feature = "database-wasi")]
+mod database_wasi;
 #[cfg(feature = "database-sqlite")]
 mod database_writes;
 #[cfg(feature = "database-sqlite")]

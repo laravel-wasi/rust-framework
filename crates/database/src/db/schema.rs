@@ -280,6 +280,15 @@ impl<'a> Schema<'a> {
                 let checks = ("PRAGMA defer_foreign_keys = ON", "PRAGMA defer_foreign_keys = OFF");
                 in_transaction(any, checks, Verify::References, callback).await
             }
+            #[cfg(feature = "database-wasi")]
+            AnyConnection::Wasi(connection) if connection.joined(None)?.is_none() => {
+                without_checks(connection, Verify::References, callback).await
+            }
+            #[cfg(feature = "database-wasi")]
+            AnyConnection::Wasi(_) => {
+                let checks = ("PRAGMA defer_foreign_keys = ON", "PRAGMA defer_foreign_keys = OFF");
+                in_transaction(any, checks, Verify::References, callback).await
+            }
         }
     }
 
@@ -414,9 +423,11 @@ pub(super) async fn transaction<T>(
     match connection {
         #[cfg(feature = "database-sqlite")]
         AnyConnection::Sqlite(connection) => without_checks(connection, Verify::References, callback).await,
+        #[cfg(feature = "database-wasi")]
+        AnyConnection::Wasi(connection) => without_checks(connection, Verify::References, callback).await,
         #[cfg_attr(
             not(any(feature = "database-mysql", feature = "database-postgres")),
-            expect(unreachable_patterns, reason = "only SQLite is enabled")
+            expect(unreachable_patterns, reason = "only SQLite-dialect backends are enabled")
         )]
         connection => connection.transaction(callback).await,
     }
@@ -431,7 +442,7 @@ enum Verify {
 
 /// Run `callback` in a transaction on a connection whose foreign key checks are off, then turn
 /// them back on.
-#[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
+#[cfg(any(feature = "database-mysql", feature = "database-sqlite", feature = "database-wasi"))]
 async fn without_checks<DB, T>(
     connection: &crate::db::Connection<DB>,
     verify: Verify,

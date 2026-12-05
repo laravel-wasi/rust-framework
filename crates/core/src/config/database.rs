@@ -242,6 +242,27 @@ impl ConnectionConfig {
         Self::from_source(Source::Sqlite(options))
     }
 
+    /// Returns a WASI/Workers SQLite-dialect connection using [`sqlx_wasi::WasiConnectOptions`].
+    #[cfg(feature = "database-wasi")]
+    #[must_use]
+    pub const fn wasi(options: sqlx_wasi::WasiConnectOptions) -> Self {
+        Self::from_source(Source::Wasi(options))
+    }
+
+    /// Returns a WASI/Workers connection backed by an explicit [`sqlx_wasi::SqlTransport`].
+    #[cfg(feature = "database-wasi")]
+    #[must_use]
+    pub fn wasi_transport(name: impl Into<String>, transport: std::sync::Arc<dyn sqlx_wasi::SqlTransport>) -> Self {
+        Self::wasi(sqlx_wasi::WasiConnectOptions::from_transport(name, transport))
+    }
+
+    /// Returns a WASI/Workers connection backed by a fresh pure-Rust in-memory SQLite transport.
+    #[cfg(feature = "database-wasi")]
+    #[must_use]
+    pub fn wasi_in_memory() -> Self {
+        Self::wasi(sqlx_wasi::WasiConnectOptions::in_memory())
+    }
+
     /// Returns a PostgreSQL connection that uses `SQLx`'s typed options.
     ///
     /// ```
@@ -506,6 +527,9 @@ pub enum Source {
     /// `SQLx`'s typed MySQL options for a MariaDB server.
     #[cfg(feature = "database-mysql")]
     MariaDb(sqlx::mysql::MySqlConnectOptions),
+    /// `sqlx-wasi` typed options for a SQLite-dialect transport connection.
+    #[cfg(feature = "database-wasi")]
+    Wasi(sqlx_wasi::WasiConnectOptions),
 }
 
 impl Source {
@@ -533,6 +557,8 @@ impl fmt::Debug for Source {
             Self::MySql(_) => "MySql",
             #[cfg(feature = "database-mysql")]
             Self::MariaDb(_) => "MariaDb",
+            #[cfg(feature = "database-wasi")]
+            Self::Wasi(_) => "Wasi",
         };
 
         write!(f, "{variant}([redacted])")

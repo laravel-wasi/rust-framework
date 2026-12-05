@@ -383,6 +383,8 @@ pub use sqlx;
 ///
 /// `Json(None::<i64>)` binds JSON `null`, and `None::<Json<i64>>` binds SQL NULL.
 pub use sqlx::types::Json;
+#[cfg(feature = "database-wasi")]
+pub use sqlx_wasi;
 
 struct Entry {
     id: u64,
@@ -393,6 +395,8 @@ struct Entry {
     diagnostics: Arc<Diagnostics>,
     global_diagnostics: Arc<Diagnostics>,
     lifecycle: Arc<Lifecycle>,
+    #[cfg(feature = "database-wasi")]
+    wasi_memory_options: tokio::sync::Mutex<std::collections::HashMap<String, sqlx_wasi::WasiConnectOptions>>,
 }
 
 impl Entry {
@@ -417,6 +421,8 @@ impl Entry {
             diagnostics: Arc::default(),
             global_diagnostics: Arc::clone(&manager.diagnostics),
             lifecycle: Arc::clone(&manager.lifecycle),
+            #[cfg(feature = "database-wasi")]
+            wasi_memory_options: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 

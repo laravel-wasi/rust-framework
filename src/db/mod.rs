@@ -38,6 +38,10 @@ mod commands;
 mod provider;
 mod seed;
 
+/// The `sqlx-wasi` driver crate, re-exported when `database-wasi` is enabled.
+#[cfg(feature = "database-wasi")]
+#[doc(inline)]
+pub use laravel_database::db::sqlx_wasi;
 pub(crate) use laravel_database::db::*;
 #[doc(hidden)]
 pub use laravel_database::db::{

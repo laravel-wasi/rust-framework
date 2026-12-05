@@ -1,3 +1,12 @@
+#![cfg_attr(
+    not(any(
+        feature = "database-sqlite",
+        feature = "database-postgres",
+        feature = "database-mysql"
+    )),
+    allow(dead_code)
+)]
+
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -178,7 +187,7 @@ impl<DB: Backend> Connection<DB> {
                 self.entry.name
             )));
         }
-        Ok(self.lease().await?.into_native())
+        self.lease().await?.into_native()
     }
 
     /// Lease a writer connection for the framework's own queries and transactions, which decide
@@ -189,6 +198,61 @@ impl<DB: Backend> Connection<DB> {
 
     async fn acquire_from(&self, side: Side<'_>) -> Result<Lease<DB>> {
         DB::acquire_from(self, side).await
+    }
+
+    /// Open a direct, non-pooled connection for transport-backed backends (such as `sqlx_wasi::WasiDb`).
+    #[cfg(feature = "database-wasi")]
+    pub(super) async fn acquire_direct(&self, side: Side<'_>) -> Result<Lease<DB>> {
+        use sqlx::ConnectOptions as _;
+
+        let raw_source = match side {
+            Side::Reader(state) if !self.uses_writer(state, false) => self
+                .entry
+                .config
+                .read
+                .as_ref()
+                .and_then(|endpoint| endpoint.hosts.first())
+                .and_then(|host| match host {
+                    crate::config::database::Host::Url(url) => Some(crate::config::database::Source::Url(url.clone())),
+                    crate::config::database::Host::Address(_) => None,
+                })
+                .unwrap_or_else(|| self.entry.writer_source()),
+            _ => self.entry.writer_source(),
+        };
+        let (source, run_init) = match raw_source {
+            crate::config::database::Source::Url(ref url) => {
+                let mut cache = self.entry.wasi_memory_options.lock().await;
+                if let Some(cached) = cache.get(url).cloned() {
+                    drop(cache);
+                    (crate::config::database::Source::Wasi(cached), false)
+                } else if let Ok(parsed) = url.parse::<sqlx_wasi::WasiConnectOptions>()
+                    && parsed.name() == ":memory:"
+                {
+                    let options = DB::options(
+                        &crate::config::database::Source::Wasi(parsed.clone()),
+                        &self.entry.base_path,
+                        None,
+                    )?;
+                    let mut connection = options.connect().await?;
+                    if !self.entry.config.init_sql.is_empty() {
+                        DB::initialize(&mut connection, &self.entry.config.init_sql).await?;
+                    }
+                    cache.insert(url.clone(), parsed);
+                    drop(cache);
+                    return Ok(Lease::direct(connection));
+                } else {
+                    drop(cache);
+                    (raw_source, true)
+                }
+            }
+            other => (other, true),
+        };
+        let options = DB::options(&source, &self.entry.base_path, None)?;
+        let mut connection = options.connect().await?;
+        if run_init && !self.entry.config.init_sql.is_empty() {
+            DB::initialize(&mut connection, &self.entry.config.init_sql).await?;
+        }
+        Ok(Lease::direct(connection))
     }
 
     /// Acquire from `side`'s pools. A lost connection replaces the pools and closes the old ones,
@@ -516,7 +580,7 @@ impl<DB: Backend> Connection<DB> {
     /// checks to restore once the transaction ends, or `None` when they were off. Inside a pending
     /// transaction of this connection, checks can't change, so this begins a savepoint and returns
     /// `None`.
-    #[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
+    #[cfg(any(feature = "database-mysql", feature = "database-sqlite", feature = "database-wasi"))]
     pub(super) async fn begin_without_foreign_keys(
         &self,
     ) -> Result<(Transaction<'static, DB>, Option<super::transaction::ForeignKeysOff<DB>>)>

@@ -1,3 +1,12 @@
+#![cfg_attr(
+    not(any(
+        feature = "database-sqlite",
+        feature = "database-postgres",
+        feature = "database-mysql"
+    )),
+    allow(dead_code)
+)]
+
 //! A PostgreSQL host name resolved by the guest on WASI. SQLx resolves names through Tokio's blocking
 //! pool, and WASI has no threads to start one on, so the name is resolved here: the pool connects to
 //! its first address, and moves to the next when one refuses, within its acquire timeout. The name is

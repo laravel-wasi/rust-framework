@@ -90,7 +90,7 @@ runtime-wasi = ["laravel_core/runtime-wasi", "laravel_rt/runtime-wasi"]
 ## Cloudflare Workers runtime (`wasm32-unknown-unknown`, JS-backed scheduling + Workers bindings).
 runtime-workers = ["laravel_core/runtime-workers", "laravel_rt/runtime-workers"]
 ## WASI/Workers SQL transport database backend (`sqlx-wasi`).
-database-wasi = ["database", "laravel_core/database-wasi"]
+database-wasi = ["database", "dep:sqlx-wasi", "laravel_core/database-wasi", "laravel_database/database-wasi"]
 ## Storage disks on `wasm32-wasip2`, served by the laravel-wasi host through `laravel-wasi:blob`. A component built
 ## with it starts on that host only.
 host-blob = ["laravel_http/host-blob"]
@@ -103,11 +103,11 @@ minijinja = ["dep:minijinja", "laravel_http/minijinja", "laravel_feature/minijin
 ## Named, lazy database connections: `laravel::db`. Enable it through a driver feature below.
 database = ["dep:sqlx", "dep:fake", "dep:laravel-rust-model-macros", "laravel_core/database", "laravel_database/database", "laravel_cache/database", "laravel_http/database", "laravel_queue/database", "laravel_events/database", "laravel_notifications/database", "laravel_workflow/database", "laravel_schedule/database", "laravel_feature/database"]
 ## SQLite database connections.
-database-sqlite = ["database", "sqlx/sqlite", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_cache/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite", "laravel_events/database-sqlite", "laravel_notifications/database-sqlite", "laravel_workflow/database-sqlite", "laravel_schedule/database-sqlite", "laravel_feature/database-sqlite", "laravel_search?/database-sqlite"]
+database-sqlite = ["database", "sqlx/sqlite", "sqlx/runtime-tokio", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_cache/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite", "laravel_events/database-sqlite", "laravel_notifications/database-sqlite", "laravel_workflow/database-sqlite", "laravel_schedule/database-sqlite", "laravel_feature/database-sqlite", "laravel_search?/database-sqlite"]
 ## PostgreSQL database connections.
-database-postgres = ["database", "sqlx/postgres", "laravel_core/database-postgres", "laravel_database/database-postgres", "laravel_cache/database-postgres", "laravel_http/database-postgres", "laravel_queue/database-postgres", "laravel_events/database-postgres", "laravel_notifications/database-postgres", "laravel_workflow/database-postgres", "laravel_schedule/database-postgres", "laravel_feature/database-postgres", "laravel_search?/database-postgres"]
+database-postgres = ["database", "sqlx/postgres", "sqlx/runtime-tokio", "sqlx/tls-rustls-ring", "laravel_core/database-postgres", "laravel_database/database-postgres", "laravel_cache/database-postgres", "laravel_http/database-postgres", "laravel_queue/database-postgres", "laravel_events/database-postgres", "laravel_notifications/database-postgres", "laravel_workflow/database-postgres", "laravel_schedule/database-postgres", "laravel_feature/database-postgres", "laravel_search?/database-postgres"]
 ## MySQL and MariaDB database connections.
-database-mysql = ["database", "sqlx/mysql", "laravel_core/database-mysql", "laravel_database/database-mysql", "laravel_cache/database-mysql", "laravel_http/database-mysql", "laravel_queue/database-mysql", "laravel_events/database-mysql", "laravel_notifications/database-mysql", "laravel_workflow/database-mysql", "laravel_schedule/database-mysql", "laravel_feature/database-mysql", "laravel_search?/database-mysql"]
+database-mysql = ["database", "sqlx/mysql", "sqlx/runtime-tokio", "sqlx/tls-rustls-ring", "laravel_core/database-mysql", "laravel_database/database-mysql", "laravel_cache/database-mysql", "laravel_http/database-mysql", "laravel_queue/database-mysql", "laravel_events/database-mysql", "laravel_notifications/database-mysql", "laravel_workflow/database-mysql", "laravel_schedule/database-mysql", "laravel_feature/database-mysql", "laravel_search?/database-mysql"]
 ## Named, lazy Redis connections: `laravel::redis`, and the `redis` cache store, session driver and queue driver.
 redis = ["laravel_redis/redis", "laravel_cache/redis", "laravel_http/redis", "laravel_queue/redis"]
 ## A local Reverb WebSocket server, which the `reverb:start` command runs.
@@ -183,6 +183,7 @@ sha1.workspace = true
 sha2.workspace = true
 shlex.workspace = true
 sqlx = { workspace = true, optional = true }
+sqlx-wasi = { workspace = true, optional = true }
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -356,8 +357,9 @@ sha1 = "0.11"
 sha2 = "0.11"
 shlex = "2"
 signal-hook = { version = "0.3.18", default-features = false }
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "time", "bigdecimal", "uuid", "json"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["time", "bigdecimal", "uuid", "json"] }
 sqlx-core = { version = "0.9.1", default-features = false }
+sqlx-wasi = { path = "crates/sqlx-wasi", version = "=0.1.5" }
 subtle = "2"
 syn = { version = "2", default-features = false, features = ["derive", "full", "parsing", "proc-macro", "printing", "visit-mut"] }
 sync_wrapper = "1"

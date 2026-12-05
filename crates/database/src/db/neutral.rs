@@ -10,6 +10,8 @@ macro_rules! dispatch {
             $kind::MySql($value) => $expression,
             #[cfg(feature = "database-sqlite")]
             $kind::Sqlite($value) => $expression,
+            #[cfg(feature = "database-wasi")]
+            $kind::Wasi($value) => $expression,
         }
     };
     ($receiver:expr, $kind:ident, $value:ident => $expression:expr, $error:ident => $failed:expr) => {
@@ -20,13 +22,15 @@ macro_rules! dispatch {
             $kind::MySql($value) => $expression,
             #[cfg(feature = "database-sqlite")]
             $kind::Sqlite($value) => $expression,
+            #[cfg(feature = "database-wasi")]
+            $kind::Wasi($value) => $expression,
             $kind::Failed($error) => $failed,
         }
     };
 }
 
 macro_rules! native_from {
-    ($kind:ident $(<$lifetime:lifetime>)?, $postgres:ty, $mysql:ty, $sqlite:ty) => {
+    ($kind:ident $(<$lifetime:lifetime>)?, $postgres:ty, $mysql:ty, $sqlite:ty, $wasi:ty) => {
         #[cfg(feature = "database-postgres")]
         impl $(<$lifetime>)? From<$postgres> for $kind $(<$lifetime>)? {
             fn from(value: $postgres) -> Self { Self::Postgres(value) }
@@ -38,6 +42,10 @@ macro_rules! native_from {
         #[cfg(feature = "database-sqlite")]
         impl $(<$lifetime>)? From<$sqlite> for $kind $(<$lifetime>)? {
             fn from(value: $sqlite) -> Self { Self::Sqlite(value) }
+        }
+        #[cfg(feature = "database-wasi")]
+        impl $(<$lifetime>)? From<$wasi> for $kind $(<$lifetime>)? {
+            fn from(value: $wasi) -> Self { Self::Wasi(value) }
         }
     };
 }
@@ -139,13 +147,17 @@ pub enum AnyConnection {
     /// A managed SQLite connection.
     #[cfg(feature = "database-sqlite")]
     Sqlite(Connection<sqlx::Sqlite>),
+    /// A managed WASI/Workers SQLite-dialect transport connection.
+    #[cfg(feature = "database-wasi")]
+    Wasi(Connection<sqlx_wasi::WasiDb>),
 }
 
 native_from!(
     AnyConnection,
     Connection<sqlx::Postgres>,
     Connection<sqlx::MySql>,
-    Connection<sqlx::Sqlite>
+    Connection<sqlx::Sqlite>,
+    Connection<sqlx_wasi::WasiDb>
 );
 
 impl AnyConnection {
@@ -161,6 +173,10 @@ impl AnyConnection {
         #[cfg(feature = "database-sqlite")]
         if sqlx::Sqlite::accepts(&entry.config.source) {
             return Connection::<sqlx::Sqlite>::new(entry).map(Into::into);
+        }
+        #[cfg(feature = "database-wasi")]
+        if sqlx_wasi::WasiDb::accepts(&entry.config.source) {
+            return Connection::<sqlx_wasi::WasiDb>::new(entry).map(Into::into);
         }
 
         Err(crate::error::fail(format!(
@@ -182,6 +198,14 @@ impl AnyConnection {
     }
 
     /// Where writes go: a test's own database, the writer's first URL, or the connection's source.
+    #[cfg_attr(
+        not(any(
+            feature = "database-sqlite",
+            feature = "database-postgres",
+            feature = "database-mysql"
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn writer_source(&self) -> crate::config::database::Source {
         dispatch!(self, AnyConnection, connection => connection.entry.writer_source())
     }

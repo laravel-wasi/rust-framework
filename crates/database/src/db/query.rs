@@ -1,9 +1,9 @@
+use laravel_rt::Instant;
 use std::fmt;
 use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use futures_util::TryStreamExt;
 use futures_util::future::BoxFuture;
@@ -979,7 +979,7 @@ where
                 Session::Pooled(_) => None,
             };
             let (connection, mut state) = match &mut session {
-                Session::Pooled(connection) => (&mut ***connection, None),
+                Session::Pooled(connection) => (&mut **connection, None),
                 Session::Transaction(locked) => {
                     let (connection, state) = locked.statement(info.location);
                     (connection, Some(state))

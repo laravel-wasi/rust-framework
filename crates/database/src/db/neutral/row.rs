@@ -10,7 +10,9 @@ use ulid::Ulid;
 use uuid::Uuid;
 
 use crate::Result;
-use crate::numeric::{Decimal, DecimalInternals as _};
+use crate::numeric::Decimal;
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+use crate::numeric::DecimalInternals as _;
 
 use super::super::Json;
 use super::temporal;
@@ -151,13 +153,17 @@ pub enum AnyRow {
     /// A native SQLite row.
     #[cfg(feature = "database-sqlite")]
     Sqlite(sqlx::sqlite::SqliteRow),
+    /// A WASI/Workers SQLite-dialect row.
+    #[cfg(feature = "database-wasi")]
+    Wasi(sqlx_wasi::WasiRow),
 }
 
 native_from!(
     AnyRow,
     sqlx::postgres::PgRow,
     sqlx::mysql::MySqlRow,
-    sqlx::sqlite::SqliteRow
+    sqlx::sqlite::SqliteRow,
+    sqlx_wasi::WasiRow
 );
 
 /// A column's zero-based position or name.
@@ -281,6 +287,12 @@ impl AnyRow {
                 "REAL" => self.try_get::<f64>(index)?.into(),
                 _ => self.try_get::<String>(index)?.into(),
             },
+            #[cfg(feature = "database-wasi")]
+            Self::Wasi(_) => match kind.as_str() {
+                "INTEGER" => self.try_get::<i64>(index)?.into(),
+                "REAL" => self.try_get::<f64>(index)?.into(),
+                _ => self.try_get::<String>(index)?.into(),
+            },
         })
     }
 }
@@ -377,6 +389,8 @@ impl Decode for i64 {
             }
             #[cfg(feature = "database-sqlite")]
             AnyRow::Sqlite(row) => row.try_get(index),
+            #[cfg(feature = "database-wasi")]
+            AnyRow::Wasi(row) => row.try_get(index),
         };
 
         value.map_err(native)
@@ -469,6 +483,8 @@ impl Decode for String {
             AnyRow::MySql(row) => row.try_get(index).map_err(native),
             #[cfg(feature = "database-sqlite")]
             AnyRow::Sqlite(row) => row.try_get(index).map_err(native),
+            #[cfg(feature = "database-wasi")]
+            AnyRow::Wasi(row) => row.try_get(index).map_err(native),
         }
     }
 }
@@ -553,6 +569,8 @@ impl Decode for crate::db::Vector {
                 .collect(),
             #[cfg(feature = "database-sqlite")]
             AnyRow::Sqlite(_) => return Err(crate::error::fail("SQLite has no vector columns")),
+            #[cfg(feature = "database-wasi")]
+            AnyRow::Wasi(_) => return Err(crate::error::fail("SQLite has no vector columns")),
         };
 
         Ok(components.into())
@@ -604,6 +622,8 @@ macro_rules! temporal {
                     AnyRow::MySql(row) => convert(($mysql)(row, index)),
                     #[cfg(feature = "database-sqlite")]
                     AnyRow::Sqlite(row) => $sqlite(row, index),
+                    #[cfg(feature = "database-wasi")]
+                    AnyRow::Wasi(row) => $sqlite(row, index),
                 }
             }
         }
@@ -686,6 +706,12 @@ impl Decode for Decimal {
             // A `decimal` column has numeric affinity, so SQLite stores a fraction as a float. Its
             // shortest representation gives back the written decimal up to 15 significant digits.
             AnyRow::Sqlite(native_row) => match native_row.try_get_raw(index)?.type_info().name() {
+                "INTEGER" => Ok(i64::decode(row, index)?.into()),
+                "REAL" => Ok(f64::decode(row, index)?.to_string().parse()?),
+                _ => Ok(native_row.try_get::<String, _>(index).map_err(native)?.parse()?),
+            },
+            #[cfg(feature = "database-wasi")]
+            AnyRow::Wasi(native_row) => match native_row.try_get_raw(index)?.type_info().name() {
                 "INTEGER" => Ok(i64::decode(row, index)?.into()),
                 "REAL" => Ok(f64::decode(row, index)?.to_string().parse()?),
                 _ => Ok(native_row.try_get::<String, _>(index).map_err(native)?.parse()?),

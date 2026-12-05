@@ -136,6 +136,8 @@ macro_rules! bind_query {
             AnyQuery::MySql(query) => bind_value!(query, $method, $value, MySql $(, $sql)?).into(),
             #[cfg(feature = "database-sqlite")]
             AnyQuery::Sqlite(query) => bind_value!(query, $method, $value, Sqlite $(, $sql)?).into(),
+            #[cfg(feature = "database-wasi")]
+            AnyQuery::Wasi(query) => bind_value!(query, $method, $value, Sqlite $(, $sql)?).into(),
             AnyQuery::Failed(error) => AnyQuery::Failed(error),
         }
     };
@@ -161,6 +163,9 @@ pub enum AnyQuery<'c> {
     /// A managed SQLite query.
     #[cfg(feature = "database-sqlite")]
     Sqlite(Query<'c, sqlx::Sqlite>),
+    /// A managed WASI/Workers SQLite-dialect query.
+    #[cfg(feature = "database-wasi")]
+    Wasi(Query<'c, sqlx_wasi::WasiDb>),
     /// A query without a connection, such as `db::query!` on an undefined default connection.
     /// Running it returns the error.
     #[doc(hidden)]
@@ -171,7 +176,8 @@ native_from!(
     AnyQuery<'c>,
     Query<'c, sqlx::Postgres>,
     Query<'c, sqlx::MySql>,
-    Query<'c, sqlx::Sqlite>
+    Query<'c, sqlx::Sqlite>,
+    Query<'c, sqlx_wasi::WasiDb>
 );
 
 impl<'c> AnyQuery<'c> {
@@ -635,13 +641,17 @@ pub enum AnyQueryResult {
     /// SQLite completion metadata.
     #[cfg(feature = "database-sqlite")]
     Sqlite(sqlx::sqlite::SqliteQueryResult),
+    /// WASI/Workers SQLite-dialect completion metadata.
+    #[cfg(feature = "database-wasi")]
+    Wasi(sqlx_wasi::WasiQueryResult),
 }
 
 native_from!(
     AnyQueryResult,
     sqlx::postgres::PgQueryResult,
     sqlx::mysql::MySqlQueryResult,
-    sqlx::sqlite::SqliteQueryResult
+    sqlx::sqlite::SqliteQueryResult,
+    sqlx_wasi::WasiQueryResult
 );
 
 impl AnyQueryResult {
@@ -668,6 +678,8 @@ impl AnyQueryResult {
             Self::MySql(result) => <sqlx::MySql as super::super::Backend>::last_insert_id(result),
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(result) => <sqlx::Sqlite as super::super::Backend>::last_insert_id(result),
+            #[cfg(feature = "database-wasi")]
+            Self::Wasi(result) => <sqlx_wasi::WasiDb as super::super::Backend>::last_insert_id(result),
         }
     }
 }

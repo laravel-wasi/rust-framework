@@ -21,10 +21,10 @@ runtime-native = ["laravel_rt/runtime-native"]
 runtime-wasi = ["laravel_rt/runtime-wasi"]
 runtime-workers = ["laravel_rt/runtime-workers"]
 database = ["dep:sqlx"]
-database-mysql = ["database", "sqlx/mysql"]
-database-postgres = ["database", "sqlx/postgres"]
-database-sqlite = ["database", "sqlx/sqlite"]
-database-wasi = ["database"]
+database-mysql = ["database", "sqlx/mysql", "sqlx/runtime-tokio", "sqlx/tls-rustls-ring"]
+database-postgres = ["database", "sqlx/postgres", "sqlx/runtime-tokio", "sqlx/tls-rustls-ring"]
+database-sqlite = ["database", "sqlx/sqlite", "sqlx/runtime-tokio"]
+database-wasi = ["database", "dep:sqlx-wasi"]
 inertia = []
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
 
@@ -63,6 +63,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx = { workspace = true, optional = true }
+sqlx-wasi = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

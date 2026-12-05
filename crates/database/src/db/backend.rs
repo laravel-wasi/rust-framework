@@ -106,6 +106,11 @@ mod private {
             Self: Backend;
     }
 
+    #[cfg(any(
+        feature = "database-sqlite",
+        feature = "database-postgres",
+        feature = "database-mysql"
+    ))]
     macro_rules! sealed {
         ($backend:ty) => {
             impl Sealed for $backend {
@@ -153,6 +158,38 @@ mod private {
     sealed!(sqlx::MySql);
     #[cfg(feature = "database-sqlite")]
     sealed!(sqlx::Sqlite);
+
+    #[cfg(feature = "database-wasi")]
+    impl Sealed for sqlx_wasi::WasiDb {
+        fn run_operation<'c>(query: Query<'c, Self>, operation: Operation) -> BoxFuture<'c, Result<Outcome<Self>>> {
+            Box::pin(query.run_operation(operation))
+        }
+
+        fn acquire_from<'a>(connection: &'a Connection<Self>, side: Side<'a>) -> BoxFuture<'a, Result<Lease<Self>>> {
+            Box::pin(connection.acquire_direct(side))
+        }
+
+        fn begin_root(connection: &Connection<Self>) -> BoxFuture<'_, Result<Transaction<'static, Self>>> {
+            Box::pin(connection.begin_transaction())
+        }
+
+        fn begin_savepoint<'t>(
+            transaction: &'t mut Transaction<'_, Self>,
+        ) -> BoxFuture<'t, Result<Transaction<'t, Self>>> {
+            Box::pin(transaction.begin_level())
+        }
+
+        fn commit_level(transaction: Transaction<'_, Self>) -> BoxFuture<'_, Result<()>> {
+            Box::pin(transaction.commit_level())
+        }
+
+        fn roll_back_level<'a>(
+            transaction: Transaction<'a, Self>,
+            error: Option<&'a Error>,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(transaction.roll_back(error))
+        }
+    }
 }
 
 fn has_scheme(url: &str, schemes: &[&str]) -> bool {
@@ -378,4 +415,63 @@ fn sqlite_url_options(url: &str) -> Result<sqlx::sqlite::SqliteConnectOptions> {
     }
 
     Ok(options)
+}
+
+#[cfg(feature = "database-wasi")]
+impl Backend for sqlx_wasi::WasiDb {
+    const DRIVER: Driver = Driver::Sqlite;
+
+    connection_methods!();
+
+    fn native(source: &Source) -> Option<&sqlx_wasi::WasiConnectOptions> {
+        match source {
+            Source::Wasi(options) => Some(options),
+            _ => None,
+        }
+    }
+
+    fn accepts(source: &Source) -> bool {
+        if Self::native(source).is_some() {
+            return true;
+        }
+        match source {
+            Source::Url(url) => {
+                #[cfg(not(feature = "database-sqlite"))]
+                {
+                    has_scheme(url, Self::URL_SCHEMES) || has_scheme(url, &["sqlite"])
+                }
+                #[cfg(feature = "database-sqlite")]
+                {
+                    has_scheme(url, Self::URL_SCHEMES)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn options(source: &Source, _base_path: &Path, host: Option<&str>) -> Result<sqlx_wasi::WasiConnectOptions> {
+        if host.is_some() {
+            return Err(crate::error::fail(
+                "WASI SQLite doesn't support database host overrides",
+            ));
+        }
+        connect_options::<Self>(source)
+    }
+
+    fn rows_affected(result: &Self::QueryResult) -> u64 {
+        result.rows_affected()
+    }
+
+    fn last_insert_id(result: &Self::QueryResult) -> Result<Option<i64>> {
+        Ok(Some(result.last_insert_rowid()))
+    }
+
+    fn retryable(error: &Error) -> bool {
+        error.downcast_ref::<sqlx::Error>().is_some_and(|error| {
+            error
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .is_some_and(|code| matches!(code.as_ref(), "5" | "6"))
+        })
+    }
 }
