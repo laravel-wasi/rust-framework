@@ -18,10 +18,12 @@ struct CommittedState {
 }
 
 struct SessionTx {
+    base: engine::Database,
     working: engine::Database,
     base_version: u64,
-    log: Vec<SqlStatement>,
-    savepoint_log_lens: Vec<(String, usize)>,
+    /// `true` when the transaction was started by a standalone `SAVEPOINT`
+    /// rather than `BEGIN`; releasing the outermost savepoint commits it.
+    standalone_savepoint: bool,
 }
 
 /// A thread-safe, pure-Rust in-memory SQLite-dialect [`SqlTransport`].
@@ -76,90 +78,94 @@ impl MemorySqlTransport {
         }
     }
 
+    fn commit_session_tx(&self, tx: SessionTx) -> Result<(), SqlError> {
+        let mut committed = self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if committed.version == tx.base_version {
+            committed.db = tx.working;
+            committed.version = committed.version.wrapping_add(1);
+        } else {
+            committed.db.merge_from_session(&tx.base, tx.working)?;
+            committed.version = committed.version.wrapping_add(1);
+        }
+        Ok(())
+    }
+
     fn execute_sync(&self, statement: &str, params: &[SqlValue]) -> Result<SqlQueryResult, SqlError> {
         let mut tx_guard = self
             .session_tx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let control = parse_tx_control(statement);
+        let control = engine::classify_tx_control(statement)?;
 
         match control {
-            TxControl::Begin => {
+            engine::TxControl::Begin => {
                 if tx_guard.is_none() {
                     let committed = self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let base = committed.db.clone();
                     let mut working = committed.db.clone();
                     let base_version = committed.version;
                     drop(committed);
                     working.execute(statement, params)?;
                     *tx_guard = Some(SessionTx {
+                        base,
                         working,
                         base_version,
-                        log: Vec::new(),
-                        savepoint_log_lens: Vec::new(),
+                        standalone_savepoint: false,
                     });
                 }
                 Ok(SqlQueryResult::default())
             }
-            TxControl::Commit => {
+            engine::TxControl::Commit => {
                 if let Some(mut tx) = tx_guard.take() {
                     tx.working.execute(statement, params)?;
-                    let mut committed = self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if committed.version == tx.base_version {
-                        committed.db = tx.working;
-                        committed.version = committed.version.wrapping_add(1);
-                    } else if !tx.log.is_empty() {
-                        committed.db.execute_batch(&tx.log)?;
-                        committed.version = committed.version.wrapping_add(1);
-                    }
+                    self.commit_session_tx(tx)?;
                 }
                 Ok(SqlQueryResult::default())
             }
-            TxControl::Rollback => {
+            engine::TxControl::Rollback => {
                 tx_guard.take();
                 Ok(SqlQueryResult::default())
             }
-            TxControl::RollbackTo(name) => {
+            engine::TxControl::RollbackTo(name) => {
+                if let Some(tx) = tx_guard.as_mut() {
+                    return tx.working.execute(statement, params);
+                }
+                Err(SqlError::Query(format!("no such savepoint: {name}")))
+            }
+            engine::TxControl::Savepoint(_name) => {
+                if let Some(tx) = tx_guard.as_mut() {
+                    return tx.working.execute(statement, params);
+                }
+                let committed = self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let base = committed.db.clone();
+                let mut working = committed.db.clone();
+                let base_version = committed.version;
+                drop(committed);
+                let res = working.execute(statement, params)?;
+                *tx_guard = Some(SessionTx {
+                    base,
+                    working,
+                    base_version,
+                    standalone_savepoint: true,
+                });
+                Ok(res)
+            }
+            engine::TxControl::Release(name) => {
                 if let Some(tx) = tx_guard.as_mut() {
                     let res = tx.working.execute(statement, params)?;
-                    if let Some(pos) = tx.savepoint_log_lens.iter().rposition(|(n, _)| *n == name) {
-                        let target_len = tx.savepoint_log_lens[pos].1;
-                        tx.log.truncate(target_len);
-                        tx.savepoint_log_lens.truncate(pos + 1);
+                    if tx.standalone_savepoint
+                        && !tx.working.has_savepoints()
+                        && let Some(done) = tx_guard.take()
+                    {
+                        self.commit_session_tx(done)?;
                     }
                     return Ok(res);
                 }
                 Err(SqlError::Query(format!("no such savepoint: {name}")))
             }
-            TxControl::Savepoint(name) => {
+            engine::TxControl::Other { mutates } => {
                 if let Some(tx) = tx_guard.as_mut() {
-                    let res = tx.working.execute(statement, params)?;
-                    tx.savepoint_log_lens.push((name, tx.log.len()));
-                    return Ok(res);
-                }
-                let mut committed = self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                committed.db.execute(statement, params)
-            }
-            TxControl::Release(name) => {
-                if let Some(tx) = tx_guard.as_mut() {
-                    let res = tx.working.execute(statement, params)?;
-                    if let Some(pos) = tx.savepoint_log_lens.iter().rposition(|(n, _)| *n == name) {
-                        tx.savepoint_log_lens.truncate(pos);
-                    }
-                    return Ok(res);
-                }
-                let mut committed = self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                committed.db.execute(statement, params)
-            }
-            TxControl::Other { mutates } => {
-                if let Some(tx) = tx_guard.as_mut() {
-                    let res = tx.working.execute(statement, params)?;
-                    if mutates {
-                        tx.log.push(SqlStatement {
-                            sql: statement.to_owned(),
-                            params: params.to_vec(),
-                        });
-                    }
-                    return Ok(res);
+                    return tx.working.execute(statement, params);
                 }
                 drop(tx_guard);
                 let mut committed = self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -205,67 +211,12 @@ impl SqlTransport for MemorySqlTransport {
             interactive_transactions: self.interactive_transactions,
         }))
     }
-}
 
-enum TxControl {
-    Begin,
-    Commit,
-    Rollback,
-    RollbackTo(String),
-    Savepoint(String),
-    Release(String),
-    Other { mutates: bool },
-}
-
-fn parse_tx_control(sql: &str) -> TxControl {
-    let words: Vec<String> = sql
-        .split_whitespace()
-        .take(5)
-        .map(|w| {
-            w.trim_matches(|c: char| matches!(c, ';' | '"' | '\'' | '`' | '[' | ']'))
-                .to_ascii_uppercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect();
-    match words.first().map(String::as_str) {
-        Some("BEGIN") => TxControl::Begin,
-        Some("COMMIT" | "END") => TxControl::Commit,
-        Some("ROLLBACK") => {
-            if let Some(to_pos) = words.iter().position(|w| w == "TO") {
-                let name_idx = if words.get(to_pos + 1).map(String::as_str) == Some("SAVEPOINT") {
-                    to_pos + 2
-                } else {
-                    to_pos + 1
-                };
-                if let Some(name) = words.get(name_idx) {
-                    return TxControl::RollbackTo(name.to_ascii_lowercase());
-                }
-            }
-            TxControl::Rollback
-        }
-        Some("SAVEPOINT") => {
-            if let Some(name) = words.get(1) {
-                TxControl::Savepoint(name.to_ascii_lowercase())
-            } else {
-                TxControl::Other { mutates: false }
-            }
-        }
-        Some("RELEASE") => {
-            let name_idx = if words.get(1).map(String::as_str) == Some("SAVEPOINT") {
-                2
-            } else {
-                1
-            };
-            if let Some(name) = words.get(name_idx) {
-                TxControl::Release(name.to_ascii_lowercase())
-            } else {
-                TxControl::Other { mutates: false }
-            }
-        }
-        Some("SELECT" | "VALUES") => TxControl::Other { mutates: false },
-        Some("PRAGMA") => TxControl::Other {
-            mutates: sql.contains('='),
-        },
-        _ => TxControl::Other { mutates: true },
+    fn fork_slot(&self, _slot_name: &str) -> Option<Arc<dyn SqlTransport>> {
+        Some(Arc::new(if self.interactive_transactions {
+            Self::new()
+        } else {
+            Self::batch_only()
+        }))
     }
 }

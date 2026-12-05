@@ -221,14 +221,9 @@ impl<DB: Backend> Connection<DB> {
         };
         let (source, run_init) = match raw_source {
             crate::config::database::Source::Url(ref url) => {
-                let cached = self
-                    .entry
-                    .wasi_memory_options
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(url)
-                    .cloned();
-                if let Some(cached) = cached {
+                let mut cache = self.entry.wasi_memory_options.lock().await;
+                if let Some(cached) = cache.get(url).cloned() {
+                    drop(cache);
                     (crate::config::database::Source::Wasi(cached), false)
                 } else if let Ok(parsed) = url.parse::<sqlx_wasi::WasiConnectOptions>()
                     && parsed.name() == ":memory:"
@@ -242,30 +237,11 @@ impl<DB: Backend> Connection<DB> {
                     if !self.entry.config.init_sql.is_empty() {
                         DB::initialize(&mut connection, &self.entry.config.init_sql).await?;
                     }
-                    let existing = {
-                        let mut cache = self
-                            .entry
-                            .wasi_memory_options
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if let Some(existing) = cache.get(url).cloned() {
-                            Some(existing)
-                        } else {
-                            cache.insert(url.clone(), parsed);
-                            None
-                        }
-                    };
-                    if let Some(existing) = existing {
-                        let options = DB::options(
-                            &crate::config::database::Source::Wasi(existing),
-                            &self.entry.base_path,
-                            None,
-                        )?;
-                        let connection = options.connect().await?;
-                        return Ok(Lease::direct(connection));
-                    }
+                    cache.insert(url.clone(), parsed);
+                    drop(cache);
                     return Ok(Lease::direct(connection));
                 } else {
+                    drop(cache);
                     (raw_source, true)
                 }
             }

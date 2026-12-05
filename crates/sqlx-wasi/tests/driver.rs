@@ -330,3 +330,367 @@ async fn memory_engine_atomicity_constraints_alter_and_like() {
         .unwrap();
     assert_eq!(matched, 1);
 }
+
+#[tokio::test]
+async fn commit_conflict_detection_preserves_ids_and_rejects_overlaps() {
+    let shared = Arc::new(MemorySqlTransport::new());
+    let opts = WasiConnectOptions::from_transport("conflict-test", shared);
+
+    let mut setup = opts.connect().await.unwrap();
+    setup
+        .execute("CREATE TABLE parents (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
+        .await
+        .unwrap();
+    setup
+        .execute("CREATE TABLE children (id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER NOT NULL, label TEXT NOT NULL)")
+        .await
+        .unwrap();
+
+    // Case 1: tx inserts parent (ID 1), outside inserts parent (ID 1), tx inserts child(parent_id=1).
+    // Commit must fail with conflict rather than replaying parent as ID 2 while child points to outside parent 1.
+    let mut tx_conn = opts.connect().await.unwrap();
+    let mut outside = opts.connect().await.unwrap();
+
+    let mut tx = tx_conn.begin().await.unwrap();
+    let parent_id = query("INSERT INTO parents (name) VALUES ('tx_parent')")
+        .execute(&mut *tx)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+    assert_eq!(parent_id, 1);
+
+    let outside_id = query("INSERT INTO parents (name) VALUES ('outside_parent')")
+        .execute(&mut outside)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+    assert_eq!(outside_id, 1);
+
+    query("INSERT INTO children (parent_id, label) VALUES (?, 'tx_child')")
+        .bind(parent_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let commit_err = tx.commit().await.unwrap_err();
+    assert!(
+        commit_err.to_string().contains("conflict"),
+        "expected write conflict error, got: {commit_err}"
+    );
+
+    // Outside parent remains intact and orphan child was NOT committed.
+    let parent_names: Vec<String> = query("SELECT name FROM parents ORDER BY id")
+        .fetch_all(&mut outside)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.try_get::<String, _>("name").unwrap())
+        .collect();
+    assert_eq!(parent_names, vec!["outside_parent"]);
+
+    let child_count: i64 = query("SELECT COUNT(*) AS n FROM children")
+        .fetch_one(&mut outside)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+    assert_eq!(child_count, 0);
+
+    // Case 2: outside insert matching an earlier transactional delete must conflict on commit.
+    let mut tx = tx_conn.begin().await.unwrap();
+    query("DELETE FROM parents").execute(&mut *tx).await.unwrap();
+    query("INSERT INTO parents (name) VALUES ('concurrent_insert')")
+        .execute(&mut outside)
+        .await
+        .unwrap();
+    let delete_conflict = tx.commit().await.unwrap_err();
+    assert!(
+        delete_conflict.to_string().contains("conflict"),
+        "expected delete overlap conflict, got: {delete_conflict}"
+    );
+    let remaining: i64 = query("SELECT COUNT(*) AS n FROM parents")
+        .fetch_one(&mut outside)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+    assert_eq!(remaining, 2);
+}
+
+#[tokio::test]
+async fn commented_transaction_controls_and_standalone_savepoints() {
+    let shared = Arc::new(MemorySqlTransport::new());
+    let opts = WasiConnectOptions::from_transport("tx-comments-sp", shared);
+
+    let mut conn1 = opts.connect().await.unwrap();
+    let mut conn2 = opts.connect().await.unwrap();
+    conn1
+        .execute("CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, msg TEXT NOT NULL)")
+        .await
+        .unwrap();
+
+    // Commented BEGIN + plain ROLLBACK discards writes.
+    conn1.execute("/* account update */ BEGIN").await.unwrap();
+    query("INSERT INTO logs (msg) VALUES ('commented_rollback')")
+        .execute(&mut conn1)
+        .await
+        .unwrap();
+    conn1.execute("ROLLBACK").await.unwrap();
+    let n: i64 = query("SELECT COUNT(*) AS n FROM logs")
+        .fetch_one(&mut conn2)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+    assert_eq!(n, 0);
+
+    // Commented BEGIN + commented SAVEPOINT + commented ROLLBACK TO + commented COMMIT.
+    conn1.execute("-- start tx\nBEGIN").await.unwrap();
+    query("INSERT INTO logs (msg) VALUES ('kept')")
+        .execute(&mut conn1)
+        .await
+        .unwrap();
+    conn1.execute("/* sp */ SAVEPOINT s1").await.unwrap();
+    query("INSERT INTO logs (msg) VALUES ('undone')")
+        .execute(&mut conn1)
+        .await
+        .unwrap();
+    conn1.execute("-- undo\nROLLBACK TO SAVEPOINT s1").await.unwrap();
+    conn1.execute("/* done */ COMMIT").await.unwrap();
+    let msgs: Vec<String> = query("SELECT msg FROM logs ORDER BY id")
+        .fetch_all(&mut conn2)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.try_get::<String, _>("msg").unwrap())
+        .collect();
+    assert_eq!(msgs, vec!["kept"]);
+
+    // Standalone SAVEPOINT without BEGIN: isolated from conn2, supports ROLLBACK TO, ROLLBACK, and RELEASE.
+    conn1.execute("SAVEPOINT draft").await.unwrap();
+    query("INSERT INTO logs (msg) VALUES ('draft_a')")
+        .execute(&mut conn1)
+        .await
+        .unwrap();
+    // Second connection must not see uncommitted standalone savepoint writes.
+    let visible_before: i64 = query("SELECT COUNT(*) AS n FROM logs")
+        .fetch_one(&mut conn2)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+    assert_eq!(visible_before, 1);
+
+    // ROLLBACK TO draft restores state prior to draft_a.
+    conn1.execute("ROLLBACK TO draft").await.unwrap();
+    let in_tx_after_rt: i64 = query("SELECT COUNT(*) AS n FROM logs")
+        .fetch_one(&mut conn1)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+    assert_eq!(in_tx_after_rt, 1);
+
+    // Insert again then plain ROLLBACK discards the standalone savepoint transaction.
+    query("INSERT INTO logs (msg) VALUES ('draft_b')")
+        .execute(&mut conn1)
+        .await
+        .unwrap();
+    conn1.execute("ROLLBACK").await.unwrap();
+    let after_rollback: i64 = query("SELECT COUNT(*) AS n FROM logs")
+        .fetch_one(&mut conn2)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+    assert_eq!(after_rollback, 1);
+
+    // Standalone SAVEPOINT + RELEASE publishes writes to conn2.
+    conn1.execute("SAVEPOINT publish_sp").await.unwrap();
+    query("INSERT INTO logs (msg) VALUES ('published')")
+        .execute(&mut conn1)
+        .await
+        .unwrap();
+    let before_release: i64 = query("SELECT COUNT(*) AS n FROM logs")
+        .fetch_one(&mut conn2)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+    assert_eq!(before_release, 1);
+    conn1.execute("RELEASE publish_sp").await.unwrap();
+    let after_release: Vec<String> = query("SELECT msg FROM logs ORDER BY id")
+        .fetch_all(&mut conn2)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.try_get::<String, _>("msg").unwrap())
+        .collect();
+    assert_eq!(after_release, vec!["kept", "published"]);
+}
+
+#[tokio::test]
+async fn cte_alias_validation_catalog_nullable_pk_bulk_and_fork_slot() {
+    let base: Arc<dyn sqlx_wasi::SqlTransport> = Arc::new(MemorySqlTransport::new());
+    let mut conn = WasiConnectOptions::from_transport("engine-checks", Arc::clone(&base))
+        .connect()
+        .await
+        .unwrap();
+
+    // CTE alias count mismatch (surplus and missing) must return SQL errors, never panic.
+    let surplus = query("WITH t(a, b) AS (SELECT 1) SELECT a, b FROM t")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap_err();
+    assert!(surplus.to_string().contains("columns"));
+
+    let missing = query("WITH t(a) AS (SELECT 1, 2) SELECT a FROM t")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap_err();
+    assert!(missing.to_string().contains("columns"));
+
+    // Schema-qualified SQLite catalog (main.sqlite_master) and unsupported schema rejection.
+    conn.execute("CREATE TABLE main.migrations (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        .await
+        .unwrap();
+    let tbl: String = query("SELECT name FROM main.sqlite_master WHERE type = 'table' AND name = 'migrations'")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+        .try_get("name")
+        .unwrap();
+    assert_eq!(tbl, "migrations");
+
+    let bad_schema = query("SELECT name FROM bogus.sqlite_master")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap_err();
+    assert!(bad_schema.to_string().contains("unknown database"));
+
+    // Nullable non-integer PRIMARY KEY allows updating non-key columns.
+    conn.execute("CREATE TABLE notes (code TEXT PRIMARY KEY, body TEXT NOT NULL)")
+        .await
+        .unwrap();
+    query("INSERT INTO notes (code, body) VALUES (NULL, 'initial')")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    query("UPDATE notes SET body = 'updated' WHERE body = 'initial'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let body: String = query("SELECT body FROM notes")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+        .try_get("body")
+        .unwrap();
+    assert_eq!(body, "updated");
+
+    // Bulk insert + bulk update (exercises undo-log insert and O(N) update constraint validation).
+    conn.execute("CREATE TABLE bulk_items (id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, hits INTEGER NOT NULL)")
+        .await
+        .unwrap();
+    for i in 1..=200i64 {
+        query("INSERT INTO bulk_items (id, code, hits) VALUES (?, ?, 0)")
+            .bind(i)
+            .bind(format!("code-{i}"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    query("UPDATE bulk_items SET hits = hits + 1")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let sum: i64 = query("SELECT SUM(hits) AS total FROM bulk_items")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+        .try_get("total")
+        .unwrap();
+    assert_eq!(sum, 200);
+
+    let dup_update = query("UPDATE bulk_items SET code = 'code-1' WHERE id = 2")
+        .execute(&mut conn)
+        .await
+        .unwrap_err();
+    assert!(dup_update.as_database_error().unwrap().is_unique_violation());
+
+    // fork_slot creates a genuinely isolated empty database.
+    let slot = sqlx_wasi::SqlTransport::fork_slot(base.as_ref(), "engine-checks_1")
+        .expect("memory transport supports fork_slot");
+    let mut slot_conn = WasiConnectOptions::from_transport("engine-checks_1", slot)
+        .connect()
+        .await
+        .unwrap();
+    let slot_tables: i64 = query("SELECT COUNT(*) AS n FROM main.sqlite_master WHERE type = 'table'")
+        .fetch_one(&mut slot_conn)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+    assert_eq!(slot_tables, 0);
+}
+
+#[tokio::test]
+async fn batch_only_nested_commit_remains_reversible_by_outer_rollback() {
+    let transport = Arc::new(MemorySqlTransport::batch_only());
+    let mut conn = WasiConnectOptions::from_transport("batch-nested-commit", transport)
+        .connect()
+        .await
+        .unwrap();
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
+        .await
+        .unwrap();
+
+    // Inner commit keeps writes in parent buffer; outer rollback discards both.
+    let mut outer = conn.begin().await.unwrap();
+    query("INSERT INTO items (name) VALUES ('outer_aborted')")
+        .execute(&mut *outer)
+        .await
+        .unwrap();
+    {
+        let mut inner = outer.begin().await.unwrap();
+        query("INSERT INTO items (name) VALUES ('inner_committed_then_outer_aborted')")
+            .execute(&mut *inner)
+            .await
+            .unwrap();
+        inner.commit().await.unwrap();
+    }
+    outer.rollback().await.unwrap();
+
+    let count: i64 = query("SELECT COUNT(*) AS n FROM items")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // Inner commit + outer commit persists both rows.
+    let mut outer = conn.begin().await.unwrap();
+    query("INSERT INTO items (name) VALUES ('outer_ok')")
+        .execute(&mut *outer)
+        .await
+        .unwrap();
+    {
+        let mut inner = outer.begin().await.unwrap();
+        query("INSERT INTO items (name) VALUES ('inner_ok')")
+            .execute(&mut *inner)
+            .await
+            .unwrap();
+        inner.commit().await.unwrap();
+    }
+    outer.commit().await.unwrap();
+
+    let names: Vec<String> = query("SELECT name FROM items ORDER BY id")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.try_get::<String, _>("name").unwrap())
+        .collect();
+    assert_eq!(names, vec!["outer_ok", "inner_ok"]);
+}

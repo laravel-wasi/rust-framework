@@ -422,6 +422,56 @@ async fn wasi_memory_url_persists_state_across_leases_and_isolates_connections()
             .try_get("n")?;
         assert_eq!(total_audits, 2);
 
+        // Same-table auto-increment conflict with outside_transaction():
+        // commit must reject overlapping changes rather than renumbering returned IDs.
+        db::query!("CREATE TABLE parents (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
+            .statement()
+            .await?;
+        db::query!("CREATE TABLE children (id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER NOT NULL)")
+            .statement()
+            .await?;
+
+        let conflict_res: laravel::Result<()> = db::transaction(async |tx| {
+            let parent_id = db::query!(tx, "INSERT INTO parents (name) VALUES ('tx_parent')")
+                .insert()
+                .await?
+                .last_insert_id()
+                .expect("tx parent id");
+            let outside = db::default_connection()?.outside_transaction();
+            outside
+                .query("INSERT INTO parents (name) VALUES ('outside_parent')")
+                .insert()
+                .await?;
+            db::query!(tx, "INSERT INTO children (parent_id) VALUES ({parent_id})")
+                .insert()
+                .await?;
+            Ok(())
+        })
+        .await;
+        assert!(conflict_res.is_err());
+
+        let parent_name: String = db::query!("SELECT name FROM parents")
+            .select_one()
+            .await?
+            .expect("outside parent")
+            .try_get("name")?;
+        assert_eq!(parent_name, "outside_parent");
+        let child_count: i64 = db::query!("SELECT COUNT(*) AS n FROM children")
+            .select_one()
+            .await?
+            .expect("child count")
+            .try_get("n")?;
+        assert_eq!(child_count, 0);
+
+        // Schema-qualified SQLite catalog lookup (main.sqlite_master) works for migrations.
+        let catalog_hit: i64 =
+            db::query!("SELECT COUNT(*) AS n FROM main.sqlite_master WHERE type = 'table' AND name = 'accounts'")
+                .select_one()
+                .await?
+                .expect("catalog count")
+                .try_get("n")?;
+        assert_eq!(catalog_hit, 1);
+
         Ok(())
     })
     .await
@@ -442,7 +492,17 @@ async fn wasi_memory_url_initialize_runs_once_per_shared_session() -> laravel::R
         .create();
 
     app.scope(async || {
-        // First lease initializes the shared in-memory session; second and third must not re-run CREATE TABLE.
+        // Two concurrent first leases share single-flight initialization and never race.
+        let (r1, r2) = tokio::join!(
+            db::query!("SELECT COUNT(*) AS n FROM flags").select_one(),
+            db::query!("SELECT COUNT(*) AS n FROM flags").select_one(),
+        );
+        let init_a: i64 = r1?.expect("first count").try_get("n")?;
+        let init_b: i64 = r2?.expect("second count").try_get("n")?;
+        assert_eq!(init_a, 0);
+        assert_eq!(init_b, 0);
+
+        // Subsequent leases see the initialized table and do not re-run CREATE TABLE.
         db::query!("INSERT INTO flags (enabled) VALUES (1)").insert().await?;
         let first: i64 = db::query!("SELECT enabled FROM flags")
             .select_one()

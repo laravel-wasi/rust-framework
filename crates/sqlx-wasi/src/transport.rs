@@ -100,6 +100,14 @@ pub trait SqlTransport: Send + Sync + fmt::Debug {
     fn open_session(&self) -> Option<Arc<dyn SqlTransport>> {
         None
     }
+
+    /// Provision a genuinely separate, empty database for a parallel test slot.
+    ///
+    /// Returns `None` if this transport cannot provision isolated databases on demand (in which
+    /// case slot callers must resolve a separately registered transport by slot name).
+    fn fork_slot(&self, _slot_name: &str) -> Option<Arc<dyn SqlTransport>> {
+        None
+    }
 }
 
 fn registry() -> &'static RwLock<HashMap<String, Arc<dyn SqlTransport>>> {

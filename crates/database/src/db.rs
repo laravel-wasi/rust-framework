@@ -396,7 +396,7 @@ struct Entry {
     global_diagnostics: Arc<Diagnostics>,
     lifecycle: Arc<Lifecycle>,
     #[cfg(feature = "database-wasi")]
-    wasi_memory_options: Mutex<std::collections::HashMap<String, sqlx_wasi::WasiConnectOptions>>,
+    wasi_memory_options: tokio::sync::Mutex<std::collections::HashMap<String, sqlx_wasi::WasiConnectOptions>>,
 }
 
 impl Entry {
@@ -422,7 +422,7 @@ impl Entry {
             global_diagnostics: Arc::clone(&manager.diagnostics),
             lifecycle: Arc::clone(&manager.lifecycle),
             #[cfg(feature = "database-wasi")]
-            wasi_memory_options: Mutex::new(std::collections::HashMap::new()),
+            wasi_memory_options: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 

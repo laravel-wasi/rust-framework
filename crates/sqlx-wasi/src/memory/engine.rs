@@ -6,11 +6,11 @@
 )]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::transport::{SqlError, SqlQueryResult, SqlRow, SqlStatement, SqlValue};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ColumnDef {
     name: String,
     col_type: String,
@@ -21,7 +21,7 @@ struct ColumnDef {
     default: Option<SqlValue>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Table {
     name: String,
     sql: String,
@@ -32,13 +32,119 @@ struct Table {
     next_rowid: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct IndexDef {
     name: String,
     table: String,
     columns: Vec<String>,
     unique: bool,
     sql: String,
+}
+
+pub(super) enum TxControl {
+    Begin,
+    Commit,
+    Rollback,
+    RollbackTo(String),
+    Savepoint(String),
+    Release(String),
+    Other { mutates: bool },
+}
+
+pub(super) fn classify_tx_control(sql: &str) -> Result<TxControl, SqlError> {
+    let tokens = tokenize(sql)?;
+    if tokens.is_empty() {
+        return Ok(TxControl::Other { mutates: false });
+    }
+    let mut p = Parser::new(&tokens, &[]);
+    let kw = p.peek_keyword().unwrap_or_default();
+    match kw.as_str() {
+        "BEGIN" => Ok(TxControl::Begin),
+        "COMMIT" | "END" => Ok(TxControl::Commit),
+        "ROLLBACK" => {
+            p.next();
+            p.eat_keyword("TRANSACTION");
+            if p.eat_keyword("TO") {
+                p.eat_keyword("SAVEPOINT");
+                let name = p.expect_ident()?.to_ascii_lowercase();
+                return Ok(TxControl::RollbackTo(name));
+            }
+            Ok(TxControl::Rollback)
+        }
+        "SAVEPOINT" => {
+            p.next();
+            let name = p.expect_ident()?.to_ascii_lowercase();
+            Ok(TxControl::Savepoint(name))
+        }
+        "RELEASE" => {
+            p.next();
+            p.eat_keyword("SAVEPOINT");
+            let name = p.expect_ident()?.to_ascii_lowercase();
+            Ok(TxControl::Release(name))
+        }
+        "SELECT" | "VALUES" => Ok(TxControl::Other { mutates: false }),
+        "PRAGMA" => {
+            let has_eq = tokens.iter().any(|t| matches!(t, Token::Punct(s) if s == "="));
+            Ok(TxControl::Other { mutates: has_eq })
+        }
+        _ => Ok(TxControl::Other { mutates: true }),
+    }
+}
+
+fn parse_table_ref(p: &mut Parser<'_>) -> Result<String, SqlError> {
+    let first = p.expect_ident()?;
+    if p.eat_punct(".") {
+        if !first.eq_ignore_ascii_case("main") && !first.eq_ignore_ascii_case("temp") {
+            return Err(SqlError::Query(format!("unknown database {first}")));
+        }
+        p.expect_ident()
+    } else {
+        Ok(first)
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum KeyVal {
+    Integer(i64),
+    Real(u64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl KeyVal {
+    fn from_sql(v: &SqlValue) -> Option<Self> {
+        match v {
+            SqlValue::Null => None,
+            SqlValue::Integer(i) => Some(Self::Integer(*i)),
+            SqlValue::Real(f) => Some(Self::Real(if *f == 0.0 { 0.0f64.to_bits() } else { f.to_bits() })),
+            SqlValue::Text(s) => Some(Self::Text(s.clone())),
+            SqlValue::Blob(b) => Some(Self::Blob(b.clone())),
+        }
+    }
+}
+
+fn validate_unique_key_set(table: &Table, cols: &[usize]) -> Result<(), SqlError> {
+    let mut seen: HashSet<Vec<KeyVal>> = HashSet::with_capacity(table.rows.len());
+    for (_, row) in &table.rows {
+        let mut tuple = Vec::with_capacity(cols.len());
+        let mut has_null = false;
+        for &c in cols {
+            match KeyVal::from_sql(&row[c]) {
+                Some(kv) => tuple.push(kv),
+                None => {
+                    has_null = true;
+                    break;
+                }
+            }
+        }
+        if has_null {
+            continue;
+        }
+        if !seen.insert(tuple) {
+            return Err(SqlError::Query(format!("UNIQUE constraint failed: {}", table.name)));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +188,81 @@ impl Database {
             }
         }
         Ok(results)
+    }
+
+    pub(super) fn has_savepoints(&self) -> bool {
+        !self.savepoints.is_empty()
+    }
+
+    pub(super) fn merge_from_session(&mut self, base: &Self, working: Self) -> Result<(), SqlError> {
+        let mut all_tables: BTreeSet<String> = BTreeSet::new();
+        all_tables.extend(base.data.tables.keys().cloned());
+        all_tables.extend(working.data.tables.keys().cloned());
+        all_tables.extend(self.data.tables.keys().cloned());
+
+        let mut tx_table_changes: Vec<(String, Option<Table>)> = Vec::new();
+        for key in all_tables {
+            let base_t = base.data.tables.get(&key);
+            let work_t = working.data.tables.get(&key);
+            let comm_t = self.data.tables.get(&key);
+            let tx_changed = base_t != work_t;
+            let outside_changed = base_t != comm_t;
+            if tx_changed && outside_changed {
+                return Err(SqlError::Query(format!(
+                    "database table is locked: write conflict on table `{key}` modified by concurrent outside transaction"
+                )));
+            }
+            if tx_changed {
+                tx_table_changes.push((key, work_t.cloned()));
+            }
+        }
+
+        let mut all_indexes: BTreeSet<String> = BTreeSet::new();
+        all_indexes.extend(base.data.indexes.keys().cloned());
+        all_indexes.extend(working.data.indexes.keys().cloned());
+        all_indexes.extend(self.data.indexes.keys().cloned());
+
+        let mut tx_index_changes: Vec<(String, Option<IndexDef>)> = Vec::new();
+        for key in all_indexes {
+            let base_i = base.data.indexes.get(&key);
+            let work_i = working.data.indexes.get(&key);
+            let comm_i = self.data.indexes.get(&key);
+            let tx_changed = base_i != work_i;
+            let outside_changed = base_i != comm_i;
+            if tx_changed && outside_changed {
+                return Err(SqlError::Query(format!(
+                    "database table is locked: write conflict on index `{key}` modified by concurrent outside transaction"
+                )));
+            }
+            if tx_changed {
+                tx_index_changes.push((key, work_i.cloned()));
+            }
+        }
+
+        for (key, maybe_table) in tx_table_changes {
+            match maybe_table {
+                Some(t) => {
+                    self.data.tables.insert(key, t);
+                }
+                None => {
+                    self.data.tables.remove(&key);
+                }
+            }
+        }
+        for (key, maybe_index) in tx_index_changes {
+            match maybe_index {
+                Some(i) => {
+                    self.data.indexes.insert(key, i);
+                }
+                None => {
+                    self.data.indexes.remove(&key);
+                }
+            }
+        }
+        self.last_insert_rowid = working.last_insert_rowid;
+        self.last_changes = working.last_changes;
+        self.foreign_keys = working.foreign_keys;
+        Ok(())
     }
 
     pub(super) fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<SqlQueryResult, SqlError> {
@@ -315,10 +496,10 @@ impl Database {
         let kind = p.expect_ident()?.to_ascii_uppercase();
         if kind == "INDEX" {
             let if_not_exists = eat_if_not_exists(p);
-            let idx_name = p.expect_ident()?;
+            let idx_name = parse_table_ref(p)?;
             let idx_key = idx_name.to_ascii_lowercase();
             p.expect_keyword("ON")?;
-            let table_name = p.expect_ident()?.to_ascii_lowercase();
+            let table_name = parse_table_ref(p)?.to_ascii_lowercase();
             p.expect_punct("(")?;
             let mut cols = Vec::new();
             while !p.eat_punct(")") {
@@ -363,7 +544,7 @@ impl Database {
         }
 
         let if_not_exists = eat_if_not_exists(p);
-        let table_name = p.expect_ident()?;
+        let table_name = parse_table_ref(p)?;
         let table_key = table_name.to_ascii_lowercase();
         if self.data.tables.contains_key(&table_key) {
             if if_not_exists {
@@ -451,7 +632,7 @@ impl Database {
         } else {
             false
         };
-        let name = p.expect_ident()?;
+        let name = parse_table_ref(p)?;
         let key = name.to_ascii_lowercase();
         if kind == "TABLE" {
             if self.data.tables.remove(&key).is_none() && !if_exists {
@@ -467,7 +648,7 @@ impl Database {
     fn exec_alter(&mut self, p: &mut Parser<'_>) -> Result<SqlQueryResult, SqlError> {
         p.next(); // ALTER
         p.expect_keyword("TABLE")?;
-        let table_name = p.expect_ident()?;
+        let table_name = parse_table_ref(p)?;
         let key = table_name.to_ascii_lowercase();
         let action = p.expect_ident()?.to_ascii_uppercase();
         match action.as_str() {
@@ -587,7 +768,7 @@ impl Database {
             }
         }
         p.expect_keyword("INTO")?;
-        let table_name = p.expect_ident()?;
+        let table_name = parse_table_ref(p)?;
         let table_key = table_name.to_ascii_lowercase();
 
         let target_cols = if p.peek_punct("(") {
@@ -666,13 +847,17 @@ impl Database {
             eval_rows.push(vals);
         }
 
-        let mut working = self
+        enum InsertUndo {
+            PopAppended,
+            RestoreRemoved(usize, (i64, Vec<SqlValue>)),
+            RestoreUpdated(usize, Vec<SqlValue>),
+        }
+
+        let table = self
             .data
             .tables
-            .get(&table_key)
-            .ok_or_else(|| SqlError::Query(format!("no such table: {table_name}")))?
-            .clone();
-        let table = &mut working;
+            .get_mut(&table_key)
+            .ok_or_else(|| SqlError::Query(format!("no such table: {table_name}")))?;
 
         let col_indices: Vec<usize> = match &target_cols {
             Some(names) => {
@@ -690,9 +875,28 @@ impl Database {
             None => (0..table.columns.len()).collect(),
         };
 
+        let saved_next_rowid = table.next_rowid;
+        let mut undo_ops: Vec<InsertUndo> = Vec::new();
         let mut rows_affected = 0u64;
         let mut last_rowid = self.last_insert_rowid;
         let mut inserted_rows: Vec<(i64, Vec<SqlValue>)> = Vec::new();
+
+        let rollback_insert = |table: &mut Table, saved_next_rowid: i64, undo_ops: Vec<InsertUndo>| {
+            table.next_rowid = saved_next_rowid;
+            for op in undo_ops.into_iter().rev() {
+                match op {
+                    InsertUndo::PopAppended => {
+                        table.rows.pop();
+                    }
+                    InsertUndo::RestoreRemoved(idx, entry) => {
+                        table.rows.insert(idx, entry);
+                    }
+                    InsertUndo::RestoreUpdated(idx, prev) => {
+                        table.rows[idx].1 = prev;
+                    }
+                }
+            }
+        };
 
         for vals in eval_rows {
             let mut row: Vec<SqlValue> = table
@@ -749,10 +953,9 @@ impl Database {
             // Check NOT NULL constraints
             for (idx, col) in table.columns.iter().enumerate() {
                 if col.not_null && !col.primary_key && matches!(row[idx], SqlValue::Null) {
-                    return Err(SqlError::Query(format!(
-                        "NOT NULL constraint failed: {}.{}",
-                        table.name, col.name
-                    )));
+                    let err = SqlError::Query(format!("NOT NULL constraint failed: {}.{}", table.name, col.name));
+                    rollback_insert(table, saved_next_rowid, undo_ops);
+                    return Err(err);
                 }
             }
 
@@ -763,39 +966,48 @@ impl Database {
                     continue;
                 }
                 if or_replace {
-                    table.rows.remove(existing_idx);
+                    let removed = table.rows.remove(existing_idx);
+                    undo_ops.push(InsertUndo::RestoreRemoved(existing_idx, removed));
                 } else if let Some(ref assigns) = on_conflict_updates {
                     let excluded_cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
                     let existing_row = table.rows[existing_idx].1.clone();
                     let mut updated = existing_row.clone();
                     for (cname, expr) in assigns {
-                        let cpos = table
-                            .columns
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(cname))
-                            .ok_or_else(|| SqlError::Query(format!("no such column: {cname}")))?;
-                        let val = eval_upsert_expr(expr, &excluded_cols, &existing_row, &row)?;
+                        let Some(cpos) = table.columns.iter().position(|c| c.name.eq_ignore_ascii_case(cname)) else {
+                            rollback_insert(table, saved_next_rowid, undo_ops);
+                            return Err(SqlError::Query(format!("no such column: {cname}")));
+                        };
+                        let val = match eval_upsert_expr(expr, &excluded_cols, &existing_row, &row) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                rollback_insert(table, saved_next_rowid, undo_ops);
+                                return Err(err);
+                            }
+                        };
                         updated[cpos] = val;
                     }
                     let rid = table.rows[existing_idx].0;
-                    table.rows[existing_idx].1 = updated.clone();
+                    let prev = std::mem::replace(&mut table.rows[existing_idx].1, updated.clone());
+                    undo_ops.push(InsertUndo::RestoreUpdated(existing_idx, prev));
                     inserted_rows.push((rid, updated));
                     rows_affected += 1;
                     last_rowid = rid;
                     continue;
                 } else {
-                    return Err(SqlError::Query(format!("UNIQUE constraint failed: {}", table.name)));
+                    let err = SqlError::Query(format!("UNIQUE constraint failed: {}", table.name));
+                    rollback_insert(table, saved_next_rowid, undo_ops);
+                    return Err(err);
                 }
             }
 
             table.rows.push((rowid, row.clone()));
+            undo_ops.push(InsertUndo::PopAppended);
             inserted_rows.push((rowid, row));
             rows_affected += 1;
             last_rowid = rowid;
         }
 
-        let col_names: Vec<String> = working.columns.iter().map(|c| c.name.clone()).collect();
-        self.data.tables.insert(table_key, working);
+        let col_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
         self.last_insert_rowid = last_rowid;
         self.last_changes = rows_affected;
 
@@ -815,7 +1027,7 @@ impl Database {
 
     fn exec_update(&mut self, p: &mut Parser<'_>) -> Result<SqlQueryResult, SqlError> {
         p.expect_keyword("UPDATE")?;
-        let table_name = p.expect_ident()?;
+        let table_name = parse_table_ref(p)?;
         let table_key = table_name.to_ascii_lowercase();
         let alias = if p.eat_keyword("AS") {
             Some(p.expect_ident()?)
@@ -881,13 +1093,35 @@ impl Database {
             }
         }
 
+        let mut assigned_cols: HashSet<usize> = HashSet::with_capacity(assigns.len());
+        for (cname, _) in &assigns {
+            let pos = table_clone
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(cname))
+                .ok_or_else(|| SqlError::Query(format!("no such column: {cname}")))?;
+            assigned_cols.insert(pos);
+        }
+
+        let int_pk_col = if table_clone.primary_key_cols.len() == 1 {
+            let pk_idx = table_clone.primary_key_cols[0];
+            let col = &table_clone.columns[pk_idx];
+            if col.col_type.to_ascii_uppercase().contains("INT") || col.autoincrement {
+                Some(pk_idx)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut working = table_clone;
         let rows_affected = updates.len() as u64;
         let mut returned_rows = Vec::with_capacity(updates.len());
-        let mut updated_indices = Vec::with_capacity(updates.len());
         for (row_idx, rowid, new_row) in updates {
-            for (idx, col) in working.columns.iter().enumerate() {
-                if (col.not_null || col.primary_key) && matches!(new_row[idx], SqlValue::Null) {
+            for &idx in &assigned_cols {
+                let col = &working.columns[idx];
+                if (col.not_null || int_pk_col == Some(idx)) && matches!(new_row[idx], SqlValue::Null) {
                     return Err(SqlError::Query(format!(
                         "NOT NULL constraint failed: {}.{}",
                         working.name, col.name
@@ -895,39 +1129,16 @@ impl Database {
                 }
             }
             working.rows[row_idx].1 = new_row.clone();
-            updated_indices.push(row_idx);
             returned_rows.push((rowid, new_row));
         }
 
-        // Validate PRIMARY KEY and UNIQUE constraints against the post-UPDATE table state.
-        for &row_idx in &updated_indices {
-            let candidate = &working.rows[row_idx].1;
-            if !working.primary_key_cols.is_empty() {
-                for (other_idx, (_, existing)) in working.rows.iter().enumerate() {
-                    if other_idx == row_idx {
-                        continue;
-                    }
-                    let all_match = working
-                        .primary_key_cols
-                        .iter()
-                        .all(|&c| !matches!(candidate[c], SqlValue::Null) && existing[c] == candidate[c]);
-                    if all_match {
-                        return Err(SqlError::Query(format!("UNIQUE constraint failed: {}", working.name)));
-                    }
-                }
-            }
-            for ucols in &working.unique_constraints {
-                for (other_idx, (_, existing)) in working.rows.iter().enumerate() {
-                    if other_idx == row_idx {
-                        continue;
-                    }
-                    let all_match = ucols
-                        .iter()
-                        .all(|&c| !matches!(candidate[c], SqlValue::Null) && existing[c] == candidate[c]);
-                    if all_match {
-                        return Err(SqlError::Query(format!("UNIQUE constraint failed: {}", working.name)));
-                    }
-                }
+        // Validate only PRIMARY KEY / UNIQUE constraints whose columns were modified (O(N) per constraint).
+        if !working.primary_key_cols.is_empty() && working.primary_key_cols.iter().any(|c| assigned_cols.contains(c)) {
+            validate_unique_key_set(&working, &working.primary_key_cols)?;
+        }
+        for ucols in &working.unique_constraints {
+            if ucols.iter().any(|c| assigned_cols.contains(c)) {
+                validate_unique_key_set(&working, ucols)?;
             }
         }
 
@@ -951,7 +1162,7 @@ impl Database {
     fn exec_delete(&mut self, p: &mut Parser<'_>) -> Result<SqlQueryResult, SqlError> {
         p.expect_keyword("DELETE")?;
         p.expect_keyword("FROM")?;
-        let table_name = p.expect_ident()?;
+        let table_name = parse_table_ref(p)?;
         let table_key = table_name.to_ascii_lowercase();
         let alias = if p.eat_keyword("AS") {
             Some(p.expect_ident()?)
@@ -1042,7 +1253,19 @@ impl Database {
                 p.expect_punct("(")?;
                 let cte_res = temp_db.exec_select_stmt(p)?;
                 p.expect_punct(")")?;
-                let col_names = alias_cols.unwrap_or(cte_res.columns);
+                let col_names = match alias_cols {
+                    Some(cols) => {
+                        if cols.len() != cte_res.columns.len() {
+                            return Err(SqlError::Query(format!(
+                                "table {cte_name} has {} values for {} columns",
+                                cte_res.columns.len(),
+                                cols.len()
+                            )));
+                        }
+                        cols
+                    }
+                    None => cte_res.columns,
+                };
                 let columns = col_names
                     .into_iter()
                     .map(|name| ColumnDef {
@@ -1423,7 +1646,7 @@ impl Database {
             return Ok((alias, sub.columns, rows));
         }
 
-        let table_name = p.expect_ident()?;
+        let table_name = parse_table_ref(p)?;
         let table_key = table_name.to_ascii_lowercase();
         let alias = if p.eat_keyword("AS") {
             p.expect_ident()?
