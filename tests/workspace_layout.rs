@@ -46,6 +46,7 @@ fn a_crate_re_exports_each_module_of_the_crates_it_depends_on() {
             || package.name == "laravel-wasi-rt"
             || package.name == "laravel-wasi-entry"
             || package.name == "laravel-workers-entry"
+            || package.name == "sqlx-wasi"
         {
             continue;
         }
@@ -55,7 +56,9 @@ fn a_crate_re_exports_each_module_of_the_crates_it_depends_on() {
 
         let below: BTreeSet<&String> = dependencies
             .iter()
-            .filter(|dependency| **dependency != CORE)
+            .filter(|dependency| {
+                **dependency != CORE && **dependency != "laravel-wasi-rt" && **dependency != "sqlx-wasi"
+            })
             .flat_map(|dependency| &workspace.packages[*dependency].modules)
             .collect();
         for module in below {
@@ -112,6 +115,7 @@ const GRAPH: &[(&str, &[&str])] = &[
     ("laravel-wasi-rt", &[]),
     ("laravel-wasi-entry", &[]),
     ("laravel-workers-entry", &["laravel-wasi-rt"]),
+    ("sqlx-wasi", &[]),
     ("laravel-rust-macro-support", &[]),
     ("laravel-rust-macros", &["laravel-rust-macro-support"]),
     ("laravel-rust-database-macros", &["laravel-rust-macro-support"]),
@@ -119,7 +123,7 @@ const GRAPH: &[(&str, &[&str])] = &[
     ("laravel-rust-model-macros", &["laravel-rust-macro-support"]),
     ("laravel-rust-queue-macros", &["laravel-rust-macro-support"]),
     ("laravel-rust-validation-macros", &["laravel-rust-macro-support"]),
-    ("laravel-rust-core", &["laravel-rust-macros", "laravel-wasi-rt"]),
+    ("laravel-rust-core", &["laravel-rust-macros", "laravel-wasi-rt", "sqlx-wasi"]),
     ("laravel-rust-redis", &["laravel-rust-core"]),
     ("laravel-rust-cache", &["laravel-rust-core", "laravel-rust-redis"]),
     ("laravel-rust-client", &["laravel-rust-core"]),
@@ -127,7 +131,12 @@ const GRAPH: &[(&str, &[&str])] = &[
     ("laravel-rust-console", &["laravel-rust-core", "laravel-rust-macros"]),
     (
         "laravel-rust-database",
-        &["laravel-rust-core", "laravel-rust-database-macros"],
+        &[
+            "laravel-rust-core",
+            "laravel-rust-database-macros",
+            "laravel-wasi-rt",
+            "sqlx-wasi",
+        ],
     ),
     (
         "laravel-rust-http",
@@ -243,6 +252,7 @@ const GRAPH: &[(&str, &[&str])] = &[
             "laravel-wasi-entry",
             "laravel-wasi-rt",
             "laravel-workers-entry",
+            "sqlx-wasi",
         ],
     ),
 ];
@@ -569,7 +579,13 @@ impl Package {
                     .as_str()
                     .is_some_and(|path| Path::new(path).starts_with(&crates))
             })
-            .map(|dependency| (text(&dependency["rename"]), text(&dependency["name"])))
+            .map(|dependency| {
+                let rename = dependency["rename"]
+                    .as_str()
+                    .unwrap_or_else(|| dependency["name"].as_str().expect("a string"))
+                    .to_owned();
+                (rename, text(&dependency["name"]))
+            })
             .collect();
 
         let (mut modules, mut re_exports, mut globs) = (BTreeSet::new(), BTreeMap::new(), BTreeSet::new());
