@@ -503,6 +503,16 @@ impl QueueManager {
         } else {
             options.queues
         };
+        let queues = commands::active_queues(&connection, &queues).await;
+        if queues.is_empty() {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(TickReport {
+                processed: 0,
+                failed: 0,
+                remaining_hint: false,
+                elapsed_ms,
+            });
+        }
         let worker = worker::Worker::new(self, &connection).await?;
         let max_time = Duration::from_millis(options.max_time_ms);
 
@@ -525,6 +535,10 @@ impl QueueManager {
                 drained = true;
                 break;
             };
+            if started.elapsed() >= max_time {
+                let _ = job.release(Duration::ZERO).await;
+                break;
+            }
             let result = worker.process(job).await?;
             processed += 1;
             if matches!(result.outcome, events::JobOutcome::Failed) {

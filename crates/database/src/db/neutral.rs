@@ -160,6 +160,18 @@ native_from!(
     Connection<sqlx_wasi::WasiDb>
 );
 
+/// Whether interactive transactions (`BEGIN` / read-your-writes / `COMMIT`) are supported on
+/// `connection`. Batch-only WASI transports (such as Cloudflare D1) return `false`.
+#[doc(hidden)]
+pub async fn supports_interactive_transactions(connection: &AnyConnection) -> Result<bool> {
+    #[allow(unreachable_patterns)]
+    match connection {
+        #[cfg(feature = "database-wasi")]
+        AnyConnection::Wasi(wasi) => wasi.supports_interactive_transactions().await,
+        _ => Ok(true),
+    }
+}
+
 impl AnyConnection {
     pub(super) fn new(entry: Arc<Entry>) -> Result<Self> {
         #[cfg(feature = "database-postgres")]

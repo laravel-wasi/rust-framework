@@ -1,6 +1,7 @@
 #[cfg(feature = "database")]
 mod batches;
 mod control;
+pub(crate) use control::active_queues;
 #[cfg(feature = "database")]
 mod failed;
 

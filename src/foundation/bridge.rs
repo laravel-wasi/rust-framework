@@ -298,7 +298,7 @@ async fn record(application: &Application, nonce: &str, expires_at: u64, now: u6
             connection
                 .query(
                     "CREATE TABLE IF NOT EXISTS laravel_internal_nonces (\
-                     nonce TEXT PRIMARY KEY, expires_at BIGINT NOT NULL)",
+                     nonce VARCHAR(255) PRIMARY KEY, expires_at BIGINT NOT NULL)",
                 )
                 .statement()
                 .await?;

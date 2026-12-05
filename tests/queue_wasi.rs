@@ -378,6 +378,84 @@ async fn wasi_process_delivery_ack_retry_and_fail() -> laravel::Result<()> {
     .await
 }
 
+#[tokio::test]
+async fn wasi_batch_only_completes_batches() -> laravel::Result<()> {
+    let (app, log) = build_app("queue-wasi-batch-complete", true);
+    app.scope(async || {
+        create_queue_tables().await?;
+        let conn = db::default_connection()?;
+        conn.query(
+            "CREATE TABLE job_batches (
+                id VARCHAR(36) PRIMARY KEY,
+                name VARCHAR(255),
+                total_jobs INTEGER NOT NULL,
+                pending_jobs INTEGER NOT NULL,
+                failed_jobs INTEGER NOT NULL,
+                options TEXT NOT NULL,
+                created_at TIMESTAMP(6) NOT NULL,
+                cancelled_at TIMESTAMP(6),
+                finished_at TIMESTAMP(6)
+            )",
+        )
+        .statement()
+        .await?;
+        conn.query(
+            "CREATE TABLE job_batch_jobs (
+                batch_id VARCHAR(36) NOT NULL,
+                job_id VARCHAR(36) NOT NULL,
+                status VARCHAR(16) NOT NULL,
+                PRIMARY KEY (batch_id, job_id)
+            )",
+        )
+        .statement()
+        .await?;
+
+        let batch_id = queue::batch([
+            WasiRecordJob { label: "b1".into() },
+            WasiRecordJob { label: "b2".into() },
+        ])
+        .await?;
+
+        let tick = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(tick.processed, 2);
+        assert_eq!(tick.failed, 0);
+        assert!(!tick.remaining_hint);
+
+        let batch = queue::find_batch(batch_id).await?.expect("batch exists");
+        assert!(
+            batch.is_finished(),
+            "batch should be marked finished on batch-only WASI"
+        );
+        assert_eq!(batch.pending_jobs(), 0);
+        assert_eq!(batch.failed_jobs(), 0);
+        assert_eq!(log.all().len(), 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_work_tick_respects_maintenance_pause() -> laravel::Result<()> {
+    let (app, log) = build_app("queue-wasi-pause", false);
+    app.scope(async || {
+        create_queue_tables().await?;
+        WasiRecordJob { label: "p1".into() }.dispatch().await?;
+
+        laravel::cache::put("laravel:queue-paused:database:default", &true, Duration::from_secs(60)).await?;
+        let paused = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(paused.processed, 0);
+        assert!(!paused.remaining_hint);
+        assert!(log.all().is_empty());
+
+        laravel::cache::forget("laravel:queue-paused:database:default").await?;
+        let resumed = queue::work_tick(TickOptions::default()).await?;
+        assert_eq!(resumed.processed, 1);
+        assert_eq!(log.all().len(), 1);
+        Ok(())
+    })
+    .await
+}
+
 #[cfg(target_arch = "wasm32")]
 fn sign_headers(target: &str, nonce: &str, body: &[u8]) -> (String, String) {
     use hmac::{Hmac, KeyInit, Mac};
