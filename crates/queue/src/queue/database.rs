@@ -13,6 +13,10 @@ use crate::error::Result;
 /// How many jobs one `INSERT` adds at most, which keeps its bound values under every database's limit.
 const BULK_ROWS: usize = 500;
 
+/// Conservative `INSERT` chunk size for batch-only WASI transports (Cloudflare D1 caps statements
+/// at 100 bound parameters, and each `jobs` row binds 5 columns: 20 * 5 = 100).
+const BATCH_ONLY_BULK_ROWS: usize = 20;
+
 const CANDIDATES: u64 = 5;
 
 pub(crate) struct Jobs {
@@ -63,13 +67,19 @@ impl Driver for Jobs {
     }
 
     async fn bulk(&self, queue: &str, payloads: Vec<String>) -> Result<()> {
-        let table = self.table()?;
+        let conn = connection(&self.database, self.connection.as_deref())?;
+        let chunk_size = if crate::db::supports_interactive_transactions(&conn).await? {
+            BULK_ROWS
+        } else {
+            BATCH_ONLY_BULK_ROWS
+        };
+        let table = conn.table(self.table.as_str());
         let now = system_timestamp();
         let mut payloads = payloads.into_iter().peekable();
         while payloads.peek().is_some() {
             let rows: Vec<Values> = payloads
                 .by_ref()
-                .take(BULK_ROWS)
+                .take(chunk_size)
                 .map(|payload| job(queue, payload, now, now))
                 .collect();
             table.insert(rows).await?;

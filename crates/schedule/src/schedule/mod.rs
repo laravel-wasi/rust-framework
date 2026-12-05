@@ -10,6 +10,7 @@ mod task;
 
 pub use crate::time::Weekday;
 pub use callback::FilterResult;
+pub use commands::{ScheduleTickOptions, ScheduleTickReport, run_tick};
 pub use task::Task;
 
 use std::collections::HashSet;

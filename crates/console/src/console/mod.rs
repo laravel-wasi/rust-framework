@@ -622,6 +622,12 @@ impl std::fmt::Debug for Invoke {
 pub struct Invoker(pub std::sync::OnceLock<Invoke>);
 
 impl Invoke {
+    /// The current command's application, if one has been installed in this context.
+    #[must_use]
+    pub fn try_current() -> Option<Self> {
+        Context::current().and_then(|context| context.local::<Invoker>().0.get().cloned())
+    }
+
     /// The current command's application.
     ///
     /// # Panics

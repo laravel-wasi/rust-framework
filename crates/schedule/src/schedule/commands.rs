@@ -109,6 +109,134 @@ impl InterruptSignal {
     }
 }
 
+/// Options for one bounded scheduler tick (used by `POST /__laravel/schedule/run` on Wasm/serverless hosts).
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleTickOptions {
+    /// Optional UTC Unix timestamp in milliseconds at which to evaluate due tasks.
+    /// When omitted, the guest clock is used.
+    #[serde(default)]
+    pub now_unix_ms: Option<i64>,
+}
+
+/// Summary returned by [`run_tick`] and `POST /__laravel/schedule/run`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct ScheduleTickReport {
+    /// Number of scheduled tasks whose cron expression matched the evaluated minute.
+    pub due: u64,
+    /// Number of due tasks that were admitted and executed (including tasks that failed).
+    pub ran: u64,
+    /// Number of due tasks skipped because an overlap or `on_one_runner` lock was already held.
+    pub skipped_locked: u64,
+    /// Number of executed tasks (or task filters/listeners) that failed.
+    pub failed: u64,
+    /// Wall-clock duration of the tick in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Evaluate all tasks due in the target minute and run them once with overlap locks.
+///
+/// Unlike `schedule:run`, this never sleeps for sub-minute repeats — serverless/Wasm hosts invoke
+/// it once per cron tick via `POST /__laravel/schedule/run` (or Cloudflare Workers `scheduled`).
+///
+/// # Errors
+///
+/// Fails when `now_unix_ms` is outside the representable timestamp range.
+///
+/// # Panics
+///
+/// Panics outside a request, a command, or an [`Application::scope`](crate::Application::scope).
+pub async fn run_tick(options: ScheduleTickOptions) -> Result<ScheduleTickReport> {
+    let started = crate::rt::Instant::now();
+    let context = Context::expect("`schedule::run_tick`");
+    let schedule: Inject<Schedule> = crate::container::built("laravel::schedule::run_tick()");
+    let now = match options.now_unix_ms {
+        Some(ms) => Timestamp::from_millisecond(ms)
+            .map_err(|error| crate::error::fail(format!("invalid `now_unix_ms` ({ms}): {error}")))?,
+        None => crate::now().timestamp(),
+    };
+
+    let due_indices: Vec<usize> = schedule
+        .tasks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, task)| task.is_due(now, context.config()).then_some(index))
+        .collect();
+
+    let mut report = ScheduleTickReport {
+        due: u64::try_from(due_indices.len()).unwrap_or(u64::MAX),
+        ..ScheduleTickReport::default()
+    };
+
+    if due_indices.is_empty() {
+        report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return Ok(report);
+    }
+
+    let invocation = Invocation {
+        invoke: Invoke::try_current(),
+        context: context.clone(),
+        schedule: schedule.clone(),
+        elections: schedule.tasks.iter().map(|_| OnceCell::new()).collect(),
+        minute: now,
+        captured: true,
+    };
+
+    let mut running = FuturesUnordered::new();
+    for index in due_indices {
+        let task = &schedule.tasks[index];
+        if task.blocking {
+            while let Some(outcome) = running.next().await {
+                record_tick_outcome(&mut report, outcome);
+            }
+            let outcome = invocation.clone().attempt_outcome(index).await;
+            record_tick_outcome(&mut report, outcome);
+        } else {
+            let invocation = invocation.clone();
+            running.push(async move { invocation.attempt_outcome(index).await });
+        }
+    }
+    while let Some(outcome) = running.next().await {
+        record_tick_outcome(&mut report, outcome);
+    }
+
+    report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(report)
+}
+
+fn record_tick_outcome(report: &mut ScheduleTickReport, outcome: Result<TickOutcome>) {
+    match outcome {
+        Ok(TickOutcome::Ran { failed }) => {
+            report.ran += 1;
+            if failed {
+                report.failed += 1;
+            }
+        }
+        Ok(TickOutcome::SkippedLocked { listener_failed }) => {
+            report.skipped_locked += 1;
+            if listener_failed {
+                report.failed += 1;
+            }
+        }
+        Ok(TickOutcome::SkippedFilter { listener_failed }) => {
+            if listener_failed {
+                report.failed += 1;
+            }
+        }
+        Err(error) => {
+            report.ran += 1;
+            report.failed += 1;
+            Context::expect("scheduled tick failure").report_rendered(&error);
+        }
+    }
+}
+
+enum TickOutcome {
+    Ran { failed: bool },
+    SkippedLocked { listener_failed: bool },
+    SkippedFilter { listener_failed: bool },
+}
+
 /// Run due scheduled tasks.
 #[derive(clap::Parser)]
 #[command(name = "schedule:run")]
@@ -137,7 +265,7 @@ impl Run {
         }
 
         let invocation = Invocation {
-            invoke: Invoke::current(),
+            invoke: Some(Invoke::current()),
             context: context.clone(),
             schedule: schedule.clone(),
             elections: schedule.tasks.iter().map(|_| OnceCell::new()).collect(),
@@ -288,7 +416,7 @@ fn write_progress(message: Progress, console: &mut Console) -> Result<()> {
 #[derive(Clone)]
 struct Invocation {
     /// Runs a task's command in the application.
-    invoke: Invoke,
+    invoke: Option<Invoke>,
     /// The command's context, whose application each task gets a context of.
     context: Context,
     schedule: Inject<Schedule>,
@@ -298,13 +426,31 @@ struct Invocation {
 }
 
 enum Admission {
-    Skipped,
+    SkippedFilter,
+    SkippedLocked,
     Admitted(Option<Lock>),
 }
 
 impl Invocation {
+    /// Run one task for [`run_tick`], returning structured ran/skipped_locked/failed counts.
+    async fn attempt_outcome(self, index: usize) -> Result<TickOutcome> {
+        let (outcome, _progress) = self.attempt_detailed(index).await?;
+        Ok(outcome)
+    }
+
     /// Run one task, returning its progress line and whether the task or a listener failed.
     async fn attempt(self, index: usize) -> Result<(Option<Progress>, bool)> {
+        let (outcome, progress) = self.attempt_detailed(index).await?;
+        let failed = match outcome {
+            TickOutcome::Ran { failed } => failed,
+            TickOutcome::SkippedLocked { listener_failed } | TickOutcome::SkippedFilter { listener_failed } => {
+                listener_failed
+            }
+        };
+        Ok((progress, failed))
+    }
+
+    async fn attempt_detailed(self, index: usize) -> Result<(TickOutcome, Option<Progress>)> {
         let task = &self.schedule.tasks[index];
         let task_span = || {
             tracing::info_span!(
@@ -321,8 +467,13 @@ impl Invocation {
             .scope(async {
                 let overlap = match panic::catch(self.admit(index)).await {
                     Ok(Admission::Admitted(overlap)) => overlap,
-                    Ok(Admission::Skipped) => {
-                        return Ok((None, emit(ScheduledTaskSkipped { task: task.info() }).await));
+                    Ok(Admission::SkippedFilter) => {
+                        let listener_failed = emit(ScheduledTaskSkipped { task: task.info() }).await;
+                        return Ok((TickOutcome::SkippedFilter { listener_failed }, None));
+                    }
+                    Ok(Admission::SkippedLocked) => {
+                        let listener_failed = emit(ScheduledTaskSkipped { task: task.info() }).await;
+                        return Ok((TickOutcome::SkippedLocked { listener_failed }, None));
                     }
                     Err(error) => {
                         let span = task_span();
@@ -336,7 +487,7 @@ impl Invocation {
                         };
                         return async {
                             Context::expect("scheduled filter failure").report_rendered(&error);
-                            Ok((Some(fail(result).await), true))
+                            Ok((TickOutcome::Ran { failed: true }, Some(fail(result).await)))
                         }
                         .instrument(span)
                         .await;
@@ -347,7 +498,7 @@ impl Invocation {
                     let span = tracing::Span::current();
                     let outcome = panic::catch(async {
                         let failed = emit(ScheduledTaskStarting { task: task.info() }).await;
-                        Ok((failed, task.execute(&self.invoke, self.captured).await))
+                        Ok((failed, task.execute(self.invoke.as_ref(), self.captured).await))
                     })
                     .await;
                     let released = release(overlap).instrument(untraced()).await;
@@ -359,7 +510,7 @@ impl Invocation {
                     failed |= emit(ScheduledTaskFinished { result: result.clone() }).await;
                     if let Some(error) = &result.error {
                         crate::foundation::telemetry::fail(&span, error);
-                        return Ok((Some(fail(result).await), true));
+                        return Ok((TickOutcome::Ran { failed: true }, Some(fail(result).await)));
                     }
                     if failed {
                         // A failed listener has no reason of its own...
@@ -373,7 +524,7 @@ impl Invocation {
                         name: result.task.name.clone(),
                         duration: result.duration.into(),
                     };
-                    Ok((Some(progress), failed))
+                    Ok((TickOutcome::Ran { failed }, Some(progress)))
                 }
                 .instrument(task_span())
                 .await
@@ -385,7 +536,7 @@ impl Invocation {
         let task = &self.schedule.tasks[index];
         let store = self.schedule.cache_store.as_deref();
         if !task.filters_pass(self.minute).await? {
-            return Ok(Admission::Skipped);
+            return Ok(Admission::SkippedFilter);
         }
         let overlap = task.overlap_lock(store)?;
 
@@ -393,7 +544,7 @@ impl Invocation {
         if let Some(lock) = &overlap
             && lock.is_locked().instrument(untraced()).await?
         {
-            return Ok(Admission::Skipped);
+            return Ok(Admission::SkippedLocked);
         }
 
         if task.on_one_runner
@@ -401,13 +552,13 @@ impl Invocation {
                 .get_or_try_init(|| task.runner_should_run(self.minute, store).instrument(untraced()))
                 .await?
         {
-            return Ok(Admission::Skipped);
+            return Ok(Admission::SkippedLocked);
         }
 
         if let Some(lock) = &overlap
             && !lock.acquire().instrument(untraced()).await?
         {
-            return Ok(Admission::Skipped);
+            return Ok(Admission::SkippedLocked);
         }
         Ok(Admission::Admitted(overlap))
     }
