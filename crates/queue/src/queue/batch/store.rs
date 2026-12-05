@@ -312,8 +312,13 @@ impl Store {
     }
 
     async fn move_all(&self, batch: &str, members: &[Uuid], from: &str, to: &str) -> Result<u64> {
+        let chunk_size = if crate::db::supports_interactive_transactions(&self.connection).await? {
+            CHUNK
+        } else {
+            BATCH_ONLY_CHUNK
+        };
         let mut moved = 0;
-        for chunk in members.chunks(CHUNK) {
+        for chunk in members.chunks(chunk_size) {
             let ids: Vec<String> = chunk.iter().map(Uuid::to_string).collect();
             moved += self
                 .jobs(batch)

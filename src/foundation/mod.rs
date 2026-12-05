@@ -179,7 +179,9 @@ impl Application {
     pub async fn scope<T>(&self, callback: impl AsyncFnOnce() -> T) -> T {
         self.boot_or_panic().await;
 
-        Context::new(Arc::clone(&self.shared), None).scope(callback()).await
+        let context = Context::new(Arc::clone(&self.shared), None);
+        let _ = context.local::<crate::console::Invoker>().0.set(self.invoke());
+        context.scope(callback()).await
     }
 
     /// Resolve one of the application's services, using its binding's lifetime.

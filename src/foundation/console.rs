@@ -114,7 +114,7 @@ impl Application {
         mut arguments: Vec<OsString>,
         console: &mut Console,
     ) -> u8 {
-        let started = std::time::Instant::now();
+        let started = laravel_rt::Instant::now();
         let context = Context::new(Arc::clone(&self.shared), None);
         context
             .clone()
@@ -1253,7 +1253,7 @@ struct CommandApplication(std::sync::OnceLock<Application>);
 
 impl Application {
     /// How a command runs another command in this application, as the scheduler does.
-    fn invoke(&self) -> crate::console::Invoke {
+    pub(super) fn invoke(&self) -> crate::console::Invoke {
         let app = self.clone();
 
         crate::console::Invoke(Arc::new(move |arguments, console| {

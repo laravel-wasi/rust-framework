@@ -1,9 +1,10 @@
 //! Reserved internal routes of laravel-wasi:
 //! - `POST /__laravel/console` runs one of the application's commands inside the guest.
 //! - `POST /__laravel/queue/work` runs one bounded queue worker tick inside the guest.
+//! - `POST /__laravel/schedule/run` evaluates due scheduled tasks for one minute inside the guest.
 //!
 //! The requests and their HMAC-SHA256 signing scheme are specified in laravel-wasi's
-//! `docs/contracts.md`, sections 2.1, 2.2, and 3.
+//! `docs/contracts.md`, sections 2.1, 2.2, 2.3, and 3.
 
 use std::ffi::OsString;
 use std::time::UNIX_EPOCH;
@@ -20,12 +21,16 @@ use crate::console::{Console, ConsoleInternals as _};
 use crate::context::{Context, Internals as _};
 use crate::crypt::hmac;
 use crate::queue::TickOptions;
+use crate::schedule::ScheduleTickOptions;
 
 /// Where the console bridge is mounted.
 pub const CONSOLE: &str = "/__laravel/console";
 
 /// Where the queue worker tick bridge is mounted.
 pub const QUEUE_WORK: &str = "/__laravel/queue/work";
+
+/// Where the scheduler tick bridge is mounted.
+pub const SCHEDULE_RUN: &str = "/__laravel/schedule/run";
 
 const TIMESTAMP: &str = "x-laravel-wasi-timestamp";
 const NONCE: &str = "x-laravel-wasi-nonce";
@@ -49,6 +54,9 @@ pub struct Bridge {
     /// Whether queue worker ticks can be run over HTTP at all.
     #[env("LARAVEL_WASI_QUEUE_WORK", default = true)]
     pub queue_work: bool,
+    /// Whether scheduler ticks can be run over HTTP at all.
+    #[env("LARAVEL_WASI_SCHEDULE_RUN", default = true)]
+    pub schedule_run: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -68,6 +76,10 @@ pub fn mount(application: &Application, router: axum::Router) -> axum::Router {
         .route(
             QUEUE_WORK,
             axum::routing::post(queue_work).with_state(application.clone()),
+        )
+        .route(
+            SCHEDULE_RUN,
+            axum::routing::post(schedule_run).with_state(application.clone()),
         )
 }
 
@@ -220,6 +232,65 @@ async fn queue_work(
         },
         Err(error) => {
             tracing::error!(target: "laravel::bridge", "queue work tick failed: {error:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn schedule_run(
+    State(application): State<Application>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(bridge) = application.config().get::<Bridge>() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !bridge.schedule_run {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Err(response) = verify(&application, bridge, &method, &uri, &headers, &body).await {
+        return response;
+    }
+
+    let options = if body.is_empty() {
+        ScheduleTickOptions::default()
+    } else {
+        match serde_json::from_slice::<ScheduleTickOptions>(&body) {
+            Ok(options) => options,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        }
+    };
+    if let Some(ms) = options.now_unix_ms
+        && jiff::Timestamp::from_millisecond(ms).is_err()
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let context = Context::new(std::sync::Arc::clone(&application.shared), None);
+    let _ = context.local::<crate::console::Invoker>().0.set(application.invoke());
+    let report = context
+        .scope(async {
+            application.boot().await?;
+            crate::schedule::run_tick(options).await
+        })
+        .await;
+
+    match report {
+        Ok(report) => match serde_json::to_string(&report) {
+            Ok(json) => (
+                [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                json,
+            )
+                .into_response(),
+            Err(error) => {
+                tracing::error!(target: "laravel::bridge", "couldn't serialize schedule tick report: {error:#}");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        },
+        Err(error) => {
+            tracing::error!(target: "laravel::bridge", "schedule run tick failed: {error:#}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }

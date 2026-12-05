@@ -6,12 +6,12 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::rt::Instant;
 use jiff::civil::{self, Time};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime, ZonedDateTimeArithmetic};
 use laravel_core::rt::process::Command;
 use sha2::{Digest, Sha256};
-use tokio::time::Instant;
 
 use super::expression::Expression;
 use super::{Action, Call, Filter, FilterResult, Hook, TaskInfo, TaskOutput, TaskResult, callback};
@@ -588,7 +588,7 @@ impl Task {
         Ok(true)
     }
 
-    pub(super) async fn execute(&self, invoke: &Invoke, captured: bool) -> TaskResult {
+    pub(super) async fn execute(&self, invoke: Option<&Invoke>, captured: bool) -> TaskResult {
         let started = Instant::now();
         let outcome = panic::catch(async {
             for before in &self.before {
@@ -637,7 +637,7 @@ impl Task {
         result
     }
 
-    async fn run_action(&self, invoke: &Invoke, captured: bool) -> Result<Option<i32>> {
+    async fn run_action(&self, invoke: Option<&Invoke>, captured: bool) -> Result<Option<i32>> {
         let base_path = &crate::config().app.base_path;
         let mut command = match &self.action {
             Action::Call(callback) => {
@@ -648,7 +648,14 @@ impl Task {
                 (job.dispatch)(self.connection.as_deref(), self.queue.as_deref()).await?;
                 return Ok(Some(0));
             }
-            Action::Command(name) if captured => return self.run_command_in_process(name, invoke).await,
+            Action::Command(name) if captured => {
+                let invoke = invoke.ok_or_else(|| {
+                    crate::error::fail(format!(
+                        "running scheduled command `{name}` requires a console invoker context"
+                    ))
+                })?;
+                return self.run_command_in_process(name, invoke).await;
+            }
             Action::Command(name) => {
                 let mut command = Command::new(std::env::current_exe()?);
                 command.arg("--no-interaction").arg(name).args(&self.arguments);
