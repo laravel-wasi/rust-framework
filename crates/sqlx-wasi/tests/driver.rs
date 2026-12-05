@@ -959,4 +959,48 @@ async fn write_skew_index_drop_conflict_readonly_meta_and_float_bits() {
         .try_get("rid")
         .unwrap();
     assert_eq!(after_fail_id, 60);
+
+    // 6. ON CONFLICT DO UPDATE must NOT advance last_insert_rowid() on update-only rows,
+    //    and mixed insert + conflict-update statements advance it only on newly inserted rows.
+    fresh
+        .execute("CREATE TABLE upsert_ids (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+        .await
+        .unwrap();
+    query("INSERT INTO upsert_ids (id, label) VALUES (42, 'a'), (60, 'b')")
+        .execute(&mut fresh)
+        .await
+        .unwrap();
+
+    let update_only_rid: i64 = query(
+        "INSERT INTO upsert_ids (id, label) VALUES (42, 'a2') \
+         ON CONFLICT(id) DO UPDATE SET label = excluded.label \
+         RETURNING last_insert_rowid() AS rid",
+    )
+    .fetch_one(&mut fresh)
+    .await
+    .unwrap()
+    .try_get("rid")
+    .unwrap();
+    assert_eq!(update_only_rid, 60);
+
+    let after_upsert_rid: i64 = query("SELECT last_insert_rowid() AS rid")
+        .fetch_one(&mut fresh)
+        .await
+        .unwrap()
+        .try_get("rid")
+        .unwrap();
+    assert_eq!(after_upsert_rid, 60);
+
+    let mixed_rids: Vec<i64> = query(
+        "INSERT INTO upsert_ids (id, label) VALUES (42, 'a3'), (80, 'c'), (60, 'b2') \
+         ON CONFLICT(id) DO UPDATE SET label = excluded.label \
+         RETURNING last_insert_rowid() AS rid",
+    )
+    .fetch_all(&mut fresh)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.try_get::<i64, _>("rid").unwrap())
+    .collect();
+    assert_eq!(mixed_rids, vec![60, 80, 80]);
 }

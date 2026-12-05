@@ -1054,7 +1054,7 @@ impl Database {
         let mut undo_ops: Vec<InsertUndo> = Vec::new();
         let mut rows_affected = 0u64;
         let mut last_rowid = self.last_insert_rowid;
-        let mut inserted_rows: Vec<(i64, Vec<SqlValue>)> = Vec::new();
+        let mut inserted_rows: Vec<(i64, i64, Vec<SqlValue>)> = Vec::new();
 
         let rollback_insert = |table: &mut Table, saved_next_rowid: i64, undo_ops: Vec<InsertUndo>| {
             table.next_rowid = saved_next_rowid;
@@ -1164,9 +1164,8 @@ impl Database {
                     let rid = table.rows[existing_idx].0;
                     let prev = std::mem::replace(&mut table.rows[existing_idx].1, updated.clone());
                     undo_ops.push(InsertUndo::RestoreUpdated(existing_idx, prev));
-                    inserted_rows.push((rid, updated));
+                    inserted_rows.push((rid, last_rowid, updated));
                     rows_affected += 1;
-                    last_rowid = rid;
                     continue;
                 } else {
                     let err = SqlError::Query(format!("UNIQUE constraint failed: {}", table.name));
@@ -1177,9 +1176,9 @@ impl Database {
 
             table.rows.push((rowid, row.clone()));
             undo_ops.push(InsertUndo::PopAppended);
-            inserted_rows.push((rowid, row));
-            rows_affected += 1;
             last_rowid = rowid;
+            inserted_rows.push((rowid, last_rowid, row));
+            rows_affected += 1;
         }
 
         let col_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
@@ -1995,15 +1994,15 @@ fn project_insert_returning(
     db: &mut Database,
     table_name: &str,
     col_names: &[String],
-    rows: &[(i64, Vec<SqlValue>)],
+    rows: &[(i64, i64, Vec<SqlValue>)],
     items: &[SelectItem],
 ) -> Result<(Vec<String>, Vec<SqlRow>), SqlError> {
     let prev_rowid = db.last_insert_rowid;
     let combined_cols: Vec<(String, String)> = col_names.iter().map(|c| (table_name.to_owned(), c.clone())).collect();
     let mut out_cols = None;
     let mut out_rows = Vec::with_capacity(rows.len());
-    for (rowid, vals) in rows {
-        db.last_insert_rowid = *rowid;
+    for (rowid, visible_last_insert_rowid, vals) in rows {
+        db.last_insert_rowid = *visible_last_insert_rowid;
         let ctx = EvalCtx::multi(db, &combined_cols, Some(*rowid), vals);
         let (names, projected) = match project_select_items(items, &combined_cols, &ctx) {
             Ok(res) => res,
