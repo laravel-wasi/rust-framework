@@ -183,30 +183,31 @@ pub async fn run_tick(options: ScheduleTickOptions) -> Result<ScheduleTickReport
     };
 
     let mut running = FuturesUnordered::new();
-    for index in due_indices {
-        let task = &schedule.tasks[index];
-        if task.blocking {
-            // `Task::blocking` holds back *later* tasks until this one finishes while allowing
-            // already-started earlier tasks to continue making progress.
-            let blocking_fut = invocation.clone().attempt_outcome(index);
-            tokio::pin!(blocking_fut);
-            let outcome = loop {
-                tokio::select! {
-                    biased;
-                    outcome = &mut blocking_fut => break outcome,
-                    Some(earlier) = running.next(), if !running.is_empty() => {
-                        record_tick_outcome(&mut report, earlier);
-                    }
-                }
-            };
-            record_tick_outcome(&mut report, outcome);
-        } else {
-            let invocation = invocation.clone();
-            running.push(async move { invocation.attempt_outcome(index).await });
+    let mut next_index = 0usize;
+    let mut blocking: Option<usize> = None;
+    loop {
+        if next_index == due_indices.len() && running.is_empty() {
+            break;
         }
-    }
-    while let Some(outcome) = running.next().await {
-        record_tick_outcome(&mut report, outcome);
+        let candidate = (blocking.is_none() && next_index < due_indices.len()).then(|| due_indices[next_index]);
+        tokio::select! {
+            biased;
+            Some((index, outcome)) = running.next(), if !running.is_empty() => {
+                if blocking == Some(index) {
+                    blocking = None;
+                }
+                record_tick_outcome(&mut report, outcome);
+            }
+            () = std::future::ready(()), if candidate.is_some() => {
+                let index = candidate.unwrap();
+                next_index += 1;
+                if schedule.tasks[index].blocking {
+                    blocking = Some(index);
+                }
+                let invocation = invocation.clone();
+                running.push(async move { (index, invocation.attempt_outcome(index).await) });
+            }
+        }
     }
 
     report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
