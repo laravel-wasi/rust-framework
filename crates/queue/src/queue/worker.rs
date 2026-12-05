@@ -444,9 +444,7 @@ impl Run<'_> {
             )),
         };
         drop(heartbeat);
-        if ran.is_some()
-            && let Some(errors) = &self.errors
-        {
+        if let Some(errors) = &self.errors {
             errors.finished().instrument(untraced()).await;
         }
 
