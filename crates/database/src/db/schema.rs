@@ -433,6 +433,7 @@ async fn find_referencing_table(
     connection: &AnyConnection,
     table: &TableName,
     dropped_columns: Option<&[String]>,
+    allow_ordered_self_drop: bool,
     location: &'static Location<'static>,
 ) -> Result<Option<String>> {
     let schema = table.schema.as_deref().unwrap_or("main");
@@ -500,9 +501,10 @@ async fn find_referencing_table(
                             .position(|dropped| pk_columns.iter().any(|pk| dropped.eq_ignore_ascii_case(pk))),
                     };
                     if let Some(target_pos) = matched_pos {
-                        // A self-referencing FK whose child column (`from`) is dropped earlier in the
-                        // same `drop_columns` list is already removed before the parent column drops.
-                        if other.eq_ignore_ascii_case(&table.name) {
+                        // When the ALTER only drops columns (no renames or adds that could alias
+                        // column names), a self-referencing FK whose child column (`from`) is
+                        // dropped earlier in `cols` is removed before the parent column drops.
+                        if allow_ordered_self_drop && other.eq_ignore_ascii_case(&table.name) {
                             let from_col: String = fk.try_get("from")?;
                             if cols[..target_pos]
                                 .iter()
@@ -539,7 +541,7 @@ async fn run_batch_only_wasi_schema(
     if fk_enabled {
         match operation {
             Operation::Drop { table, .. } => {
-                if let Some(other) = find_referencing_table(connection, table, None, location).await? {
+                if let Some(other) = find_referencing_table(connection, table, None, false, location).await? {
                     return Err(crate::error::fail(format!(
                         "cannot drop table `{}` on a batch-only SQLite transport while `{other}` \
                          references it with foreign key checks enabled",
@@ -548,6 +550,9 @@ async fn run_batch_only_wasi_schema(
                 }
             }
             Operation::Alter(_) => {
+                let only_drop_columns = steps
+                    .iter()
+                    .all(|step| matches!(step, Step::Sqlite(sqlite::Task::DropColumns { .. })));
                 for step in &steps {
                     match step {
                         Step::Sqlite(sqlite::Task::Rebuild(_)) => {
@@ -558,7 +563,8 @@ async fn run_batch_only_wasi_schema(
                         }
                         Step::Sqlite(sqlite::Task::DropColumns { table, columns }) => {
                             if let Some(other) =
-                                find_referencing_table(connection, table, Some(columns), location).await?
+                                find_referencing_table(connection, table, Some(columns), only_drop_columns, location)
+                                    .await?
                             {
                                 return Err(crate::error::fail(format!(
                                     "cannot drop referenced column(s) on `{}` on a batch-only SQLite transport \
