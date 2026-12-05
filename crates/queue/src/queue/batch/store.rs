@@ -142,10 +142,10 @@ impl Store {
     ) -> Result<Option<Reached>> {
         if crate::db::supports_interactive_transactions(&self.connection).await? {
             self.connection
-                .transaction(async |_| self.record_inner(id, member, ended, rest, joined).await)
+                .transaction(async |_| self.record_inner(id, member, ended, rest, joined, true).await)
                 .await
         } else {
-            self.record_inner(id, member, ended, rest, joined).await
+            self.record_inner(id, member, ended, rest, joined, false).await
         }
     }
 
@@ -156,6 +156,7 @@ impl Store {
         ended: Ended,
         rest: &[Uuid],
         joined: &[Uuid],
+        interactive: bool,
     ) -> Result<Option<Reached>> {
         let batch = id.to_string();
         let member = member.to_string();
@@ -187,20 +188,38 @@ impl Store {
         } + count_u64(skipped)
             - count_u64(revived)
             - count(joined.len());
-        self.batch(&batch)
-            .update(values! {
-                total_jobs: col("total_jobs") + count(joined.len()),
-                pending_jobs: col("pending_jobs") - pending_by,
-                failed_jobs: col("failed_jobs") + failed_by,
-            })
-            .await?;
 
-        let Some((pending, failed, cancelled_at, finished_at, options)) = self
-            .batch(&batch)
-            .select(["pending_jobs", "failed_jobs", "cancelled_at", "finished_at", "options"])
-            .first::<(i64, i64, Option<Timestamp>, Option<Timestamp>, String)>()
-            .await?
-        else {
+        let row: Option<(i64, i64, Option<Timestamp>, Option<Timestamp>, String)> = if interactive {
+            self.batch(&batch)
+                .update(values! {
+                    total_jobs: col("total_jobs") + count(joined.len()),
+                    pending_jobs: col("pending_jobs") - pending_by,
+                    failed_jobs: col("failed_jobs") + failed_by,
+                })
+                .await?;
+            self.batch(&batch)
+                .select(["pending_jobs", "failed_jobs", "cancelled_at", "finished_at", "options"])
+                .first()
+                .await?
+        } else {
+            // Batch-only WASI transports (SQLite/D1) may serve a follow-up SELECT from a lagging
+            // read replica; UPDATE ... RETURNING reads the updated row atomically from the primary.
+            let table = self.table.replace('`', "``");
+            self.connection
+                .query(crate::db::sqlx::AssertSqlSafe(format!(
+                    "UPDATE `{table}` \
+                     SET total_jobs = total_jobs + ?, pending_jobs = pending_jobs - ?, failed_jobs = failed_jobs + ? \
+                     WHERE id = ? \
+                     RETURNING pending_jobs, failed_jobs, cancelled_at, finished_at, options"
+                )))
+                .bind(count(joined.len()))
+                .bind(pending_by)
+                .bind(failed_by)
+                .bind(&batch)
+                .update_returning_as()
+                .await?
+        };
+        let Some((pending, failed, cancelled_at, finished_at, options)) = row else {
             return Ok(None);
         };
         let (was_pending, was_failed) = (pending + pending_by, failed - failed_by);
