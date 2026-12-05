@@ -535,11 +535,12 @@ impl QueueManager {
                 drained = true;
                 break;
             };
-            if started.elapsed() >= max_time {
-                let _ = job.release(Duration::ZERO).await;
+            let remaining = max_time.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                let _ = job.unreserve().await;
                 break;
             }
-            let result = worker.process(job).await?;
+            let result = worker.process_with_max_timeout(job, Some(remaining)).await?;
             processed += 1;
             if matches!(result.outcome, events::JobOutcome::Failed) {
                 failed += 1;

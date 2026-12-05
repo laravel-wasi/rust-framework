@@ -456,6 +456,137 @@ async fn wasi_work_tick_respects_maintenance_pause() -> laravel::Result<()> {
     .await
 }
 
+#[derive(Queueable)]
+struct WasiBatchAdderJob {
+    label: String,
+    child_label: String,
+}
+
+#[job(name = "wasi.batch_adder")]
+impl WasiBatchAdderJob {
+    async fn handle(self, log: Inject<Log>, attempt: &Attempt) {
+        log.push(self.label);
+        attempt.add_to_batch([WasiRecordJob {
+            label: self.child_label,
+        }]);
+    }
+}
+
+#[derive(Queueable)]
+struct WasiSlowJob {
+    sleep_ms: u64,
+}
+
+#[job(name = "wasi.slow", tries = 1)]
+impl WasiSlowJob {
+    async fn handle(self) {
+        laravel_rt::sleep(std::time::Duration::from_millis(self.sleep_ms)).await;
+    }
+}
+
+#[tokio::test]
+async fn wasi_batch_only_add_and_cancel_on_failure() -> laravel::Result<()> {
+    let (app, log) = build_app("queue-wasi-batch-add-cancel", true);
+    app.scope(async || {
+        create_queue_tables().await?;
+        let conn = db::default_connection()?;
+        conn.query(
+            "CREATE TABLE job_batches (
+                id VARCHAR(36) PRIMARY KEY,
+                name VARCHAR(255),
+                total_jobs INTEGER NOT NULL,
+                pending_jobs INTEGER NOT NULL,
+                failed_jobs INTEGER NOT NULL,
+                options TEXT NOT NULL,
+                created_at TIMESTAMP(6) NOT NULL,
+                cancelled_at TIMESTAMP(6),
+                finished_at TIMESTAMP(6)
+            )",
+        )
+        .statement()
+        .await?;
+        conn.query(
+            "CREATE TABLE job_batch_jobs (
+                batch_id VARCHAR(36) NOT NULL,
+                job_id VARCHAR(36) NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                PRIMARY KEY (batch_id, job_id)
+            )",
+        )
+        .statement()
+        .await?;
+
+        let batch_id = queue::batch([WasiBatchAdderJob {
+            label: "b1".into(),
+            child_label: "b2".into(),
+        }])
+        .await?;
+
+        let tick = queue::work_tick(TickOptions {
+            max_jobs: 10,
+            max_time_ms: 10_000,
+            ..Default::default()
+        })
+        .await?;
+        assert_eq!(tick.processed, 2);
+        assert_eq!(tick.failed, 0);
+        assert_eq!(log.all().len(), 2);
+
+        let done = queue::find_batch(batch_id).await?.expect("batch exists");
+        assert!(done.is_finished());
+        assert_eq!(done.total_jobs(), 2);
+        assert_eq!(done.pending_jobs(), 0);
+
+        let failing_id = queue::batch([WasiAlwaysFailJob { label: "boom".into() }]).await?;
+        let tick2 = queue::work_tick(TickOptions {
+            max_jobs: 10,
+            max_time_ms: 10_000,
+            ..Default::default()
+        })
+        .await?;
+        assert_eq!(tick2.failed, 1);
+
+        let cancelled = queue::find_batch(failing_id).await?.expect("failing batch exists");
+        assert!(cancelled.is_cancelled());
+        assert_eq!(cancelled.failed_jobs(), 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_work_tick_bounds_job_timeout_to_remaining_budget() -> laravel::Result<()> {
+    let (app, _log) = build_app("queue-wasi-tick-timeout", false);
+    app.scope(async || {
+        create_queue_tables().await?;
+        WasiSlowJob { sleep_ms: 5_000 }.dispatch().await?;
+
+        let report = queue::work_tick(TickOptions {
+            max_jobs: 5,
+            max_time_ms: 80,
+            ..Default::default()
+        })
+        .await?;
+        assert_eq!(report.processed, 1);
+        assert_eq!(report.failed, 1);
+        assert!(
+            report.elapsed_ms < 2_000,
+            "tick should settle within budget, got {}ms",
+            report.elapsed_ms
+        );
+
+        let conn = db::default_connection()?;
+        let failed: i64 = conn
+            .query("SELECT COUNT(*) FROM failed_jobs")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+        assert_eq!(failed, 1);
+        Ok(())
+    })
+    .await
+}
+
 #[cfg(target_arch = "wasm32")]
 fn sign_headers(target: &str, nonce: &str, body: &[u8]) -> (String, String) {
     use hmac::{Hmac, KeyInit, Mac};

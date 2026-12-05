@@ -242,6 +242,19 @@ impl ReservedJob for Reserved {
 
         Ok(Reservation::held_if(released > 0))
     }
+
+    async fn unreserve(&self) -> Result<Reservation> {
+        let released = self
+            .reservation()
+            .update(values! {
+                reserved_at: None::<Expr>,
+                available_at: system_timestamp(),
+                attempts: i64::from(self.attempts.saturating_sub(1)),
+            })
+            .await?;
+
+        Ok(Reservation::held_if(released > 0))
+    }
 }
 
 #[derive(Debug)]

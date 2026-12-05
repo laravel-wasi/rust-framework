@@ -34,6 +34,8 @@ type BatchRow = (
     Option<Timestamp>,
 );
 
+type RecordRow = (i64, i64, Option<Timestamp>, Option<Timestamp>, String);
+
 impl Store {
     pub(crate) fn open(manager: &QueueManager) -> Result<Self> {
         let database = database::manager(&manager.services)?;
@@ -96,28 +98,59 @@ impl Store {
         Ok(Created::Empty)
     }
 
+    fn quoted_table(&self) -> String {
+        self.table
+            .split('.')
+            .map(|part| format!("`{}`", part.replace('`', "``")))
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
     pub(crate) async fn add(&self, id: BatchId, members: &[Uuid]) -> Result<Options> {
         let id = id.to_string();
-        self.connection
-            .transaction(async |_| {
-                let added = count(members.len());
-                let updated = self
-                    .batch(&id)
-                    .update(values! {
-                        total_jobs: col("total_jobs") + added,
-                        pending_jobs: col("pending_jobs") + added,
-                        finished_at: None::<Timestamp>,
-                    })
-                    .await?;
-                if updated == 0 {
-                    return Err(crate::error::fail(format!("the batch `{id}` doesn't exist")));
-                }
-                self.insert_members(&id, members).await?;
+        if crate::db::supports_interactive_transactions(&self.connection).await? {
+            self.connection
+                .transaction(async |_| {
+                    let added = count(members.len());
+                    let updated = self
+                        .batch(&id)
+                        .update(values! {
+                            total_jobs: col("total_jobs") + added,
+                            pending_jobs: col("pending_jobs") + added,
+                            finished_at: None::<Timestamp>,
+                        })
+                        .await?;
+                    if updated == 0 {
+                        return Err(crate::error::fail(format!("the batch `{id}` doesn't exist")));
+                    }
+                    self.insert_members(&id, members).await?;
 
-                let options: Option<String> = self.batch(&id).value("options").await?;
-                decode_options(options.as_deref().unwrap_or("{}"))
-            })
-            .await
+                    let options: Option<String> = self.batch(&id).value("options").await?;
+                    decode_options(options.as_deref().unwrap_or("{}"))
+                })
+                .await
+        } else {
+            let added = count(members.len());
+            let table = self.quoted_table();
+            let row: Option<(String,)> = self
+                .connection
+                .query(crate::db::sqlx::AssertSqlSafe(format!(
+                    "UPDATE {table} \
+                     SET total_jobs = total_jobs + ?, pending_jobs = pending_jobs + ?, finished_at = NULL \
+                     WHERE id = ? \
+                     RETURNING options"
+                )))
+                .bind(added)
+                .bind(added)
+                .bind(&id)
+                .update_returning_as()
+                .await?;
+            let Some((options,)) = row else {
+                return Err(crate::error::fail(format!("the batch `{id}` doesn't exist")));
+            };
+            self.insert_members(&id, members).await?;
+            decode_options(&options)
+        }
     }
 
     async fn insert_members(&self, batch: &str, members: &[Uuid]) -> Result<()> {
@@ -189,7 +222,10 @@ impl Store {
             - count_u64(revived)
             - count(joined.len());
 
-        let row: Option<(i64, i64, Option<Timestamp>, Option<Timestamp>, String)> = if interactive {
+        let now = system_timestamp();
+        let failed_now = ended == Ended::Failed && changed > 0;
+
+        let row: Option<RecordRow> = if interactive {
             self.batch(&batch)
                 .update(values! {
                     total_jobs: col("total_jobs") + count(joined.len()),
@@ -202,24 +238,35 @@ impl Store {
                 .first()
                 .await?
         } else {
-            // Batch-only WASI transports (SQLite/D1) may serve a follow-up SELECT from a lagging
-            // read replica; UPDATE ... RETURNING reads the updated row atomically from the primary.
-            let table: String = self
-                .table
-                .split('.')
-                .map(|part| format!("`{}`", part.replace('`', "``")))
-                .collect::<Vec<_>>()
-                .join(".");
+            // Batch-only WASI transports (SQLite/D1) cannot hold an interactive transaction across
+            // statements, so on failure we cancel atomically in the same UPDATE ... RETURNING that
+            // increments failed_jobs to prevent a concurrent success from observing a non-cancelled
+            // batch and dispatching its continuation.
+            let cancel_now = if failed_now {
+                let raw: Option<String> = self.batch(&batch).value("options").await?;
+                match raw {
+                    Some(raw) => i64::from(!decode_options(&raw)?.allow_failures),
+                    None => return Ok(None),
+                }
+            } else {
+                0
+            };
+            let table = self.quoted_table();
             self.connection
                 .query(crate::db::sqlx::AssertSqlSafe(format!(
                     "UPDATE {table} \
-                     SET total_jobs = total_jobs + ?, pending_jobs = pending_jobs - ?, failed_jobs = failed_jobs + ? \
+                     SET total_jobs = total_jobs + ?, \
+                         pending_jobs = pending_jobs - ?, \
+                         failed_jobs = failed_jobs + ?, \
+                         cancelled_at = CASE WHEN ? = 1 AND cancelled_at IS NULL THEN ? ELSE cancelled_at END \
                      WHERE id = ? \
                      RETURNING pending_jobs, failed_jobs, cancelled_at, finished_at, options"
                 )))
                 .bind(count(joined.len()))
                 .bind(pending_by)
                 .bind(failed_by)
+                .bind(cancel_now)
+                .bind(now)
                 .bind(&batch)
                 .update_returning_as()
                 .await?
@@ -231,10 +278,8 @@ impl Store {
         let mut cancelled = cancelled_at.is_some();
         let finished = finished_at.is_some();
         let options = decode_options(&options)?;
-        let now = system_timestamp();
 
-        let failed_now = ended == Ended::Failed && changed > 0;
-        if failed_now && !options.allow_failures && !cancelled {
+        if interactive && failed_now && !options.allow_failures && !cancelled {
             self.batch(&batch).update(values! { cancelled_at: now }).await?;
             cancelled = true;
         }

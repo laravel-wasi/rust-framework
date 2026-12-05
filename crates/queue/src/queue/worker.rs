@@ -236,6 +236,14 @@ impl Worker {
     }
 
     pub(crate) async fn process(&self, job: Reserved) -> Result<Processed> {
+        self.process_with_max_timeout(job, None).await
+    }
+
+    pub(crate) async fn process_with_max_timeout(
+        &self,
+        job: Reserved,
+        max_timeout: Option<Duration>,
+    ) -> Result<Processed> {
         let started = Instant::now();
         let payload = match Payload::decode(job.payload()) {
             Ok(payload) => payload,
@@ -244,6 +252,8 @@ impl Worker {
         let options = __Registration::find(&payload.job)
             .map(|registered| registered.options())
             .unwrap_or_default();
+        let job_timeout = options.timeout.map_or(DEFAULT_TIMEOUT, Duration::from);
+        let timeout = max_timeout.map_or(job_timeout, |budget| job_timeout.min(budget));
         let run = Run {
             worker: self,
             job: &job,
@@ -253,7 +263,7 @@ impl Worker {
                 queue: job.queue(),
                 number: job.attempts(),
             },
-            timeout: options.timeout.map_or(DEFAULT_TIMEOUT, Duration::from),
+            timeout,
             errors: options.max_errors.map(|max| Errors::new(payload.id, max)),
             options,
         };
