@@ -1061,6 +1061,13 @@ impl ForeignKeyChecks for sqlx_wasi::WasiDb {
     }
 
     fn set(connection: &mut Self::Connection, enabled: bool) -> BoxFuture<'_, Result<()>> {
+        if !connection.transport().supports_interactive_transactions() {
+            return Box::pin(async {
+                Err(crate::error::fail(
+                    "batch-only WASI SQL transports cannot toggle `PRAGMA foreign_keys` across round-trips",
+                ))
+            });
+        }
         let sql = if enabled {
             "pragma foreign_keys = on"
         } else {

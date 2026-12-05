@@ -392,6 +392,14 @@ impl<'a> IntoFuture for Change<'a> {
         Box::pin(async move {
             let steps = compile::plan(on.driver(), &operation).map_err(|error| error.at(location))?;
             match on {
+                #[cfg(feature = "database-wasi")]
+                On::Connection(connection @ AnyConnection::Wasi(wasi))
+                    if !wasi.supports_interactive_transactions().await? =>
+                {
+                    run_batch_only_wasi_schema(connection, &operation, steps, location)
+                        .await
+                        .map_err(|error| error.at(location))
+                }
                 On::Connection(connection) if connection.driver() == Driver::Sqlite => {
                     transaction(connection, async |tx| sqlite_steps(tx, location, steps).await)
                         .await
@@ -410,6 +418,155 @@ impl<'a> IntoFuture for Change<'a> {
             }
         })
     }
+}
+
+/// Run a schema change on a batch-only `WasiDb` transport (such as Cloudflare D1) where
+/// `PRAGMA foreign_keys = off` cannot persist across round-trips and `PRAGMA foreign_key_check`
+/// cannot run after buffered writes before commit.
+///
+/// Creates, renames, unreferenced drops, and non-rebuilding alters flush atomically via
+/// `SqlTransport::batch`. Drops of tables referenced by another table and table-rebuilding alters
+/// are rejected before executing while foreign key enforcement is active so `ON DELETE` actions
+/// cannot silently fire.
+#[cfg(feature = "database-wasi")]
+async fn find_referencing_table(
+    connection: &AnyConnection,
+    table: &TableName,
+    dropped_columns: Option<&[String]>,
+    location: &'static Location<'static>,
+) -> Result<Option<String>> {
+    let schema = table.schema.as_deref().unwrap_or("main");
+    let escaped_schema = schema.replace('"', "\"\"");
+    let pk_columns: Vec<String> = if dropped_columns.is_some() {
+        let escaped_table = table.name.replace('"', "\"\"");
+        let info = connection
+            .query(sqlx::AssertSqlSafe(format!(
+                "pragma \"{escaped_schema}\".table_info(\"{escaped_table}\")"
+            )))
+            .use_write_connection()
+            .at(location)
+            .select()
+            .await?;
+        let mut pks = Vec::new();
+        for col in info {
+            let pk: i64 = col.try_get("pk")?;
+            if pk > 0 {
+                pks.push(col.try_get("name")?);
+            }
+        }
+        pks
+    } else {
+        Vec::new()
+    };
+    let tables = connection
+        .query(sqlx::AssertSqlSafe(format!(
+            "select name from \"{escaped_schema}\".sqlite_master where type = 'table'"
+        )))
+        .use_write_connection()
+        .at(location)
+        .select()
+        .await?;
+    for row in tables {
+        let other: String = row.try_get("name")?;
+        if other.eq_ignore_ascii_case(&table.name)
+            || other
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sqlite_"))
+        {
+            continue;
+        }
+        let escaped_other = other.replace('"', "\"\"");
+        let pragma = format!("pragma \"{escaped_schema}\".foreign_key_list(\"{escaped_other}\")");
+        let fks = connection
+            .query(sqlx::AssertSqlSafe(pragma))
+            .use_write_connection()
+            .at(location)
+            .select()
+            .await?;
+        for fk in fks {
+            let parent: String = fk.try_get("table")?;
+            if !parent.eq_ignore_ascii_case(&table.name) {
+                continue;
+            }
+            match dropped_columns {
+                None => return Ok(Some(other)),
+                Some(cols) => {
+                    let target: Option<String> = fk.try_get("to")?;
+                    let matches = match target.as_deref() {
+                        Some(col) => cols.iter().any(|dropped| dropped.eq_ignore_ascii_case(col)),
+                        None => pk_columns
+                            .iter()
+                            .any(|pk| cols.iter().any(|dropped| dropped.eq_ignore_ascii_case(pk))),
+                    };
+                    if matches {
+                        return Ok(Some(other));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "database-wasi")]
+async fn run_batch_only_wasi_schema(
+    connection: &AnyConnection,
+    operation: &Operation,
+    steps: Vec<Step>,
+    location: &'static Location<'static>,
+) -> Result<()> {
+    let fk_enabled = connection
+        .query("pragma foreign_keys")
+        .use_write_connection()
+        .at(location)
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0)
+        != 0;
+
+    if fk_enabled {
+        match operation {
+            Operation::Drop { table, .. } => {
+                if let Some(other) = find_referencing_table(connection, table, None, location).await? {
+                    return Err(crate::error::fail(format!(
+                        "cannot drop table `{}` on a batch-only SQLite transport while `{other}` \
+                         references it with foreign key checks enabled",
+                        table.name
+                    )));
+                }
+            }
+            Operation::Alter(_) => {
+                for step in &steps {
+                    match step {
+                        Step::Sqlite(sqlite::Task::Rebuild(_)) => {
+                            return Err(crate::error::fail(
+                                "table-rebuilding ALTER TABLE is not supported on batch-only SQLite transports \
+                                 while foreign key checks are enabled",
+                            ));
+                        }
+                        Step::Sqlite(sqlite::Task::DropColumns { table, columns }) => {
+                            if let Some(other) =
+                                find_referencing_table(connection, table, Some(columns), location).await?
+                            {
+                                return Err(crate::error::fail(format!(
+                                    "cannot drop referenced column(s) on `{}` on a batch-only SQLite transport \
+                                     while `{other}` references them with foreign key checks enabled",
+                                    table.name
+                                )));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    connection
+        .transaction(async |tx| sqlite_steps(tx, location, steps).await)
+        .await
 }
 
 /// Run `callback` in a transaction for schema changes. On SQLite, the transaction runs with foreign

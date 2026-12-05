@@ -599,3 +599,13 @@ impl<DB: Backend> Connection<DB> {
         Ok((begun.await?, off))
     }
 }
+
+#[cfg(feature = "database-wasi")]
+impl Connection<sqlx_wasi::WasiDb> {
+    /// Returns whether this `WasiDb` connection's underlying transport supports interactive
+    /// `BEGIN`/`COMMIT` transactions across sequential calls.
+    pub(super) async fn supports_interactive_transactions(&self) -> Result<bool> {
+        let lease = self.lease().await?;
+        Ok(lease.transport().supports_interactive_transactions())
+    }
+}

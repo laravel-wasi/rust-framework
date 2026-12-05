@@ -522,3 +522,205 @@ async fn wasi_memory_url_initialize_runs_once_per_shared_session() -> laravel::R
     })
     .await
 }
+
+#[tokio::test]
+async fn wasi_batch_only_schema_create_and_drop() -> laravel::Result<()> {
+    let transport: Arc<dyn SqlTransport> = Arc::new(MemorySqlTransport::batch_only());
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.database.default = "d1".into();
+            config.database.connections.insert(
+                "d1".into(),
+                ConnectionConfig::wasi_transport("d1-schema", Arc::clone(&transport)),
+            );
+        })
+        .create();
+
+    app.scope(async || {
+        let conn = db::default_connection()?;
+        conn.schema().drop_if_exists("d1_widgets").await?;
+        conn.schema()
+            .create("d1_widgets", |table| {
+                table.id();
+                table.string("name");
+            })
+            .await?;
+        db::table("d1_widgets").insert(values! { "name": "sprocket" }).await?;
+        assert_eq!(db::table("d1_widgets").count().await?, 1);
+        conn.schema().drop_if_exists("d1_widgets").await?;
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn wasi_batch_only_rejects_dropping_referenced_parent_table_under_enforced_sqlite() -> laravel::Result<()> {
+    use sqlx::{Column as _, Connection as _, Executor as _, Row as _, ValueRef as _};
+    use sqlx_wasi::{SqlError, SqlQueryResult, SqlRow, SqlStatement, SqlValue};
+
+    #[derive(Debug)]
+    struct EnforcingSqliteBatchTransport {
+        conn: tokio::sync::Mutex<sqlx::SqliteConnection>,
+    }
+
+    impl EnforcingSqliteBatchTransport {
+        async fn open() -> Self {
+            let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+                .await
+                .expect("open sqlite");
+            sqlx::raw_sql("PRAGMA foreign_keys = ON")
+                .execute(&mut conn)
+                .await
+                .expect("enable foreign_keys");
+            Self {
+                conn: tokio::sync::Mutex::new(conn),
+            }
+        }
+
+        async fn run_one(
+            conn: &mut sqlx::SqliteConnection,
+            sql: &str,
+            params: &[SqlValue],
+        ) -> Result<SqlQueryResult, SqlError> {
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()));
+            for p in params {
+                q = match p {
+                    SqlValue::Null => q.bind(Option::<i64>::None),
+                    SqlValue::Integer(i) => q.bind(*i),
+                    SqlValue::Real(f) => q.bind(*f),
+                    SqlValue::Text(s) => q.bind(s.as_str()),
+                    SqlValue::Blob(b) => q.bind(b.as_slice()),
+                };
+            }
+            let rows = conn.fetch_all(q).await.map_err(|e| SqlError::Query(e.to_string()))?;
+            let columns: Vec<String> = rows
+                .first()
+                .map(|r| r.columns().iter().map(|c| c.name().to_owned()).collect())
+                .unwrap_or_default();
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut values = Vec::with_capacity(columns.len());
+                for i in 0..columns.len() {
+                    let raw = row.try_get_raw(i).map_err(|e| SqlError::Query(e.to_string()))?;
+                    let val = if raw.is_null() {
+                        SqlValue::Null
+                    } else if let Ok(v) = row.try_get::<i64, _>(i) {
+                        SqlValue::Integer(v)
+                    } else if let Ok(v) = row.try_get::<f64, _>(i) {
+                        SqlValue::Real(v)
+                    } else if let Ok(v) = row.try_get::<String, _>(i) {
+                        SqlValue::Text(v)
+                    } else if let Ok(v) = row.try_get::<Vec<u8>, _>(i) {
+                        SqlValue::Blob(v)
+                    } else {
+                        SqlValue::Null
+                    };
+                    values.push(val);
+                }
+                out.push(SqlRow { values });
+            }
+            Ok(SqlQueryResult {
+                columns,
+                rows: out,
+                rows_affected: 0,
+                last_insert_rowid: None,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SqlTransport for EnforcingSqliteBatchTransport {
+        fn supports_interactive_transactions(&self) -> bool {
+            false
+        }
+
+        async fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<SqlQueryResult, SqlError> {
+            let mut conn = self.conn.lock().await;
+            Self::run_one(&mut conn, sql, params).await
+        }
+
+        async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<SqlQueryResult>, SqlError> {
+            let mut conn = self.conn.lock().await;
+            sqlx::raw_sql("BEGIN IMMEDIATE")
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| SqlError::Query(e.to_string()))?;
+            let mut results = Vec::with_capacity(statements.len());
+            for stmt in statements {
+                match Self::run_one(&mut conn, &stmt.sql, &stmt.params).await {
+                    Ok(res) => results.push(res),
+                    Err(err) => {
+                        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
+                        return Err(err);
+                    }
+                }
+            }
+            sqlx::raw_sql("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| SqlError::Query(e.to_string()))?;
+            Ok(results)
+        }
+    }
+
+    let transport: Arc<dyn SqlTransport> = Arc::new(EnforcingSqliteBatchTransport::open().await);
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.database.default = "d1_fk".into();
+            config.database.connections.insert(
+                "d1_fk".into(),
+                ConnectionConfig::wasi_transport("d1-fk-enforced", Arc::clone(&transport)),
+            );
+        })
+        .create();
+
+    app.scope(async || {
+        let conn = db::default_connection()?;
+        conn.schema()
+            .create("accounts", |table| {
+                table.id();
+                table.string("name");
+            })
+            .await?;
+        conn.schema()
+            .create("sqliteOrders", |table| {
+                table.id();
+                table
+                    .integer("account_id")
+                    .references("accounts")
+                    .on_delete(laravel::db::schema::ReferentialAction::Cascade);
+            })
+            .await?;
+
+        db::table("accounts")
+            .insert(values! { "id": 1_i64, "name": "Acme" })
+            .await?;
+        db::table("sqliteOrders")
+            .insert(values! { "id": 10_i64, "account_id": 1_i64 })
+            .await?;
+
+        // Dropping the referenced parent table must fail closed before DROP TABLE runs,
+        // including when the referencing table name starts with `sqlite` (not `sqlite_`),
+        // preserving both tables and preventing ON DELETE CASCADE from deleting child rows.
+        let err = conn
+            .schema()
+            .drop("accounts")
+            .await
+            .expect_err("dropping referenced parent table on batch-only transport must fail");
+        assert!(
+            err.to_string().contains("cannot drop table `accounts`") && err.to_string().contains("sqliteOrders"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(db::table("accounts").count().await?, 1);
+        assert_eq!(db::table("sqliteOrders").count().await?, 1);
+
+        // Once the referencing child table is dropped, dropping the parent succeeds.
+        conn.schema().drop("sqliteOrders").await?;
+        conn.schema().drop("accounts").await?;
+        Ok(())
+    })
+    .await
+}
