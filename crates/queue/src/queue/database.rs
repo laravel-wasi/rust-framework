@@ -67,22 +67,39 @@ impl Driver for Jobs {
     }
 
     async fn bulk(&self, queue: &str, payloads: Vec<String>) -> Result<()> {
+        if payloads.is_empty() {
+            return Ok(());
+        }
         let conn = connection(&self.database, self.connection.as_deref())?;
-        let chunk_size = if crate::db::supports_interactive_transactions(&conn).await? {
-            BULK_ROWS
-        } else {
-            BATCH_ONLY_BULK_ROWS
-        };
-        let table = conn.table(self.table.as_str());
         let now = system_timestamp();
-        let mut payloads = payloads.into_iter().peekable();
-        while payloads.peek().is_some() {
-            let rows: Vec<Values> = payloads
-                .by_ref()
-                .take(chunk_size)
-                .map(|payload| job(queue, payload, now, now))
-                .collect();
-            table.insert(rows).await?;
+        if crate::db::supports_interactive_transactions(&conn).await? {
+            let table = conn.table(self.table.as_str());
+            let mut payloads = payloads.into_iter().peekable();
+            while payloads.peek().is_some() {
+                let rows: Vec<Values> = payloads
+                    .by_ref()
+                    .take(BULK_ROWS)
+                    .map(|payload| job(queue, payload, now, now))
+                    .collect();
+                table.insert(rows).await?;
+            }
+        } else {
+            // Buffer every D1-sized chunk into a single batch transaction so a failure
+            // in a later chunk rolls back earlier chunks atomically.
+            let table = conn.table(self.table.as_str());
+            conn.transaction(async |_| {
+                let mut payloads = payloads.into_iter().peekable();
+                while payloads.peek().is_some() {
+                    let rows: Vec<Values> = payloads
+                        .by_ref()
+                        .take(BATCH_ONLY_BULK_ROWS)
+                        .map(|payload| job(queue, payload, now, now))
+                        .collect();
+                    table.insert(rows).await?;
+                }
+                Ok(())
+            })
+            .await?;
         }
 
         Ok(())
