@@ -180,6 +180,7 @@ async fn sweep<DB: Backend>(parking: Weak<Parking<DB>>) {
 
 enum LeasedConnection<DB: Backend> {
     Pooled(PoolConnection<DB>),
+    #[cfg_attr(not(feature = "database-wasi"), allow(dead_code))]
     Direct(DB::Connection),
 }
 
@@ -206,6 +207,7 @@ impl<DB: Backend> std::fmt::Debug for Lease<DB> {
 
 impl<DB: Backend> Lease<DB> {
     /// Wrap a direct, non-pooled connection (used by `sqlx_wasi::WasiDb`).
+    #[cfg(feature = "database-wasi")]
     pub(super) fn direct(connection: DB::Connection) -> Self {
         Self {
             connection: Some(LeasedConnection::Direct(connection)),
@@ -912,11 +914,11 @@ mod tests {
     #[tokio::test]
     async fn park_racing_with_close_never_leaks_connection_or_deadlocks_pool_close() -> crate::Result<()> {
         use std::sync::{Arc, Barrier};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         use sqlx::sqlite::SqlitePoolOptions;
 
-        use super::{Parked, Parking};
+        use super::{Instant, Parked, Parking};
 
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
