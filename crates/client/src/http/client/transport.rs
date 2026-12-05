@@ -64,13 +64,6 @@ impl Error {
         }
     }
 
-    fn timeout(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            timeout: true,
-        }
-    }
-
     #[expect(clippy::needless_pass_by_value, reason = "used directly with Result::map_err")]
     fn from_js(value: JsValue) -> Self {
         let message = js_error_message(&value);
@@ -110,16 +103,12 @@ fn js_error_message(value: &JsValue) -> String {
 
 #[derive(Clone, Debug, Default)]
 pub struct Client {
-    connect_timeout: Option<Duration>,
     follow_redirects: bool,
 }
 
 impl Client {
     pub fn builder() -> ClientBuilder {
-        ClientBuilder {
-            connect_timeout: None,
-            follow_redirects: true,
-        }
+        ClientBuilder { follow_redirects: true }
     }
 
     pub fn request(&self, method: Method, url: Url) -> RequestBuilder {
@@ -136,13 +125,14 @@ impl Client {
 
 #[derive(Debug)]
 pub struct ClientBuilder {
-    connect_timeout: Option<Duration>,
     follow_redirects: bool,
 }
 
 impl ClientBuilder {
-    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connect_timeout = Some(timeout);
+    pub fn connect_timeout(self, _timeout: Duration) -> Self {
+        // The Fetch API does not expose a separate TCP-connect phase; request
+        // timeouts are enforced by `sending.rs`/`stream.rs` via `crate::rt::timeout`
+        // and abort the underlying fetch via `AbortOnDrop`.
         self
     }
 
@@ -157,7 +147,6 @@ impl ClientBuilder {
 
     pub fn build(self) -> Result<Client> {
         Ok(Client {
-            connect_timeout: self.connect_timeout,
             follow_redirects: self.follow_redirects,
         })
     }
@@ -171,6 +160,54 @@ pub struct RequestBuilder {
     headers: HeaderMap,
     body: Option<Bytes>,
     error: Option<String>,
+}
+
+struct AbortOnDrop(Option<SendWrapper<AbortController>>);
+
+impl AbortOnDrop {
+    fn new(controller: Option<AbortController>) -> Self {
+        Self(controller.map(SendWrapper::new))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(ctrl) = self.0.take() {
+            ctrl.abort();
+        }
+    }
+}
+
+const MAX_REDIRECTS: usize = 10;
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn strip_sensitive_headers(headers: &mut HeaderMap) {
+    headers.remove(header::AUTHORIZATION);
+    headers.remove(header::PROXY_AUTHORIZATION);
+    headers.remove(header::COOKIE);
+    headers.remove("cookie2");
+}
+
+fn header_value_to_byte_string(value: &HeaderValue) -> String {
+    value.as_bytes().iter().map(|&b| char::from(b)).collect()
+}
+
+fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
 }
 
 impl RequestBuilder {
@@ -231,88 +268,124 @@ impl RequestBuilder {
             return Err(Error::new(err));
         }
 
-        let connect_timeout = self.client.connect_timeout;
+        let follow_redirects = self.client.follow_redirects;
+        let mut method = self.method;
+        let mut url = self.url;
+        let mut headers = self.headers;
+        let mut body = self.body;
+
         let send_fut = SendFuture::new(async move {
-            let init = RequestInit::new();
-            init.set_method(self.method.as_str());
-            init.set_redirect(if self.client.follow_redirects {
-                RequestRedirect::Follow
-            } else {
-                RequestRedirect::Manual
-            });
-
-            let js_headers = Headers::new().map_err(Error::from_js)?;
-            for (name, value) in &self.headers {
-                let val_str = value
-                    .to_str()
-                    .map_err(|err| Error::new(format!("non-UTF-8 header `{name}`: {err}")))?;
-                js_headers.append(name.as_str(), val_str).map_err(Error::from_js)?;
-            }
-            init.set_headers(&js_headers);
-
-            if let Some(body) = self.body
-                && !body.is_empty()
-            {
-                let array = Uint8Array::from(body.as_ref());
-                init.set_body(&array.into());
-            }
-
-            let controller = AbortController::new().ok();
-            if let Some(ref ctrl) = controller {
-                let signal = ctrl.signal();
-                init.set_signal(Some(&signal));
-            }
-
             let global = js_sys::global();
             let fetch_fn = Reflect::get(&global, &JsValue::from_str("fetch"))
                 .map_err(Error::from_js)?
                 .dyn_into::<Function>()
                 .map_err(|_| Error::new("global `fetch` function is not available"))?;
 
-            let promise = fetch_fn
-                .call2(&global, &JsValue::from_str(self.url.as_str()), &init)
-                .map_err(Error::from_js)?
-                .dyn_into::<Promise>()
-                .map_err(|_| Error::new("`fetch` did not return a Promise"))?;
+            let mut redirects = 0usize;
 
-            let js_response = if let Some(limit) = connect_timeout.filter(|d| !d.is_zero()) {
-                match crate::rt::timeout(limit, SendFuture::new(JsFuture::from(promise))).await {
-                    Ok(Ok(val)) => val,
-                    Ok(Err(err)) => return Err(Error::from_js(err)),
-                    Err(_) => {
-                        if let Some(ctrl) = controller {
-                            ctrl.abort();
-                        }
-                        return Err(Error::timeout("fetch connect timeout elapsed"));
+            loop {
+                let init = RequestInit::new();
+                init.set_method(method.as_str());
+                // Always handle redirects manually so cross-origin redirects strip credentials
+                // (Authorization, Proxy-Authorization, Cookie) just like reqwest.
+                init.set_redirect(RequestRedirect::Manual);
+
+                let js_headers = Headers::new().map_err(Error::from_js)?;
+                for (name, value) in &headers {
+                    let val_str = header_value_to_byte_string(value);
+                    js_headers.append(name.as_str(), &val_str).map_err(Error::from_js)?;
+                }
+                init.set_headers(&js_headers);
+
+                if let Some(ref payload) = body
+                    && !payload.is_empty()
+                {
+                    let array = Uint8Array::from(payload.as_ref());
+                    init.set_body(&array.into());
+                }
+
+                let controller = AbortController::new().ok();
+                if let Some(ref ctrl) = controller {
+                    let signal = ctrl.signal();
+                    init.set_signal(Some(&signal));
+                }
+                // If the outer timeout in `sending.rs`/`stream.rs` drops this future (or drops
+                // the returned Response before completion), AbortOnDrop aborts the JS fetch.
+                let abort_guard = AbortOnDrop::new(controller);
+
+                let promise = fetch_fn
+                    .call2(&global, &JsValue::from_str(url.as_str()), &init)
+                    .map_err(Error::from_js)?
+                    .dyn_into::<Promise>()
+                    .map_err(|_| Error::new("`fetch` did not return a Promise"))?;
+
+                let js_response = JsFuture::from(promise).await.map_err(Error::from_js)?;
+                let web_resp: WebResponse = js_response
+                    .dyn_into()
+                    .map_err(|_| Error::new("`fetch` resolved to a non-Response value"))?;
+
+                let status = StatusCode::from_u16(web_resp.status())
+                    .map_err(|err| Error::new(format!("invalid HTTP status: {err}")))?;
+                let resp_headers = extract_headers(&web_resp.headers())?;
+
+                if follow_redirects
+                    && is_redirect_status(status)
+                    && let Some(location) = resp_headers.get(header::LOCATION)
+                    && let Ok(loc_str) = location.to_str()
+                {
+                    if redirects >= MAX_REDIRECTS {
+                        return Err(Error::new(format!("too many redirects (limit {MAX_REDIRECTS})")));
                     }
+                    let next_url = url
+                        .join(loc_str)
+                        .map_err(|err| Error::new(format!("invalid redirect location `{loc_str}`: {err}")))?;
+                    if !same_origin(&url, &next_url) {
+                        strip_sensitive_headers(&mut headers);
+                    }
+                    match status {
+                        StatusCode::SEE_OTHER => {
+                            if method != Method::HEAD {
+                                method = Method::GET;
+                            }
+                            body = None;
+                            headers.remove(header::CONTENT_LENGTH);
+                            headers.remove(header::CONTENT_TYPE);
+                            headers.remove(header::TRANSFER_ENCODING);
+                        }
+                        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND if method == Method::POST => {
+                            method = Method::GET;
+                            body = None;
+                            headers.remove(header::CONTENT_LENGTH);
+                            headers.remove(header::CONTENT_TYPE);
+                            headers.remove(header::TRANSFER_ENCODING);
+                        }
+                        _ => {}
+                    }
+                    // Abort/cancel the intermediate redirect response body before following.
+                    drop(abort_guard);
+                    url = next_url;
+                    redirects += 1;
+                    continue;
                 }
-            } else {
-                JsFuture::from(promise).await.map_err(Error::from_js)?
-            };
 
-            let web_resp: WebResponse = js_response
-                .dyn_into()
-                .map_err(|_| Error::new("`fetch` resolved to a non-Response value"))?;
+                let response_url = {
+                    let raw = web_resp.url();
+                    if raw.is_empty() {
+                        url
+                    } else {
+                        Url::parse(&raw).unwrap_or(url)
+                    }
+                };
 
-            let status = StatusCode::from_u16(web_resp.status())
-                .map_err(|err| Error::new(format!("invalid HTTP status: {err}")))?;
-            let headers = extract_headers(&web_resp.headers())?;
-            let response_url = {
-                let raw = web_resp.url();
-                if raw.is_empty() {
-                    self.url
-                } else {
-                    Url::parse(&raw).unwrap_or(self.url)
-                }
-            };
-
-            Ok(Response(Box::new(ResponseInner {
-                status,
-                headers,
-                url: response_url,
-                inner: SendWrapper::new(web_resp),
-                reader: None,
-            })))
+                return Ok(Response(Box::new(ResponseInner {
+                    status,
+                    headers: resp_headers,
+                    url: response_url,
+                    inner: SendWrapper::new(web_resp),
+                    reader: None,
+                    abort_guard,
+                })));
+            }
         });
 
         send_fut.await
@@ -333,7 +406,11 @@ fn extract_headers(js_headers: &Headers) -> Result<HeaderMap> {
         let Some(val) = arr.get(1).as_string() else {
             continue;
         };
-        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(key.as_bytes()), HeaderValue::from_str(&val)) {
+        let raw_bytes: Vec<u8> = val.chars().filter_map(|c| u8::try_from(u32::from(c)).ok()).collect();
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(key.as_bytes()),
+            HeaderValue::from_bytes(&raw_bytes),
+        ) {
             map.append(name, value);
         }
     }
@@ -346,6 +423,7 @@ struct ResponseInner {
     url: Url,
     inner: SendWrapper<WebResponse>,
     reader: Option<SendWrapper<ReadableStreamDefaultReader>>,
+    abort_guard: AbortOnDrop,
 }
 
 pub struct Response(Box<ResponseInner>);
@@ -374,10 +452,12 @@ impl Response {
 
     pub async fn bytes(self) -> Result<Bytes> {
         let inner = self.0.inner;
+        let mut abort_guard = self.0.abort_guard;
         SendFuture::new(async move {
             let promise = inner.array_buffer().map_err(Error::from_js)?;
             let buf = JsFuture::from(promise).await.map_err(Error::from_js)?;
             let array = Uint8Array::new(&buf);
+            abort_guard.disarm();
             Ok(Bytes::from(array.to_vec()))
         })
         .await
@@ -386,6 +466,7 @@ impl Response {
     pub async fn chunk(&mut self) -> Result<Option<Bytes>> {
         if self.0.reader.is_none() {
             let Some(body) = self.0.inner.body() else {
+                self.0.abort_guard.disarm();
                 return Ok(None);
             };
             let reader: ReadableStreamDefaultReader = body
@@ -404,10 +485,12 @@ impl Response {
             .as_bool()
             .unwrap_or(true);
         if done {
+            self.0.abort_guard.disarm();
             return Ok(None);
         }
         let value = Reflect::get(&next, &JsValue::from_str("value")).map_err(Error::from_js)?;
         if value.is_undefined() || value.is_null() {
+            self.0.abort_guard.disarm();
             return Ok(None);
         }
         let array = Uint8Array::new(&value);
