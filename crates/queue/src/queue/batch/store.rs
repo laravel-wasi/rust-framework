@@ -11,6 +11,10 @@ use crate::queue::{JobId, QueueManager, database};
 /// placeholders.
 const CHUNK: usize = 200;
 
+/// Conservative chunk size for batch-only WASI transports (Cloudflare D1 caps statements at 100
+/// bound parameters, and each `job_batch_jobs` row binds 3 columns: 30 * 3 = 90 <= 100).
+const BATCH_ONLY_CHUNK: usize = 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Prune {
     Finished,
@@ -33,6 +37,8 @@ type BatchRow = (
     Option<Timestamp>,
     Option<Timestamp>,
 );
+
+type RecordRow = (i64, i64, Option<Timestamp>, Option<Timestamp>, String);
 
 impl Store {
     pub(crate) fn open(manager: &QueueManager) -> Result<Self> {
@@ -71,6 +77,8 @@ impl Store {
             .map_err(|error| crate::error::fail(format!("the batch couldn't be encoded: {error}")))?;
         let now = system_timestamp();
         let total = count(members.len());
+        let interactive = crate::db::supports_interactive_transactions(&self.connection).await?;
+        let chunk_size = if interactive { CHUNK } else { BATCH_ONLY_CHUNK };
         self.connection
             .transaction(async |_| {
                 self.batches()
@@ -85,7 +93,7 @@ impl Store {
                         finished_at: members.is_empty().then_some(now),
                     })
                     .await?;
-                self.insert_members(&id, &members).await
+                self.insert_members(&id, &members, chunk_size).await
             })
             .await?;
 
@@ -96,32 +104,69 @@ impl Store {
         Ok(Created::Empty)
     }
 
-    pub(crate) async fn add(&self, id: BatchId, members: &[Uuid]) -> Result<Options> {
-        let id = id.to_string();
-        self.connection
-            .transaction(async |_| {
-                let added = count(members.len());
-                let updated = self
-                    .batch(&id)
-                    .update(values! {
-                        total_jobs: col("total_jobs") + added,
-                        pending_jobs: col("pending_jobs") + added,
-                        finished_at: None::<Timestamp>,
-                    })
-                    .await?;
-                if updated == 0 {
-                    return Err(crate::error::fail(format!("the batch `{id}` doesn't exist")));
-                }
-                self.insert_members(&id, members).await?;
-
-                let options: Option<String> = self.batch(&id).value("options").await?;
-                decode_options(options.as_deref().unwrap_or("{}"))
-            })
-            .await
+    fn quoted_table(&self) -> String {
+        self.table
+            .split('.')
+            .map(|part| format!("`{}`", part.replace('`', "``")))
+            .collect::<Vec<_>>()
+            .join(".")
     }
 
-    async fn insert_members(&self, batch: &str, members: &[Uuid]) -> Result<()> {
-        for chunk in members.chunks(CHUNK) {
+    pub(crate) async fn add(&self, id: BatchId, members: &[Uuid]) -> Result<Options> {
+        let id = id.to_string();
+        if crate::db::supports_interactive_transactions(&self.connection).await? {
+            self.connection
+                .transaction(async |_| {
+                    let added = count(members.len());
+                    let updated = self
+                        .batch(&id)
+                        .update(values! {
+                            total_jobs: col("total_jobs") + added,
+                            pending_jobs: col("pending_jobs") + added,
+                            finished_at: None::<Timestamp>,
+                        })
+                        .await?;
+                    if updated == 0 {
+                        return Err(crate::error::fail(format!("the batch `{id}` doesn't exist")));
+                    }
+                    self.insert_members(&id, members, CHUNK).await?;
+
+                    let options: Option<String> = self.batch(&id).value("options").await?;
+                    decode_options(options.as_deref().unwrap_or("{}"))
+                })
+                .await
+        } else {
+            // Read options from the primary first (batch-only transactions buffer writes and
+            // report 0 affected rows until commit), then execute the counter update and member
+            // inserts together in one atomic D1/SQLite batch.
+            let Some(options) = self
+                .batch(&id)
+                .use_write_connection()
+                .value::<String>("options")
+                .await?
+            else {
+                return Err(crate::error::fail(format!("the batch `{id}` doesn't exist")));
+            };
+            let decoded = decode_options(&options)?;
+            let added = count(members.len());
+            self.connection
+                .transaction(async |_| {
+                    self.batch(&id)
+                        .update(values! {
+                            total_jobs: col("total_jobs") + added,
+                            pending_jobs: col("pending_jobs") + added,
+                            finished_at: None::<Timestamp>,
+                        })
+                        .await?;
+                    self.insert_members(&id, members, BATCH_ONLY_CHUNK).await
+                })
+                .await?;
+            Ok(decoded)
+        }
+    }
+
+    async fn insert_members(&self, batch: &str, members: &[Uuid], chunk_size: usize) -> Result<()> {
+        for chunk in members.chunks(chunk_size) {
             let rows: Vec<Values> = chunk
                 .iter()
                 .map(|member| values! { batch_id: batch, job_id: member.to_string(), status: "pending" })
@@ -175,7 +220,8 @@ impl Store {
             return Ok(None);
         }
         let joined = if ended == Ended::Succeeded { joined } else { &[] };
-        self.insert_members(&batch, joined).await?;
+        let chunk_size = if interactive { CHUNK } else { BATCH_ONLY_CHUNK };
+        self.insert_members(&batch, joined, chunk_size).await?;
 
         let failed_by = match (ended, retried) {
             (Ended::Failed, _) => count_u64(changed),
@@ -189,7 +235,10 @@ impl Store {
             - count_u64(revived)
             - count(joined.len());
 
-        let row: Option<(i64, i64, Option<Timestamp>, Option<Timestamp>, String)> = if interactive {
+        let now = system_timestamp();
+        let failed_now = ended == Ended::Failed && changed > 0;
+
+        let row: Option<RecordRow> = if interactive {
             self.batch(&batch)
                 .update(values! {
                     total_jobs: col("total_jobs") + count(joined.len()),
@@ -202,24 +251,35 @@ impl Store {
                 .first()
                 .await?
         } else {
-            // Batch-only WASI transports (SQLite/D1) may serve a follow-up SELECT from a lagging
-            // read replica; UPDATE ... RETURNING reads the updated row atomically from the primary.
-            let table: String = self
-                .table
-                .split('.')
-                .map(|part| format!("`{}`", part.replace('`', "``")))
-                .collect::<Vec<_>>()
-                .join(".");
+            // Batch-only WASI transports (SQLite/D1) cannot hold an interactive transaction across
+            // statements, so on failure we cancel atomically in the same UPDATE ... RETURNING that
+            // increments failed_jobs to prevent a concurrent success from observing a non-cancelled
+            // batch and dispatching its continuation.
+            let cancel_now = if failed_now {
+                let raw: Option<String> = self.batch(&batch).use_write_connection().value("options").await?;
+                match raw {
+                    Some(raw) => i64::from(!decode_options(&raw)?.allow_failures),
+                    None => return Ok(None),
+                }
+            } else {
+                0
+            };
+            let table = self.quoted_table();
             self.connection
                 .query(crate::db::sqlx::AssertSqlSafe(format!(
                     "UPDATE {table} \
-                     SET total_jobs = total_jobs + ?, pending_jobs = pending_jobs - ?, failed_jobs = failed_jobs + ? \
+                     SET total_jobs = total_jobs + ?, \
+                         pending_jobs = pending_jobs - ?, \
+                         failed_jobs = failed_jobs + ?, \
+                         cancelled_at = CASE WHEN ? = 1 AND cancelled_at IS NULL THEN ? ELSE cancelled_at END \
                      WHERE id = ? \
                      RETURNING pending_jobs, failed_jobs, cancelled_at, finished_at, options"
                 )))
                 .bind(count(joined.len()))
                 .bind(pending_by)
                 .bind(failed_by)
+                .bind(cancel_now)
+                .bind(now)
                 .bind(&batch)
                 .update_returning_as()
                 .await?
@@ -231,10 +291,8 @@ impl Store {
         let mut cancelled = cancelled_at.is_some();
         let finished = finished_at.is_some();
         let options = decode_options(&options)?;
-        let now = system_timestamp();
 
-        let failed_now = ended == Ended::Failed && changed > 0;
-        if failed_now && !options.allow_failures && !cancelled {
+        if interactive && failed_now && !options.allow_failures && !cancelled {
             self.batch(&batch).update(values! { cancelled_at: now }).await?;
             cancelled = true;
         }

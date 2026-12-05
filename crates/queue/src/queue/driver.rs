@@ -224,6 +224,18 @@ pub trait ReservedJob: Send + Sync + 'static {
     /// Fails when the backend can't be reached.
     fn release(&self, delay: Duration) -> impl Future<Output = Result<Reservation>> + Send;
 
+    /// Return an unstarted reservation to its queue immediately without consuming an attempt.
+    ///
+    /// Drivers that increment `attempts` at reservation time (such as the database driver)
+    /// override this to roll back the unused attempt increment.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the backend can't be reached.
+    fn unreserve(&self) -> impl Future<Output = Result<Reservation>> + Send {
+        self.release(Duration::ZERO)
+    }
+
     /// Remove a job that failed for good with `error`, and return what became of it.
     ///
     /// By default, this method [deletes](Self::delete) the job, and the worker stores it with the
@@ -313,6 +325,7 @@ pub trait ErasedJob: Send + Sync {
     fn renew(&self) -> BoxFuture<'_, Result<Reservation>>;
     fn delete(&self) -> BoxFuture<'_, Result<Reservation>>;
     fn release(&self, delay: Duration) -> BoxFuture<'_, Result<Reservation>>;
+    fn unreserve(&self) -> BoxFuture<'_, Result<Reservation>>;
     fn fail<'a>(&'a self, error: &'a Error) -> BoxFuture<'a, Result<Failed>>;
 }
 
@@ -339,6 +352,10 @@ impl<J: ReservedJob> ErasedJob for J {
 
     fn release(&self, delay: Duration) -> BoxFuture<'_, Result<Reservation>> {
         Box::pin(ReservedJob::release(self, delay))
+    }
+
+    fn unreserve(&self) -> BoxFuture<'_, Result<Reservation>> {
+        Box::pin(ReservedJob::unreserve(self))
     }
 
     fn fail<'a>(&'a self, error: &'a Error) -> BoxFuture<'a, Result<Failed>> {

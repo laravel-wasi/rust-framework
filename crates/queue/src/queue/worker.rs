@@ -236,14 +236,35 @@ impl Worker {
     }
 
     pub(crate) async fn process(&self, job: Reserved) -> Result<Processed> {
+        let Some(processed) = self.process_with_budget(job, None, false).await? else {
+            unreachable!("unbounded process never defers");
+        };
+        Ok(processed)
+    }
+
+    /// Process a reserved job with an optional remaining tick budget.
+    ///
+    /// When `defer_on_budget` is `true` and the job exceeds `budget` (where `budget` is shorter
+    /// than the job's own timeout), the job is returned to the queue via [`ErasedJob::unreserve`]
+    /// without consuming an attempt and `Ok(None)` is returned so the caller can stop the tick
+    /// cleanly instead of falsely failing a healthy job.
+    pub(crate) async fn process_with_budget(
+        &self,
+        job: Reserved,
+        budget: Option<Duration>,
+        defer_on_budget: bool,
+    ) -> Result<Option<Processed>> {
         let started = Instant::now();
         let payload = match Payload::decode(job.payload()) {
             Ok(payload) => payload,
-            Err(error) => return self.unreadable(&job, error, started).await,
+            Err(error) => return self.unreadable(&job, error, started).await.map(Some),
         };
         let options = __Registration::find(&payload.job)
             .map(|registered| registered.options())
             .unwrap_or_default();
+        let job_timeout = options.timeout.map_or(DEFAULT_TIMEOUT, Duration::from);
+        let budget_cuts_short = budget.is_some_and(|b| b < job_timeout);
+        let timeout = budget.map_or(job_timeout, |b| job_timeout.min(b));
         let run = Run {
             worker: self,
             job: &job,
@@ -253,7 +274,8 @@ impl Worker {
                 queue: job.queue(),
                 number: job.attempts(),
             },
-            timeout: options.timeout.map_or(DEFAULT_TIMEOUT, Duration::from),
+            timeout,
+            defer_on_timeout: defer_on_budget && budget_cuts_short,
             errors: options.max_errors.map(|max| Errors::new(payload.id, max)),
             options,
         };
@@ -262,7 +284,10 @@ impl Worker {
         crate::foundation::telemetry::continue_from(&span, &payload.trace);
 
         async {
-            let (outcome, context) = run.attempt().await;
+            let Some((outcome, context)) = run.attempt().await else {
+                let _ = job.unreserve().await;
+                return Ok(None);
+            };
             let error = match &outcome {
                 Outcome::Failed { error, .. } | Outcome::Settled(error) => Some(error.clone()),
                 _ => None,
@@ -286,12 +311,12 @@ impl Worker {
                 })
                 .await;
 
-            Ok(Processed {
+            Ok(Some(Processed {
                 name: payload.display_name.clone().unwrap_or_else(|| payload.job.clone()),
                 outcome,
                 duration,
                 error: error.map(|error| error.to_string()),
-            })
+            }))
         }
         .instrument(span)
         .await
@@ -376,16 +401,17 @@ struct Run<'a> {
     place: Place<'a>,
     options: JobOptions,
     timeout: Duration,
+    defer_on_timeout: bool,
     errors: Option<Errors>,
 }
 
 impl Run<'_> {
-    async fn attempt(&self) -> (Outcome, Option<ContextValues>) {
+    async fn attempt(&self) -> Option<(Outcome, Option<ContextValues>)> {
         if let Some(error) = exhausted(self.job, self.payload, &self.options, self.errors.as_ref())
             .instrument(untraced())
             .await
         {
-            return (Outcome::Failed { error, retry: false }, None);
+            return Some((Outcome::Failed { error, retry: false }, None));
         }
         let renewals = heartbeat(Arc::clone(self.job)).instrument(untraced());
         let heartbeat = AbortOnDrop(crate::task::spawn(renewals));
@@ -406,15 +432,16 @@ impl Run<'_> {
                     }
                     Err(error) => Outcome::Failed { error, retry: true },
                 };
-                (outcome, context)
+                Some((outcome, context))
             }
-            Err(_) => (
+            Err(_) if self.defer_on_timeout => None,
+            Err(_) => Some((
                 Outcome::Failed {
                     error: JobTimedOut::new(self.timeout).into(),
                     retry: true,
                 },
                 None,
-            ),
+            )),
         };
         drop(heartbeat);
         if let Some(errors) = &self.errors {
