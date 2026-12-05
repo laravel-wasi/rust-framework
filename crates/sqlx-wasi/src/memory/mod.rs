@@ -115,7 +115,7 @@ impl MemorySqlTransport {
                     let base_version = committed.version;
                     drop(committed);
                     working.apply_session_meta(meta);
-                    working.clear_read_tables();
+                    working.enable_read_tracking();
                     working.execute(statement, params)?;
                     *tx_guard = Some(SessionTx {
                         base,
@@ -162,7 +162,7 @@ impl MemorySqlTransport {
                 let base_version = committed.version;
                 drop(committed);
                 working.apply_session_meta(meta);
-                working.clear_read_tables();
+                working.enable_read_tracking();
                 let res = working.execute(statement, params)?;
                 *tx_guard = Some(SessionTx {
                     base,
@@ -263,5 +263,23 @@ impl SqlTransport for MemorySqlTransport {
         } else {
             Self::batch_only()
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autocommit_queries_do_not_retain_read_table_names() {
+        let transport = MemorySqlTransport::new();
+        transport
+            .execute_sync("CREATE TABLE import_101 (id INTEGER PRIMARY KEY)", &[])
+            .unwrap();
+        transport.execute_sync("SELECT * FROM import_101", &[]).unwrap();
+        transport.execute_sync("DROP TABLE import_101", &[]).unwrap();
+
+        let committed = transport.committed.lock().unwrap();
+        assert_eq!(committed.db.tracked_read_tables_len(), 0);
     }
 }

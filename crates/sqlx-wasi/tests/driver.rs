@@ -921,4 +921,42 @@ async fn write_skew_index_drop_conflict_readonly_meta_and_float_bits() {
         .try_get("val")
         .unwrap();
     assert_eq!(stored_zero.to_bits(), (-0.0_f64).to_bits());
+
+    // 5. INSERT ... RETURNING last_insert_rowid() returns each inserted row's ID (single and multi-row),
+    //    and a failed projection preserves the previous last_insert_rowid().
+    let mut fresh = opts.connect().await.unwrap();
+    fresh
+        .execute("CREATE TABLE ret_ids (id INTEGER PRIMARY KEY)")
+        .await
+        .unwrap();
+    let single_id: i64 = query("INSERT INTO ret_ids (id) VALUES (42) RETURNING last_insert_rowid() AS rid")
+        .fetch_one(&mut fresh)
+        .await
+        .unwrap()
+        .try_get("rid")
+        .unwrap();
+    assert_eq!(single_id, 42);
+
+    let multi_ids: Vec<i64> = query("INSERT INTO ret_ids (id) VALUES (50), (60) RETURNING last_insert_rowid() AS rid")
+        .fetch_all(&mut fresh)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.try_get::<i64, _>("rid").unwrap())
+        .collect();
+    assert_eq!(multi_ids, vec![50, 60]);
+
+    assert!(
+        query("INSERT INTO ret_ids (id) VALUES (70) RETURNING missing_col")
+            .fetch_all(&mut fresh)
+            .await
+            .is_err()
+    );
+    let after_fail_id: i64 = query("SELECT last_insert_rowid() AS rid")
+        .fetch_one(&mut fresh)
+        .await
+        .unwrap()
+        .try_get("rid")
+        .unwrap();
+    assert_eq!(after_fail_id, 60);
 }

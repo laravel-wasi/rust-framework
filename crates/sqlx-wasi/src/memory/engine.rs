@@ -232,7 +232,9 @@ struct Snapshot {
 pub(super) struct Database {
     data: Snapshot,
     cte_tables: BTreeMap<String, Table>,
-    read_tables: RefCell<BTreeSet<String>>,
+    /// Populated only on the working copy of an active interactive transaction
+    /// (including standalone savepoints); `None` on the shared autocommit database.
+    read_tables: RefCell<Option<BTreeSet<String>>>,
     tx_snapshot: Option<Snapshot>,
     savepoints: Vec<(String, Snapshot)>,
     last_insert_rowid: i64,
@@ -245,7 +247,7 @@ impl Database {
         Self {
             data: Snapshot::default(),
             cte_tables: BTreeMap::new(),
-            read_tables: RefCell::new(BTreeSet::new()),
+            read_tables: RefCell::new(None),
             tx_snapshot: None,
             savepoints: Vec::new(),
             last_insert_rowid: 0,
@@ -268,8 +270,13 @@ impl Database {
         self.foreign_keys = meta.foreign_keys;
     }
 
-    pub(super) fn clear_read_tables(&mut self) {
-        self.read_tables.get_mut().clear();
+    pub(super) fn enable_read_tracking(&mut self) {
+        *self.read_tables.get_mut() = Some(BTreeSet::new());
+    }
+
+    #[cfg(test)]
+    pub(super) fn tracked_read_tables_len(&self) -> usize {
+        self.read_tables.borrow().as_ref().map_or(0, BTreeSet::len)
     }
 
     pub(super) fn has_changes_from(&self, base: &Self) -> bool {
@@ -385,11 +392,13 @@ impl Database {
 
         // SSI read-set check: if this writing transaction read any table that an outside
         // writer modified since the snapshot, reject the commit to prevent write skew.
-        for read_table in working.read_tables.borrow().iter() {
-            if outside_changed_tables.contains(read_table) {
-                return Err(SqlError::Query(format!(
-                    "database table is locked: write conflict on read dependency `{read_table}` modified by concurrent outside transaction"
-                )));
+        if let Some(read_tables) = working.read_tables.borrow().as_ref() {
+            for read_table in read_tables {
+                if outside_changed_tables.contains(read_table) {
+                    return Err(SqlError::Query(format!(
+                        "database table is locked: write conflict on read dependency `{read_table}` modified by concurrent outside transaction"
+                    )));
+                }
             }
         }
 
@@ -1176,7 +1185,7 @@ impl Database {
         let col_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
 
         let (columns, rows) = if let Some(items) = returning {
-            match project_returning(self, &table_name, &col_names, &inserted_rows, &items) {
+            match project_insert_returning(self, &table_name, &col_names, &inserted_rows, &items) {
                 Ok(res) => res,
                 Err(err) => {
                     if let Some(table) = self.data.tables.get_mut(&table_key) {
@@ -1477,7 +1486,9 @@ impl Database {
                 }
             }
             let res = temp_db.exec_select_stmt(p);
-            self.read_tables.borrow_mut().extend(temp_db.read_tables.into_inner());
+            if let (Some(dst), Some(src)) = (self.read_tables.borrow_mut().as_mut(), temp_db.read_tables.into_inner()) {
+                dst.extend(src);
+            }
             return res;
         }
 
@@ -1884,7 +1895,9 @@ impl Database {
             .tables
             .get(&table_key)
             .ok_or_else(|| SqlError::Query(format!("no such table: {table_name}")))?;
-        self.read_tables.borrow_mut().insert(table_key);
+        if let Some(tracked) = self.read_tables.borrow_mut().as_mut() {
+            tracked.insert(table_key);
+        }
         let cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
         let rows: Vec<(Option<i64>, Vec<SqlValue>)> = table
             .rows
@@ -1976,6 +1989,37 @@ fn eval_upsert_expr(
         Expr::Literal(v) => Ok(v.clone()),
         _ => Ok(SqlValue::Null),
     }
+}
+
+fn project_insert_returning(
+    db: &mut Database,
+    table_name: &str,
+    col_names: &[String],
+    rows: &[(i64, Vec<SqlValue>)],
+    items: &[SelectItem],
+) -> Result<(Vec<String>, Vec<SqlRow>), SqlError> {
+    let prev_rowid = db.last_insert_rowid;
+    let combined_cols: Vec<(String, String)> = col_names.iter().map(|c| (table_name.to_owned(), c.clone())).collect();
+    let mut out_cols = None;
+    let mut out_rows = Vec::with_capacity(rows.len());
+    for (rowid, vals) in rows {
+        db.last_insert_rowid = *rowid;
+        let ctx = EvalCtx::multi(db, &combined_cols, Some(*rowid), vals);
+        let (names, projected) = match project_select_items(items, &combined_cols, &ctx) {
+            Ok(res) => res,
+            Err(err) => {
+                db.last_insert_rowid = prev_rowid;
+                return Err(err);
+            }
+        };
+        if out_cols.is_none() {
+            out_cols = Some(names);
+        }
+        out_rows.push(SqlRow { values: projected });
+    }
+    db.last_insert_rowid = prev_rowid;
+    let cols = out_cols.unwrap_or_else(|| infer_select_column_names(items, &combined_cols));
+    Ok((cols, out_rows))
 }
 
 fn project_returning(
