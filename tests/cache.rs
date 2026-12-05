@@ -571,7 +571,11 @@ pub(crate) async fn concurrency_contract() -> laravel::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    tokio::test(flavor = "multi_thread", worker_threads = 4)
+)]
+#[cfg_attr(target_arch = "wasm32", tokio::test)]
 async fn concurrent_counters_claims_locks_and_rate_limits_are_atomic() -> laravel::Result<()> {
     app().scope(concurrency_contract).await
 }
@@ -874,6 +878,8 @@ async fn locks_need_a_duration() {
     assert!(error.to_string().contains("needs a duration longer than zero"));
 }
 
+// `wasm32` targets compile with `panic = abort`, so spawned tasks cannot catch panics.
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn outside_the_application_stores_and_locks_panic_before_changing_anything() -> laravel::Result<()> {
     let app = app();

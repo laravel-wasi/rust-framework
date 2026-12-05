@@ -2,6 +2,7 @@
 
 mod drivers;
 mod failover;
+mod kv;
 mod lazy;
 mod lock;
 mod memo;
@@ -30,6 +31,7 @@ use crate::container::{Container, Inject};
 #[doc(hidden)]
 pub use self::drivers::Factories;
 pub use self::drivers::{Drivers, StoreDefinition};
+pub use self::kv::{KvBackend, KvStore};
 pub use self::lock::{Block, Lock, LockTimeout, owner_token};
 #[doc(hidden)]
 pub use self::memo::Memos;
