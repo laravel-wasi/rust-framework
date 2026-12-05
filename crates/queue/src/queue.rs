@@ -540,7 +540,9 @@ impl QueueManager {
                 let _ = job.unreserve().await;
                 break;
             }
-            let result = worker.process_with_max_timeout(job, Some(remaining)).await?;
+            let Some(result) = worker.process_with_budget(job, Some(remaining), processed > 0).await? else {
+                break;
+            };
             processed += 1;
             if matches!(result.outcome, events::JobOutcome::Failed) {
                 failed += 1;

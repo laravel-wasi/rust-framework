@@ -11,6 +11,10 @@ use crate::queue::{JobId, QueueManager, database};
 /// placeholders.
 const CHUNK: usize = 200;
 
+/// Conservative chunk size for batch-only WASI transports (Cloudflare D1 caps statements at 100
+/// bound parameters, and each `job_batch_jobs` row binds 3 columns: 30 * 3 = 90 <= 100).
+const BATCH_ONLY_CHUNK: usize = 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Prune {
     Finished,
@@ -73,6 +77,8 @@ impl Store {
             .map_err(|error| crate::error::fail(format!("the batch couldn't be encoded: {error}")))?;
         let now = system_timestamp();
         let total = count(members.len());
+        let interactive = crate::db::supports_interactive_transactions(&self.connection).await?;
+        let chunk_size = if interactive { CHUNK } else { BATCH_ONLY_CHUNK };
         self.connection
             .transaction(async |_| {
                 self.batches()
@@ -87,7 +93,7 @@ impl Store {
                         finished_at: members.is_empty().then_some(now),
                     })
                     .await?;
-                self.insert_members(&id, &members).await
+                self.insert_members(&id, &members, chunk_size).await
             })
             .await?;
 
@@ -123,38 +129,44 @@ impl Store {
                     if updated == 0 {
                         return Err(crate::error::fail(format!("the batch `{id}` doesn't exist")));
                     }
-                    self.insert_members(&id, members).await?;
+                    self.insert_members(&id, members, CHUNK).await?;
 
                     let options: Option<String> = self.batch(&id).value("options").await?;
                     decode_options(options.as_deref().unwrap_or("{}"))
                 })
                 .await
         } else {
-            let added = count(members.len());
-            let table = self.quoted_table();
-            let row: Option<(String,)> = self
-                .connection
-                .query(crate::db::sqlx::AssertSqlSafe(format!(
-                    "UPDATE {table} \
-                     SET total_jobs = total_jobs + ?, pending_jobs = pending_jobs + ?, finished_at = NULL \
-                     WHERE id = ? \
-                     RETURNING options"
-                )))
-                .bind(added)
-                .bind(added)
-                .bind(&id)
-                .update_returning_as()
-                .await?;
-            let Some((options,)) = row else {
+            // Read options from the primary first (batch-only transactions buffer writes and
+            // report 0 affected rows until commit), then execute the counter update and member
+            // inserts together in one atomic D1/SQLite batch.
+            let Some(options) = self
+                .batch(&id)
+                .use_write_connection()
+                .value::<String>("options")
+                .await?
+            else {
                 return Err(crate::error::fail(format!("the batch `{id}` doesn't exist")));
             };
-            self.insert_members(&id, members).await?;
-            decode_options(&options)
+            let decoded = decode_options(&options)?;
+            let added = count(members.len());
+            self.connection
+                .transaction(async |_| {
+                    self.batch(&id)
+                        .update(values! {
+                            total_jobs: col("total_jobs") + added,
+                            pending_jobs: col("pending_jobs") + added,
+                            finished_at: None::<Timestamp>,
+                        })
+                        .await?;
+                    self.insert_members(&id, members, BATCH_ONLY_CHUNK).await
+                })
+                .await?;
+            Ok(decoded)
         }
     }
 
-    async fn insert_members(&self, batch: &str, members: &[Uuid]) -> Result<()> {
-        for chunk in members.chunks(CHUNK) {
+    async fn insert_members(&self, batch: &str, members: &[Uuid], chunk_size: usize) -> Result<()> {
+        for chunk in members.chunks(chunk_size) {
             let rows: Vec<Values> = chunk
                 .iter()
                 .map(|member| values! { batch_id: batch, job_id: member.to_string(), status: "pending" })
@@ -208,7 +220,8 @@ impl Store {
             return Ok(None);
         }
         let joined = if ended == Ended::Succeeded { joined } else { &[] };
-        self.insert_members(&batch, joined).await?;
+        let chunk_size = if interactive { CHUNK } else { BATCH_ONLY_CHUNK };
+        self.insert_members(&batch, joined, chunk_size).await?;
 
         let failed_by = match (ended, retried) {
             (Ended::Failed, _) => count_u64(changed),
@@ -243,7 +256,7 @@ impl Store {
             // increments failed_jobs to prevent a concurrent success from observing a non-cancelled
             // batch and dispatching its continuation.
             let cancel_now = if failed_now {
-                let raw: Option<String> = self.batch(&batch).value("options").await?;
+                let raw: Option<String> = self.batch(&batch).use_write_connection().value("options").await?;
                 match raw {
                     Some(raw) => i64::from(!decode_options(&raw)?.allow_failures),
                     None => return Ok(None),
