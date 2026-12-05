@@ -6,12 +6,15 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(target_arch = "wasm32")]
 use crate::rt::Instant;
 use jiff::civil::{self, Time};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime, ZonedDateTimeArithmetic};
 use laravel_core::rt::process::Command;
 use sha2::{Digest, Sha256};
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::time::Instant;
 
 use super::expression::Expression;
 use super::{Action, Call, Filter, FilterResult, Hook, TaskInfo, TaskOutput, TaskResult, callback};
