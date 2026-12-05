@@ -29,10 +29,12 @@ struct SessionTx {
 /// A thread-safe, pure-Rust in-memory SQLite-dialect [`SqlTransport`].
 ///
 /// Multiple connections opened via [`SqlTransport::open_session`] share the same committed
-/// database state while isolating each connection's active transaction and savepoints.
+/// database state while isolating each connection's active transaction, savepoints,
+/// `last_insert_rowid()`, `changes()`, and connection-local `PRAGMA` settings.
 pub struct MemorySqlTransport {
     committed: Arc<Mutex<CommittedState>>,
     session_tx: Mutex<Option<SessionTx>>,
+    session_meta: Mutex<engine::SessionMeta>,
     interactive_transactions: bool,
 }
 
@@ -60,6 +62,7 @@ impl MemorySqlTransport {
                 version: 0,
             })),
             session_tx: Mutex::new(None),
+            session_meta: Mutex::new(engine::SessionMeta::default()),
             interactive_transactions: true,
         }
     }
@@ -74,6 +77,7 @@ impl MemorySqlTransport {
                 version: 0,
             })),
             session_tx: Mutex::new(None),
+            session_meta: Mutex::new(engine::SessionMeta::default()),
             interactive_transactions: false,
         }
     }
@@ -81,10 +85,11 @@ impl MemorySqlTransport {
     fn commit_session_tx(&self, tx: SessionTx) -> Result<(), SqlError> {
         let mut committed = self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if committed.version == tx.base_version {
-            committed.db = tx.working;
-            committed.version = committed.version.wrapping_add(1);
-        } else {
-            committed.db.merge_from_session(&tx.base, tx.working)?;
+            if tx.working.has_changes_from(&tx.base) {
+                committed.db.take_snapshot_from(tx.working);
+                committed.version = committed.version.wrapping_add(1);
+            }
+        } else if committed.db.merge_from_session(&tx.base, tx.working)? {
             committed.version = committed.version.wrapping_add(1);
         }
         Ok(())
@@ -100,11 +105,17 @@ impl MemorySqlTransport {
         match control {
             engine::TxControl::Begin => {
                 if tx_guard.is_none() {
+                    let meta = *self
+                        .session_meta
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let committed = self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let base = committed.db.clone();
                     let mut working = committed.db.clone();
                     let base_version = committed.version;
                     drop(committed);
+                    working.apply_session_meta(meta);
+                    working.clear_read_tables();
                     working.execute(statement, params)?;
                     *tx_guard = Some(SessionTx {
                         base,
@@ -118,7 +129,12 @@ impl MemorySqlTransport {
             engine::TxControl::Commit => {
                 if let Some(mut tx) = tx_guard.take() {
                     tx.working.execute(statement, params)?;
+                    let meta = tx.working.session_meta();
                     self.commit_session_tx(tx)?;
+                    *self
+                        .session_meta
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = meta;
                 }
                 Ok(SqlQueryResult::default())
             }
@@ -136,11 +152,17 @@ impl MemorySqlTransport {
                 if let Some(tx) = tx_guard.as_mut() {
                     return tx.working.execute(statement, params);
                 }
+                let meta = *self
+                    .session_meta
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let committed = self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let base = committed.db.clone();
                 let mut working = committed.db.clone();
                 let base_version = committed.version;
                 drop(committed);
+                working.apply_session_meta(meta);
+                working.clear_read_tables();
                 let res = working.execute(statement, params)?;
                 *tx_guard = Some(SessionTx {
                     base,
@@ -157,7 +179,12 @@ impl MemorySqlTransport {
                         && !tx.working.has_savepoints()
                         && let Some(done) = tx_guard.take()
                     {
+                        let meta = done.working.session_meta();
                         self.commit_session_tx(done)?;
+                        *self
+                            .session_meta
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = meta;
                     }
                     return Ok(res);
                 }
@@ -165,11 +192,22 @@ impl MemorySqlTransport {
             }
             engine::TxControl::Other { mutates } => {
                 if let Some(tx) = tx_guard.as_mut() {
-                    return tx.working.execute(statement, params);
+                    let res = tx.working.execute(statement, params)?;
+                    *self
+                        .session_meta
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = tx.working.session_meta();
+                    return Ok(res);
                 }
                 drop(tx_guard);
+                let mut meta_guard = self
+                    .session_meta
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut committed = self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                committed.db.apply_session_meta(*meta_guard);
                 let res = committed.db.execute(statement, params)?;
+                *meta_guard = committed.db.session_meta();
                 if mutates {
                     committed.version = committed.version.wrapping_add(1);
                 }
@@ -186,8 +224,14 @@ impl SqlTransport for MemorySqlTransport {
     }
 
     async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<SqlQueryResult>, SqlError> {
+        let mut meta_guard = self
+            .session_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut committed = self.committed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        committed.db.apply_session_meta(*meta_guard);
         let res = committed.db.execute_batch(statements)?;
+        *meta_guard = committed.db.session_meta();
         committed.version = committed.version.wrapping_add(1);
         Ok(res)
     }
@@ -208,6 +252,7 @@ impl SqlTransport for MemorySqlTransport {
         Some(Arc::new(Self {
             committed: Arc::clone(&self.committed),
             session_tx: Mutex::new(None),
+            session_meta: Mutex::new(engine::SessionMeta::default()),
             interactive_transactions: self.interactive_transactions,
         }))
     }

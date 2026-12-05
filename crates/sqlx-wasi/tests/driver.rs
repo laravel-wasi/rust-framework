@@ -694,3 +694,231 @@ async fn batch_only_nested_commit_remains_reversible_by_outer_rollback() {
         .collect();
     assert_eq!(names, vec!["outer_ok", "inner_ok"]);
 }
+
+#[tokio::test]
+async fn temp_schema_rejection_cte_isolation_and_returning_atomicity() {
+    let shared = Arc::new(MemorySqlTransport::new());
+    let opts = WasiConnectOptions::from_transport("schema-returning-test", shared);
+    let mut conn1 = opts.connect().await.unwrap();
+    let mut conn2 = opts.connect().await.unwrap();
+
+    conn1
+        .execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        .await
+        .unwrap();
+    conn1
+        .execute("CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT NOT NULL)")
+        .await
+        .unwrap();
+    query("INSERT INTO items (id, name) VALUES (1, 'keep')")
+        .execute(&mut conn1)
+        .await
+        .unwrap();
+
+    // DROP TABLE IF EXISTS temp.items must be rejected and leave main.items intact.
+    let temp_err = conn1.execute("DROP TABLE IF EXISTS temp.items").await.unwrap_err();
+    assert!(temp_err.to_string().contains("unknown database"));
+    let remaining: i64 = query("SELECT COUNT(*) AS n FROM main.items")
+        .fetch_one(&mut conn1)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+    assert_eq!(remaining, 1);
+
+    // CTE must not shadow schema-qualified main.items.
+    let main_name: String = query("WITH items AS (SELECT 99 AS id, 'shadow' AS name) SELECT name FROM main.items")
+        .fetch_one(&mut conn1)
+        .await
+        .unwrap()
+        .try_get("name")
+        .unwrap();
+    assert_eq!(main_name, "keep");
+
+    // Failed INSERT / UPDATE / DELETE RETURNING inside a tx must not publish partial changes on commit.
+    let mut tx = conn1.begin().await.unwrap();
+    assert!(
+        query("INSERT INTO items (id, name) VALUES (2, 'bad') RETURNING missing_col")
+            .fetch_all(&mut *tx)
+            .await
+            .is_err()
+    );
+    assert!(
+        query("UPDATE items SET name = 'corrupted' WHERE id = 1 RETURNING missing_col")
+            .fetch_all(&mut *tx)
+            .await
+            .is_err()
+    );
+    assert!(
+        query("DELETE FROM items WHERE id = 1 RETURNING missing_col")
+            .fetch_all(&mut *tx)
+            .await
+            .is_err()
+    );
+    // Disjoint outside write bumps committed version before tx commits.
+    query("INSERT INTO audit (note) VALUES ('outside')")
+        .execute(&mut conn2)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let rows: Vec<(i64, String)> = query("SELECT id, name FROM items ORDER BY id")
+        .fetch_all(&mut conn2)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.try_get("id").unwrap(), r.try_get("name").unwrap()))
+        .collect();
+    assert_eq!(rows, vec![(1, "keep".to_owned())]);
+}
+
+#[tokio::test]
+async fn write_skew_index_drop_conflict_readonly_meta_and_float_bits() {
+    let shared = Arc::new(MemorySqlTransport::new());
+    let opts = WasiConnectOptions::from_transport("merge-integrity-test", shared);
+    let mut conn_a = opts.connect().await.unwrap();
+    let mut conn_b = opts.connect().await.unwrap();
+
+    // 1. Write skew prevention across two tables.
+    conn_a
+        .execute("CREATE TABLE primary_shift (id INTEGER PRIMARY KEY, active INTEGER NOT NULL)")
+        .await
+        .unwrap();
+    conn_a
+        .execute("CREATE TABLE backup_shift (id INTEGER PRIMARY KEY, active INTEGER NOT NULL)")
+        .await
+        .unwrap();
+    query("INSERT INTO primary_shift (id, active) VALUES (1, 1)")
+        .execute(&mut conn_a)
+        .await
+        .unwrap();
+    query("INSERT INTO backup_shift (id, active) VALUES (1, 1)")
+        .execute(&mut conn_a)
+        .await
+        .unwrap();
+
+    let mut tx_a = conn_a.begin().await.unwrap();
+    let mut tx_b = conn_b.begin().await.unwrap();
+    query("UPDATE primary_shift SET active = 0 WHERE EXISTS (SELECT 1 FROM backup_shift WHERE active = 1)")
+        .execute(&mut *tx_a)
+        .await
+        .unwrap();
+    query("UPDATE backup_shift SET active = 0 WHERE EXISTS (SELECT 1 FROM primary_shift WHERE active = 1)")
+        .execute(&mut *tx_b)
+        .await
+        .unwrap();
+    tx_a.commit().await.unwrap();
+    let skew_err = tx_b.commit().await.unwrap_err();
+    assert!(
+        skew_err.to_string().contains("conflict"),
+        "expected write skew conflict, got: {skew_err}"
+    );
+    let active_total: i64 = query(
+        "SELECT (SELECT active FROM primary_shift WHERE id = 1) + (SELECT active FROM backup_shift WHERE id = 1) AS n",
+    )
+    .fetch_one(&mut conn_a)
+    .await
+    .unwrap()
+    .try_get("n")
+    .unwrap();
+    assert_eq!(active_total, 1);
+
+    // 2. Table drop vs concurrent non-unique CREATE INDEX conflicts (no orphaned index).
+    conn_a
+        .execute("CREATE TABLE widgets (id INTEGER PRIMARY KEY, code TEXT NOT NULL)")
+        .await
+        .unwrap();
+    let mut drop_tx = conn_a.begin().await.unwrap();
+    query("DROP TABLE widgets").execute(&mut *drop_tx).await.unwrap();
+    conn_b
+        .execute("CREATE INDEX widgets_code ON widgets(code)")
+        .await
+        .unwrap();
+    let idx_conflict = drop_tx.commit().await.unwrap_err();
+    assert!(
+        idx_conflict.to_string().contains("conflict"),
+        "expected drop/index conflict, got: {idx_conflict}"
+    );
+
+    // 3. Read-only commit does not reset another session's last_insert_rowid().
+    conn_a
+        .execute("CREATE TABLE seq_log (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT NOT NULL)")
+        .await
+        .unwrap();
+    query("INSERT INTO seq_log (v) VALUES ('one')")
+        .execute(&mut conn_b)
+        .await
+        .unwrap();
+    let ro_tx = conn_a.begin().await.unwrap();
+    query("INSERT INTO seq_log (v) VALUES ('two')")
+        .execute(&mut conn_b)
+        .await
+        .unwrap();
+    ro_tx.commit().await.unwrap();
+    let last_id: i64 = query("SELECT last_insert_rowid() AS id")
+        .fetch_one(&mut conn_b)
+        .await
+        .unwrap()
+        .try_get("id")
+        .unwrap();
+    assert_eq!(last_id, 2);
+
+    // 4. Bit-exact float snapshot comparison: NaN causes no false conflict; -0.0 update is preserved.
+    conn_a
+        .execute("CREATE TABLE measurements (id INTEGER PRIMARY KEY, val REAL)")
+        .await
+        .unwrap();
+    conn_a
+        .execute("CREATE TABLE zeros (id INTEGER PRIMARY KEY, val REAL)")
+        .await
+        .unwrap();
+    conn_a
+        .execute("CREATE TABLE side_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT)")
+        .await
+        .unwrap();
+    query("INSERT INTO measurements (id, val) VALUES (1, ?)")
+        .bind(f64::NAN)
+        .execute(&mut conn_a)
+        .await
+        .unwrap();
+    query("INSERT INTO zeros (id, val) VALUES (1, ?)")
+        .bind(0.0_f64)
+        .execute(&mut conn_a)
+        .await
+        .unwrap();
+
+    // Unchanged NaN + disjoint outside write must NOT conflict on read-only commit.
+    let mut ro = conn_a.begin().await.unwrap();
+    let _: i64 = query("SELECT COUNT(*) AS n FROM measurements")
+        .fetch_one(&mut *ro)
+        .await
+        .unwrap()
+        .try_get("n")
+        .unwrap();
+    query("INSERT INTO side_audit (tag) VALUES ('nan_check')")
+        .execute(&mut conn_b)
+        .await
+        .unwrap();
+    ro.commit().await.unwrap();
+
+    // Changing 0.0 -> -0.0 + disjoint outside write must preserve the negative zero bit pattern.
+    let mut ztx = conn_a.begin().await.unwrap();
+    query("UPDATE zeros SET val = ? WHERE id = 1")
+        .bind(-0.0_f64)
+        .execute(&mut *ztx)
+        .await
+        .unwrap();
+    query("INSERT INTO side_audit (tag) VALUES ('zero_check')")
+        .execute(&mut conn_b)
+        .await
+        .unwrap();
+    ztx.commit().await.unwrap();
+
+    let stored_zero: f64 = query("SELECT val FROM zeros WHERE id = 1")
+        .fetch_one(&mut conn_b)
+        .await
+        .unwrap()
+        .try_get("val")
+        .unwrap();
+    assert_eq!(stored_zero.to_bits(), (-0.0_f64).to_bits());
+}

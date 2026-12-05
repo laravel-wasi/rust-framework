@@ -5,6 +5,7 @@
     clippy::needless_pass_by_value
 )]
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -91,15 +92,89 @@ pub(super) fn classify_tx_control(sql: &str) -> Result<TxControl, SqlError> {
     }
 }
 
-fn parse_table_ref(p: &mut Parser<'_>) -> Result<String, SqlError> {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SessionMeta {
+    pub(super) last_insert_rowid: i64,
+    pub(super) last_changes: u64,
+    pub(super) foreign_keys: bool,
+}
+
+impl Default for SessionMeta {
+    fn default() -> Self {
+        Self {
+            last_insert_rowid: 0,
+            last_changes: 0,
+            foreign_keys: true,
+        }
+    }
+}
+
+struct TableRef {
+    schema: Option<String>,
+    name: String,
+}
+
+fn parse_table_ref(p: &mut Parser<'_>) -> Result<TableRef, SqlError> {
     let first = p.expect_ident()?;
     if p.eat_punct(".") {
-        if !first.eq_ignore_ascii_case("main") && !first.eq_ignore_ascii_case("temp") {
+        if !first.eq_ignore_ascii_case("main") {
             return Err(SqlError::Query(format!("unknown database {first}")));
         }
-        p.expect_ident()
+        let name = p.expect_ident()?;
+        Ok(TableRef {
+            schema: Some(first.to_ascii_lowercase()),
+            name,
+        })
     } else {
-        Ok(first)
+        Ok(TableRef {
+            schema: None,
+            name: first,
+        })
+    }
+}
+
+fn sql_value_bits_eq(a: &SqlValue, b: &SqlValue) -> bool {
+    match (a, b) {
+        (SqlValue::Null, SqlValue::Null) => true,
+        (SqlValue::Integer(x), SqlValue::Integer(y)) => x == y,
+        (SqlValue::Real(x), SqlValue::Real(y)) => x.to_bits() == y.to_bits(),
+        (SqlValue::Text(x), SqlValue::Text(y)) => x == y,
+        (SqlValue::Blob(x), SqlValue::Blob(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn col_def_bits_eq(a: &ColumnDef, b: &ColumnDef) -> bool {
+    a.name == b.name
+        && a.col_type == b.col_type
+        && a.not_null == b.not_null
+        && a.primary_key == b.primary_key
+        && a.unique == b.unique
+        && a.autoincrement == b.autoincrement
+        && match (&a.default, &b.default) {
+            (Some(x), Some(y)) => sql_value_bits_eq(x, y),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+fn table_bits_eq(a: Option<&Table>, b: Option<&Table>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.name == y.name
+                && x.sql == y.sql
+                && x.unique_constraints == y.unique_constraints
+                && x.primary_key_cols == y.primary_key_cols
+                && x.next_rowid == y.next_rowid
+                && x.columns.len() == y.columns.len()
+                && x.columns.iter().zip(&y.columns).all(|(c1, c2)| col_def_bits_eq(c1, c2))
+                && x.rows.len() == y.rows.len()
+                && x.rows.iter().zip(&y.rows).all(|((r1, v1), (r2, v2))| {
+                    r1 == r2 && v1.len() == v2.len() && v1.iter().zip(v2).all(|(a, b)| sql_value_bits_eq(a, b))
+                })
+        }
+        _ => false,
     }
 }
 
@@ -156,6 +231,8 @@ struct Snapshot {
 #[derive(Clone, Debug)]
 pub(super) struct Database {
     data: Snapshot,
+    cte_tables: BTreeMap<String, Table>,
+    read_tables: RefCell<BTreeSet<String>>,
     tx_snapshot: Option<Snapshot>,
     savepoints: Vec<(String, Snapshot)>,
     last_insert_rowid: i64,
@@ -167,12 +244,48 @@ impl Database {
     pub(super) fn new() -> Self {
         Self {
             data: Snapshot::default(),
+            cte_tables: BTreeMap::new(),
+            read_tables: RefCell::new(BTreeSet::new()),
             tx_snapshot: None,
             savepoints: Vec::new(),
             last_insert_rowid: 0,
             last_changes: 0,
             foreign_keys: true,
         }
+    }
+
+    pub(super) fn session_meta(&self) -> SessionMeta {
+        SessionMeta {
+            last_insert_rowid: self.last_insert_rowid,
+            last_changes: self.last_changes,
+            foreign_keys: self.foreign_keys,
+        }
+    }
+
+    pub(super) fn apply_session_meta(&mut self, meta: SessionMeta) {
+        self.last_insert_rowid = meta.last_insert_rowid;
+        self.last_changes = meta.last_changes;
+        self.foreign_keys = meta.foreign_keys;
+    }
+
+    pub(super) fn clear_read_tables(&mut self) {
+        self.read_tables.get_mut().clear();
+    }
+
+    pub(super) fn has_changes_from(&self, base: &Self) -> bool {
+        if self.data.tables.len() != base.data.tables.len() || self.data.indexes.len() != base.data.indexes.len() {
+            return true;
+        }
+        for (k, v) in &self.data.tables {
+            if !table_bits_eq(Some(v), base.data.tables.get(k)) {
+                return true;
+            }
+        }
+        self.data.indexes != base.data.indexes
+    }
+
+    pub(super) fn take_snapshot_from(&mut self, working: Self) {
+        self.data = working.data;
     }
 
     pub(super) fn execute_batch(&mut self, statements: &[SqlStatement]) -> Result<Vec<SqlQueryResult>, SqlError> {
@@ -194,26 +307,31 @@ impl Database {
         !self.savepoints.is_empty()
     }
 
-    pub(super) fn merge_from_session(&mut self, base: &Self, working: Self) -> Result<(), SqlError> {
+    pub(super) fn merge_from_session(&mut self, base: &Self, working: Self) -> Result<bool, SqlError> {
         let mut all_tables: BTreeSet<String> = BTreeSet::new();
         all_tables.extend(base.data.tables.keys().cloned());
         all_tables.extend(working.data.tables.keys().cloned());
         all_tables.extend(self.data.tables.keys().cloned());
 
+        let mut tx_changed_tables: BTreeSet<String> = BTreeSet::new();
+        let mut outside_changed_tables: BTreeSet<String> = BTreeSet::new();
         let mut tx_table_changes: Vec<(String, Option<Table>)> = Vec::new();
         for key in all_tables {
             let base_t = base.data.tables.get(&key);
             let work_t = working.data.tables.get(&key);
             let comm_t = self.data.tables.get(&key);
-            let tx_changed = base_t != work_t;
-            let outside_changed = base_t != comm_t;
+            let tx_changed = !table_bits_eq(base_t, work_t);
+            let outside_changed = !table_bits_eq(base_t, comm_t);
             if tx_changed && outside_changed {
                 return Err(SqlError::Query(format!(
                     "database table is locked: write conflict on table `{key}` modified by concurrent outside transaction"
                 )));
             }
             if tx_changed {
+                tx_changed_tables.insert(key.clone());
                 tx_table_changes.push((key, work_t.cloned()));
+            } else if outside_changed {
+                outside_changed_tables.insert(key);
             }
         }
 
@@ -234,35 +352,83 @@ impl Database {
                     "database table is locked: write conflict on index `{key}` modified by concurrent outside transaction"
                 )));
             }
+            // Cross-object schema dependency: index changes touch their owning table.
             if tx_changed {
+                for owner in [base_i.map(|i| &i.table), work_i.map(|i| &i.table)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if outside_changed_tables.contains(owner) {
+                        return Err(SqlError::Query(format!(
+                            "database table is locked: write conflict between index `{key}` and concurrent modification to table `{owner}`"
+                        )));
+                    }
+                }
                 tx_index_changes.push((key, work_i.cloned()));
+            } else if outside_changed {
+                for owner in [base_i.map(|i| &i.table), comm_i.map(|i| &i.table)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if tx_changed_tables.contains(owner) {
+                        return Err(SqlError::Query(format!(
+                            "database table is locked: write conflict between table `{owner}` and concurrent index `{key}`"
+                        )));
+                    }
+                }
             }
         }
 
+        if tx_table_changes.is_empty() && tx_index_changes.is_empty() {
+            return Ok(false);
+        }
+
+        // SSI read-set check: if this writing transaction read any table that an outside
+        // writer modified since the snapshot, reject the commit to prevent write skew.
+        for read_table in working.read_tables.borrow().iter() {
+            if outside_changed_tables.contains(read_table) {
+                return Err(SqlError::Query(format!(
+                    "database table is locked: write conflict on read dependency `{read_table}` modified by concurrent outside transaction"
+                )));
+            }
+        }
+
+        // Validate resulting catalog integrity before mutating committed state:
+        // every surviving index must reference an existing table.
+        let mut next_tables = self.data.tables.clone();
         for (key, maybe_table) in tx_table_changes {
             match maybe_table {
                 Some(t) => {
-                    self.data.tables.insert(key, t);
+                    next_tables.insert(key, t);
                 }
                 None => {
-                    self.data.tables.remove(&key);
+                    next_tables.remove(&key);
                 }
             }
         }
+        let mut next_indexes = self.data.indexes.clone();
         for (key, maybe_index) in tx_index_changes {
             match maybe_index {
                 Some(i) => {
-                    self.data.indexes.insert(key, i);
+                    next_indexes.insert(key, i);
                 }
                 None => {
-                    self.data.indexes.remove(&key);
+                    next_indexes.remove(&key);
                 }
             }
         }
-        self.last_insert_rowid = working.last_insert_rowid;
-        self.last_changes = working.last_changes;
-        self.foreign_keys = working.foreign_keys;
-        Ok(())
+        for (idx_key, idx) in &next_indexes {
+            if !next_tables.contains_key(&idx.table) {
+                return Err(SqlError::Query(format!(
+                    "database table is locked: index `{idx_key}` references missing table `{}`",
+                    idx.table
+                )));
+            }
+        }
+
+        self.data.tables = next_tables;
+        self.data.indexes = next_indexes;
+        Ok(true)
     }
 
     pub(super) fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<SqlQueryResult, SqlError> {
@@ -496,10 +662,10 @@ impl Database {
         let kind = p.expect_ident()?.to_ascii_uppercase();
         if kind == "INDEX" {
             let if_not_exists = eat_if_not_exists(p);
-            let idx_name = parse_table_ref(p)?;
+            let idx_name = parse_table_ref(p)?.name;
             let idx_key = idx_name.to_ascii_lowercase();
             p.expect_keyword("ON")?;
-            let table_name = parse_table_ref(p)?.to_ascii_lowercase();
+            let table_name = parse_table_ref(p)?.name.to_ascii_lowercase();
             p.expect_punct("(")?;
             let mut cols = Vec::new();
             while !p.eat_punct(")") {
@@ -544,7 +710,7 @@ impl Database {
         }
 
         let if_not_exists = eat_if_not_exists(p);
-        let table_name = parse_table_ref(p)?;
+        let table_name = parse_table_ref(p)?.name;
         let table_key = table_name.to_ascii_lowercase();
         if self.data.tables.contains_key(&table_key) {
             if if_not_exists {
@@ -632,7 +798,7 @@ impl Database {
         } else {
             false
         };
-        let name = parse_table_ref(p)?;
+        let name = parse_table_ref(p)?.name;
         let key = name.to_ascii_lowercase();
         if kind == "TABLE" {
             if self.data.tables.remove(&key).is_none() && !if_exists {
@@ -648,7 +814,7 @@ impl Database {
     fn exec_alter(&mut self, p: &mut Parser<'_>) -> Result<SqlQueryResult, SqlError> {
         p.next(); // ALTER
         p.expect_keyword("TABLE")?;
-        let table_name = parse_table_ref(p)?;
+        let table_name = parse_table_ref(p)?.name;
         let key = table_name.to_ascii_lowercase();
         let action = p.expect_ident()?.to_ascii_uppercase();
         match action.as_str() {
@@ -768,7 +934,7 @@ impl Database {
             }
         }
         p.expect_keyword("INTO")?;
-        let table_name = parse_table_ref(p)?;
+        let table_name = parse_table_ref(p)?.name;
         let table_key = table_name.to_ascii_lowercase();
 
         let target_cols = if p.peek_punct("(") {
@@ -1008,14 +1174,23 @@ impl Database {
         }
 
         let col_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
-        self.last_insert_rowid = last_rowid;
-        self.last_changes = rows_affected;
 
         let (columns, rows) = if let Some(items) = returning {
-            project_returning(self, &table_name, &col_names, &inserted_rows, &items)?
+            match project_returning(self, &table_name, &col_names, &inserted_rows, &items) {
+                Ok(res) => res,
+                Err(err) => {
+                    if let Some(table) = self.data.tables.get_mut(&table_key) {
+                        rollback_insert(table, saved_next_rowid, undo_ops);
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             (Vec::new(), Vec::new())
         };
+
+        self.last_insert_rowid = last_rowid;
+        self.last_changes = rows_affected;
 
         Ok(SqlQueryResult {
             columns,
@@ -1027,7 +1202,7 @@ impl Database {
 
     fn exec_update(&mut self, p: &mut Parser<'_>) -> Result<SqlQueryResult, SqlError> {
         p.expect_keyword("UPDATE")?;
-        let table_name = parse_table_ref(p)?;
+        let table_name = parse_table_ref(p)?.name;
         let table_key = table_name.to_ascii_lowercase();
         let alias = if p.eat_keyword("AS") {
             Some(p.expect_ident()?)
@@ -1142,14 +1317,14 @@ impl Database {
             }
         }
 
-        self.data.tables.insert(table_key, working);
-        self.last_changes = rows_affected;
-
         let (columns, rows) = if let Some(items) = returning {
             project_returning(self, &table_name, &col_names, &returned_rows, &items)?
         } else {
             (Vec::new(), Vec::new())
         };
+
+        self.data.tables.insert(table_key, working);
+        self.last_changes = rows_affected;
 
         Ok(SqlQueryResult {
             columns,
@@ -1162,7 +1337,7 @@ impl Database {
     fn exec_delete(&mut self, p: &mut Parser<'_>) -> Result<SqlQueryResult, SqlError> {
         p.expect_keyword("DELETE")?;
         p.expect_keyword("FROM")?;
-        let table_name = parse_table_ref(p)?;
+        let table_name = parse_table_ref(p)?.name;
         let table_key = table_name.to_ascii_lowercase();
         let alias = if p.eat_keyword("AS") {
             Some(p.expect_ident()?)
@@ -1219,14 +1394,14 @@ impl Database {
         }
 
         let rows_affected = deleted.len() as u64;
-        self.data.tables.get_mut(&table_key).expect("table verified above").rows = keep;
-        self.last_changes = rows_affected;
-
         let (columns, rows) = if let Some(items) = returning {
             project_returning(self, &table_name, &col_names, &deleted, &items)?
         } else {
             (Vec::new(), Vec::new())
         };
+
+        self.data.tables.get_mut(&table_key).expect("table verified above").rows = keep;
+        self.last_changes = rows_affected;
 
         Ok(SqlQueryResult {
             columns,
@@ -1285,7 +1460,7 @@ impl Database {
                     .map(|(i, r)| ((i + 1) as i64, r.values))
                     .collect();
                 let next_rowid = 1;
-                temp_db.data.tables.insert(
+                temp_db.cte_tables.insert(
                     cte_name.to_ascii_lowercase(),
                     Table {
                         name: cte_name,
@@ -1301,7 +1476,9 @@ impl Database {
                     break;
                 }
             }
-            return temp_db.exec_select_stmt(p);
+            let res = temp_db.exec_select_stmt(p);
+            self.read_tables.borrow_mut().extend(temp_db.read_tables.into_inner());
+            return res;
         }
 
         let mut left = self.exec_select_core(p)?;
@@ -1646,7 +1823,8 @@ impl Database {
             return Ok((alias, sub.columns, rows));
         }
 
-        let table_name = parse_table_ref(p)?;
+        let table_ref = parse_table_ref(p)?;
+        let table_name = table_ref.name;
         let table_key = table_name.to_ascii_lowercase();
         let alias = if p.eat_keyword("AS") {
             p.expect_ident()?
@@ -1655,6 +1833,15 @@ impl Database {
         } else {
             table_name.clone()
         };
+
+        // Unqualified names resolve CTEs first; schema-qualified names (`main.t`) never match CTEs.
+        if table_ref.schema.is_none()
+            && let Some(cte) = self.cte_tables.get(&table_key)
+        {
+            let cols: Vec<String> = cte.columns.iter().map(|c| c.name.clone()).collect();
+            let rows = cte.rows.iter().map(|(rid, vals)| (Some(*rid), vals.clone())).collect();
+            return Ok((alias, cols, rows));
+        }
 
         if table_key == "sqlite_master" || table_key == "sqlite_schema" {
             let cols = vec![
@@ -1697,6 +1884,7 @@ impl Database {
             .tables
             .get(&table_key)
             .ok_or_else(|| SqlError::Query(format!("no such table: {table_name}")))?;
+        self.read_tables.borrow_mut().insert(table_key);
         let cols: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
         let rows: Vec<(Option<i64>, Vec<SqlValue>)> = table
             .rows
