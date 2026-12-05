@@ -192,6 +192,7 @@ pub(super) fn encode(fields: &[(String, String)]) -> String {
     encoded.finish()
 }
 
+#[cfg(not(target_os = "wasi"))]
 async fn open(path: &Path) -> Result<(tokio::fs::File, u64), Error> {
     let file = tokio::fs::File::open(path)
         .await
@@ -201,9 +202,28 @@ async fn open(path: &Path) -> Result<(tokio::fs::File, u64), Error> {
     Ok((file, length))
 }
 
+#[cfg(target_os = "wasi")]
+#[expect(clippy::unused_async, reason = "matches the non-WASI signature")]
+async fn open(path: &Path) -> Result<(Bytes, u64), Error> {
+    let bytes = std::fs::read(path)
+        .map(Bytes::from)
+        .map_err(|error| unreadable(path, error))?;
+    let length = bytes.len() as u64;
+    Ok((bytes, length))
+}
+
+#[cfg(not(target_os = "wasi"))]
 pub(super) async fn read(path: &Path) -> Result<Bytes, Error> {
     tokio::fs::read(path)
         .await
+        .map(Bytes::from)
+        .map_err(|error| unreadable(path, error))
+}
+
+#[cfg(target_os = "wasi")]
+#[expect(clippy::unused_async, reason = "matches the non-WASI signature")]
+pub(super) async fn read(path: &Path) -> Result<Bytes, Error> {
+    std::fs::read(path)
         .map(Bytes::from)
         .map_err(|error| unreadable(path, error))
 }
