@@ -429,6 +429,63 @@ impl<'a> IntoFuture for Change<'a> {
 /// are rejected before executing while foreign key enforcement is active so `ON DELETE` actions
 /// cannot silently fire.
 #[cfg(feature = "database-wasi")]
+async fn find_referencing_table(
+    connection: &AnyConnection,
+    table: &TableName,
+    dropped_columns: Option<&[String]>,
+    location: &'static Location<'static>,
+) -> Result<Option<String>> {
+    let schema = table.schema.as_deref().unwrap_or("main");
+    let escaped_schema = schema.replace('"', "\"\"");
+    let tables = connection
+        .query(sqlx::AssertSqlSafe(format!(
+            "select name from \"{escaped_schema}\".sqlite_master where type = 'table'"
+        )))
+        .use_write_connection()
+        .at(location)
+        .select()
+        .await?;
+    for row in tables {
+        let other: String = row.try_get("name")?;
+        if other.eq_ignore_ascii_case(&table.name)
+            || other
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sqlite_"))
+        {
+            continue;
+        }
+        let escaped_other = other.replace('"', "\"\"");
+        let pragma = format!("pragma \"{escaped_schema}\".foreign_key_list(\"{escaped_other}\")");
+        let fks = connection
+            .query(sqlx::AssertSqlSafe(pragma))
+            .use_write_connection()
+            .at(location)
+            .select()
+            .await?;
+        for fk in fks {
+            let parent: String = fk.try_get("table")?;
+            if !parent.eq_ignore_ascii_case(&table.name) {
+                continue;
+            }
+            match dropped_columns {
+                None => return Ok(Some(other)),
+                Some(cols) => {
+                    let target: Option<String> = fk.try_get("to")?;
+                    if target
+                        .as_deref()
+                        .is_none_or(|col| cols.iter().any(|dropped| dropped.eq_ignore_ascii_case(col)))
+                    {
+                        return Ok(Some(other));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "database-wasi")]
 async fn run_batch_only_wasi_schema(
     connection: &AnyConnection,
     operation: &Operation,
@@ -447,52 +504,37 @@ async fn run_batch_only_wasi_schema(
     if fk_enabled {
         match operation {
             Operation::Drop { table, .. } => {
-                let schema = table.schema.as_deref().unwrap_or("main");
-                let escaped_schema = schema.replace('"', "\"\"");
-                let tables = connection
-                    .query(sqlx::AssertSqlSafe(format!(
-                        "select name from \"{escaped_schema}\".sqlite_master where type = 'table'"
-                    )))
-                    .use_write_connection()
-                    .at(location)
-                    .select()
-                    .await?;
-                for row in tables {
-                    let other: String = row.try_get("name")?;
-                    if other.eq_ignore_ascii_case(&table.name)
-                        || (other.len() >= 7 && other[..7].eq_ignore_ascii_case("sqlite_"))
-                    {
-                        continue;
-                    }
-                    let escaped_other = other.replace('"', "\"\"");
-                    let pragma = format!("pragma \"{escaped_schema}\".foreign_key_list(\"{escaped_other}\")");
-                    let fks = connection
-                        .query(sqlx::AssertSqlSafe(pragma))
-                        .use_write_connection()
-                        .at(location)
-                        .select()
-                        .await?;
-                    for fk in fks {
-                        let parent: String = fk.try_get("table")?;
-                        if parent.eq_ignore_ascii_case(&table.name) {
-                            return Err(crate::error::fail(format!(
-                                "cannot drop table `{}` on a batch-only SQLite transport while `{other}` \
-                                 references it with foreign key checks enabled",
-                                table.name
-                            )));
-                        }
-                    }
+                if let Some(other) = find_referencing_table(connection, table, None, location).await? {
+                    return Err(crate::error::fail(format!(
+                        "cannot drop table `{}` on a batch-only SQLite transport while `{other}` \
+                         references it with foreign key checks enabled",
+                        table.name
+                    )));
                 }
             }
-            Operation::Alter(_)
-                if steps
-                    .iter()
-                    .any(|step| matches!(step, Step::Sqlite(sqlite::Task::Rebuild(_)))) =>
-            {
-                return Err(crate::error::fail(
-                    "table-rebuilding ALTER TABLE is not supported on batch-only SQLite transports \
-                     while foreign key checks are enabled",
-                ));
+            Operation::Alter(_) => {
+                for step in &steps {
+                    match step {
+                        Step::Sqlite(sqlite::Task::Rebuild(_)) => {
+                            return Err(crate::error::fail(
+                                "table-rebuilding ALTER TABLE is not supported on batch-only SQLite transports \
+                                 while foreign key checks are enabled",
+                            ));
+                        }
+                        Step::Sqlite(sqlite::Task::DropColumns { table, columns }) => {
+                            if let Some(other) =
+                                find_referencing_table(connection, table, Some(columns), location).await?
+                            {
+                                return Err(crate::error::fail(format!(
+                                    "cannot drop referenced column(s) on `{}` on a batch-only SQLite transport \
+                                     while `{other}` references them with foreign key checks enabled",
+                                    table.name
+                                )));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
