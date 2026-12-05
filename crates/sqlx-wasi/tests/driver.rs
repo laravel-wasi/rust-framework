@@ -1003,4 +1003,45 @@ async fn write_skew_index_drop_conflict_readonly_meta_and_float_bits() {
     .map(|r| r.try_get::<i64, _>("rid").unwrap())
     .collect();
     assert_eq!(mixed_rids, vec![60, 80, 80]);
+
+    // 7. PRAGMA foreign_keys = OFF is a no-op inside active transactions and standalone savepoints.
+    let fk_before: i64 = query("PRAGMA foreign_keys")
+        .fetch_one(&mut fresh)
+        .await
+        .unwrap()
+        .try_get("foreign_keys")
+        .unwrap();
+    assert_eq!(fk_before, 1);
+
+    fresh.execute("BEGIN").await.unwrap();
+    fresh.execute("PRAGMA foreign_keys = OFF").await.unwrap();
+    fresh.execute("ROLLBACK").await.unwrap();
+    let fk_after_tx: i64 = query("PRAGMA foreign_keys")
+        .fetch_one(&mut fresh)
+        .await
+        .unwrap()
+        .try_get("foreign_keys")
+        .unwrap();
+    assert_eq!(fk_after_tx, 1);
+
+    fresh.execute("SAVEPOINT sp_fk").await.unwrap();
+    fresh.execute("PRAGMA foreign_keys = OFF").await.unwrap();
+    fresh.execute("RELEASE sp_fk").await.unwrap();
+    let fk_after_sp: i64 = query("PRAGMA foreign_keys")
+        .fetch_one(&mut fresh)
+        .await
+        .unwrap()
+        .try_get("foreign_keys")
+        .unwrap();
+    assert_eq!(fk_after_sp, 1);
+
+    // Outside a transaction, PRAGMA foreign_keys = OFF takes effect normally.
+    fresh.execute("PRAGMA foreign_keys = OFF").await.unwrap();
+    let fk_off: i64 = query("PRAGMA foreign_keys")
+        .fetch_one(&mut fresh)
+        .await
+        .unwrap()
+        .try_get("foreign_keys")
+        .unwrap();
+    assert_eq!(fk_off, 0);
 }

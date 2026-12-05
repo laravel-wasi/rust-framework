@@ -642,7 +642,10 @@ impl Database {
         // PRAGMA key = value or PRAGMA key
         if name == "foreign_keys" {
             if p.eat_punct("=") {
-                if let Some(tok) = p.next() {
+                if let Some(tok) = p.next()
+                    && self.tx_snapshot.is_none()
+                    && self.savepoints.is_empty()
+                {
                     self.foreign_keys = match tok {
                         Token::Ident(s) | Token::StringLit(s) => {
                             matches!(s.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1")
