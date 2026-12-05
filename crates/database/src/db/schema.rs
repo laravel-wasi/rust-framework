@@ -550,9 +550,15 @@ async fn run_batch_only_wasi_schema(
                 }
             }
             Operation::Alter(_) => {
-                let only_drop_columns = steps
-                    .iter()
-                    .all(|step| matches!(step, Step::Sqlite(sqlite::Task::DropColumns { .. })));
+                let allow_ordered_self_drop = steps.iter().all(|step| {
+                    matches!(
+                        step,
+                        Step::Sqlite(sqlite::Task::DropColumns { .. } | sqlite::Task::RenameIndex { .. })
+                    ) || matches!(
+                        step,
+                        Step::Sql(sql) if sql.starts_with("create ") || sql.starts_with("drop index ")
+                    )
+                });
                 for step in &steps {
                     match step {
                         Step::Sqlite(sqlite::Task::Rebuild(_)) => {
@@ -562,9 +568,14 @@ async fn run_batch_only_wasi_schema(
                             ));
                         }
                         Step::Sqlite(sqlite::Task::DropColumns { table, columns }) => {
-                            if let Some(other) =
-                                find_referencing_table(connection, table, Some(columns), only_drop_columns, location)
-                                    .await?
+                            if let Some(other) = find_referencing_table(
+                                connection,
+                                table,
+                                Some(columns),
+                                allow_ordered_self_drop,
+                                location,
+                            )
+                            .await?
                             {
                                 return Err(crate::error::fail(format!(
                                     "cannot drop referenced column(s) on `{}` on a batch-only SQLite transport \

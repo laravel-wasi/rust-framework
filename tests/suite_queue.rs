@@ -2,10 +2,12 @@
 
 mod support;
 
+#[cfg(not(target_arch = "wasm32"))]
 mod event_fakes;
 #[cfg(feature = "database-sqlite")]
 mod event_transactions;
 mod events;
+#[cfg(not(target_arch = "wasm32"))]
 mod mail;
 mod notifications;
 mod processes;

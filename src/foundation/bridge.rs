@@ -1,8 +1,9 @@
-//! The console bridge of laravel-wasi: `POST /__laravel/console` runs one of the application's
-//! commands inside the guest, for a caller that signed the request. A guest has no command line, so
-//! this is how `migrate` and `db:seed` reach it.
+//! Reserved internal routes of laravel-wasi:
+//! - `POST /__laravel/console` runs one of the application's commands inside the guest.
+//! - `POST /__laravel/queue/work` runs one bounded queue worker tick inside the guest.
 //!
-//! The request and its signature are specified in laravel-wasi's `docs/contracts.md`, sections 2.1 and 3.
+//! The requests and their HMAC-SHA256 signing scheme are specified in laravel-wasi's
+//! `docs/contracts.md`, sections 2.1, 2.2, and 3.
 
 use std::ffi::OsString;
 use std::time::UNIX_EPOCH;
@@ -16,12 +17,15 @@ use sha2::{Digest, Sha256};
 use crate::Application;
 use crate::config::Section;
 use crate::console::{Console, ConsoleInternals as _};
-#[cfg(feature = "database")]
 use crate::context::{Context, Internals as _};
 use crate::crypt::hmac;
+use crate::queue::TickOptions;
 
-/// Where the bridge is mounted.
+/// Where the console bridge is mounted.
 pub const CONSOLE: &str = "/__laravel/console";
+
+/// Where the queue worker tick bridge is mounted.
+pub const QUEUE_WORK: &str = "/__laravel/queue/work";
 
 const TIMESTAMP: &str = "x-laravel-wasi-timestamp";
 const NONCE: &str = "x-laravel-wasi-nonce";
@@ -42,6 +46,9 @@ pub struct Bridge {
     /// Whether commands can be run over HTTP at all.
     #[env("LARAVEL_WASI_CONSOLE", default = true)]
     pub console: bool,
+    /// Whether queue worker ticks can be run over HTTP at all.
+    #[env("LARAVEL_WASI_QUEUE_WORK", default = true)]
+    pub queue_work: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -54,9 +61,56 @@ struct Run {
     ansi: bool,
 }
 
-/// `router`, with the bridge mounted on it.
+/// `router`, with the reserved internal routes mounted on it.
 pub fn mount(application: &Application, router: axum::Router) -> axum::Router {
-    router.route(CONSOLE, axum::routing::post(console).with_state(application.clone()))
+    router
+        .route(CONSOLE, axum::routing::post(console).with_state(application.clone()))
+        .route(
+            QUEUE_WORK,
+            axum::routing::post(queue_work).with_state(application.clone()),
+        )
+}
+
+struct Verified<'a> {
+    nonce: &'a str,
+    expires_at: u64,
+    now: u64,
+}
+
+async fn verify<'a>(
+    application: &Application,
+    bridge: &Bridge,
+    method: &Method,
+    uri: &Uri,
+    headers: &'a HeaderMap,
+    body: &[u8],
+) -> Result<Verified<'a>, Response> {
+    let Some(key) = signing_key(application, bridge) else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    };
+    let Some(signed) = Signed::read(headers) else {
+        return Err(StatusCode::UNAUTHORIZED.into_response());
+    };
+    let now = laravel_rt::system_time()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let target = uri.path_and_query().map_or(uri.path(), |target| target.as_str());
+    if now.abs_diff(signed.timestamp) > WINDOW || !signed.matches(&key, method, target, body) {
+        return Err(StatusCode::UNAUTHORIZED.into_response());
+    }
+    let expires_at = signed.timestamp.saturating_add(REMEMBERED);
+    match record(application, signed.nonce, expires_at, now).await {
+        Ok(true) => Ok(Verified {
+            nonce: signed.nonce,
+            expires_at,
+            now,
+        }),
+        Ok(false) => Err(StatusCode::UNAUTHORIZED.into_response()),
+        Err(error) => {
+            tracing::error!(target: "laravel::bridge", "couldn't record the request's nonce: {error:#}");
+            Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
+        }
+    }
 }
 
 async fn console(
@@ -72,27 +126,10 @@ async fn console(
     if !bridge.console {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(key) = signing_key(&application, bridge) else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let verified = match verify(&application, bridge, &method, &uri, &headers, &body).await {
+        Ok(verified) => verified,
+        Err(response) => return response,
     };
-    let Some(signed) = Signed::read(&headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let now = laravel_rt::system_time()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let target = uri.path_and_query().map_or(uri.path(), |target| target.as_str());
-    if now.abs_diff(signed.timestamp) > WINDOW || !signed.matches(&key, &method, target, &body) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    match record(&application, signed.nonce, signed.timestamp + REMEMBERED, now).await {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::UNAUTHORIZED.into_response(),
-        Err(error) => {
-            tracing::error!(target: "laravel::bridge", "couldn't record the request's nonce: {error:#}");
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    }
 
     let Ok(run) = serde_json::from_slice::<Run>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -115,7 +152,7 @@ async fn console(
         .await;
     let (stdout, stderr) = console.into_output();
     // `migrate:fresh` and `db:wipe` drop the table the nonce was recorded in, so it is recorded again.
-    if let Err(error) = record(&application, signed.nonce, signed.timestamp + REMEMBERED, now).await {
+    if let Err(error) = record(&application, verified.nonce, verified.expires_at, verified.now).await {
         tracing::error!(target: "laravel::bridge", "couldn't record the request's nonce again: {error:#}");
     }
 
@@ -133,6 +170,59 @@ async fn console(
         frames,
     )
         .into_response()
+}
+
+async fn queue_work(
+    State(application): State<Application>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(bridge) = application.config().get::<Bridge>() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !bridge.queue_work {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Err(response) = verify(&application, bridge, &method, &uri, &headers, &body).await {
+        return response;
+    }
+
+    let options = if body.is_empty() {
+        TickOptions::default()
+    } else {
+        match serde_json::from_slice::<TickOptions>(&body) {
+            Ok(options) => options,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        }
+    };
+
+    let context = Context::new(std::sync::Arc::clone(&application.shared), None);
+    let report = context
+        .scope(async {
+            application.boot().await?;
+            crate::queue::work_tick(options).await
+        })
+        .await;
+
+    match report {
+        Ok(report) => match serde_json::to_string(&report) {
+            Ok(json) => (
+                [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                json,
+            )
+                .into_response(),
+            Err(error) => {
+                tracing::error!(target: "laravel::bridge", "couldn't serialize queue tick report: {error:#}");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        },
+        Err(error) => {
+            tracing::error!(target: "laravel::bridge", "queue work tick failed: {error:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// The key requests are signed with, when the application has one of at least 32 bytes.
@@ -213,18 +303,16 @@ async fn record(application: &Application, nonce: &str, expires_at: u64, now: u6
                 .statement()
                 .await?;
             connection
-                .query("DELETE FROM laravel_internal_nonces WHERE expires_at < $1")
-                .bind(i64::try_from(now).unwrap_or(i64::MAX))
-                .update()
+                .table("laravel_internal_nonces")
+                .filter(crate::db::col("expires_at").lt(i64::try_from(now).unwrap_or(i64::MAX)))
+                .delete()
                 .await?;
             let recorded = connection
-                .query(
-                    "INSERT INTO laravel_internal_nonces (nonce, expires_at) VALUES ($1, $2) \
-                     ON CONFLICT (nonce) DO NOTHING",
-                )
-                .bind(nonce)
-                .bind(i64::try_from(expires_at).unwrap_or(i64::MAX))
-                .update()
+                .table("laravel_internal_nonces")
+                .insert_or_ignore(crate::db::values! {
+                    nonce: nonce,
+                    expires_at: i64::try_from(expires_at).unwrap_or(i64::MAX),
+                })
                 .await?;
 
             Ok(recorded == 1)

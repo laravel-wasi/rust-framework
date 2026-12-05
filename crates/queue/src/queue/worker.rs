@@ -1,9 +1,8 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::rt::JoinHandle;
+use crate::rt::{Instant, JoinHandle};
 use serde_json::Value;
-use tokio::time::Instant;
 use tracing::Instrument;
 
 #[cfg(feature = "database")]
@@ -11,7 +10,9 @@ use super::database::{self, FailedJob};
 use super::events::{JobFailed, JobInfo, JobOutcome, JobProcessed};
 use super::job::__Registration;
 use super::payload::{ContextValues, Outcome, Payload, Place, Ran, unix_now};
-use super::{ErasedDriver, ErasedJob, Failed, HEARTBEAT, JobId, JobOptions, JobTimedOut, QueueManager, Reservation};
+use super::{
+    ErasedDriver, ErasedJob, Failed, HEARTBEAT, JobId, JobOptions, JobTimedOut, QueueManager, Reservation, ReservedJob,
+};
 use crate::context::{Context, Internals};
 use crate::errors::panic;
 use crate::foundation::telemetry::untraced;
@@ -35,9 +36,146 @@ pub(crate) struct Processed {
 
 pub(crate) type Reserved = Arc<dyn ErasedJob>;
 
+/// Default maximum number of jobs processed by one [`work_tick`](super::work_tick) call.
+pub const DEFAULT_TICK_MAX_JOBS: u64 = 10;
+
+/// Default wall-clock budget for one [`work_tick`](super::work_tick) call, in milliseconds.
+pub const DEFAULT_TICK_MAX_TIME_MS: u64 = 20_000;
+
+const fn default_tick_max_jobs() -> u64 {
+    DEFAULT_TICK_MAX_JOBS
+}
+
+const fn default_tick_max_time_ms() -> u64 {
+    DEFAULT_TICK_MAX_TIME_MS
+}
+
+/// Bounds for one tick of the queue worker (used by `POST /__laravel/queue/work` and serverless triggers).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TickOptions {
+    /// Queue connection to work; defaults to `config.queue.default`.
+    #[serde(default)]
+    pub connection: Option<String>,
+    /// Queues to poll in priority order; defaults to the connection's default queue.
+    #[serde(default)]
+    pub queues: Vec<String>,
+    /// Maximum number of jobs to process in this tick (default: 10).
+    #[serde(default = "default_tick_max_jobs")]
+    pub max_jobs: u64,
+    /// Maximum time budget for starting new jobs in this tick, in milliseconds (default: 20_000).
+    #[serde(default = "default_tick_max_time_ms")]
+    pub max_time_ms: u64,
+}
+
+impl Default for TickOptions {
+    fn default() -> Self {
+        Self {
+            connection: None,
+            queues: Vec::new(),
+            max_jobs: DEFAULT_TICK_MAX_JOBS,
+            max_time_ms: DEFAULT_TICK_MAX_TIME_MS,
+        }
+    }
+}
+
+/// Summary returned by one [`work_tick`](super::work_tick) call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TickReport {
+    /// Total jobs processed during this tick (including failed and retried jobs).
+    pub processed: u64,
+    /// Jobs that permanently failed during this tick.
+    pub failed: u64,
+    /// `true` when the tick stopped due to `max_jobs` or `max_time_ms` rather than an empty queue.
+    pub remaining_hint: bool,
+    /// Elapsed wall-clock time for the tick, in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Settlement decision for a push-delivered job (such as a Cloudflare Workers Queue message).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryAction {
+    /// Acknowledge and remove the message from the queue.
+    Ack,
+    /// Retry the message after `delay`.
+    Retry { delay: Duration },
+    /// Permanently failed (already recorded in `failed_jobs` when configured); acknowledge the message.
+    Fail,
+}
+
+/// Result of running a push-delivered job through the worker pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveryOutcome {
+    /// The worker's semantic outcome for the attempt.
+    pub outcome: JobOutcome,
+    /// What the push-delivery platform should do with the message.
+    pub action: DeliveryAction,
+}
+
+struct DeliveredJob {
+    queue: String,
+    payload: String,
+    attempts: u32,
+    action: Mutex<Option<DeliveryAction>>,
+}
+
+impl DeliveredJob {
+    fn new(queue: String, payload: String, attempts: u32) -> Self {
+        Self {
+            queue,
+            payload,
+            attempts: attempts.max(1),
+            action: Mutex::new(None),
+        }
+    }
+
+    fn record(&self, action: DeliveryAction) {
+        let mut slot = self.action.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(action);
+    }
+
+    fn take_action(&self) -> DeliveryAction {
+        let slot = self.action.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.unwrap_or(DeliveryAction::Ack)
+    }
+}
+
+impl ReservedJob for DeliveredJob {
+    fn queue(&self) -> &str {
+        &self.queue
+    }
+
+    fn payload(&self) -> &str {
+        &self.payload
+    }
+
+    fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    async fn renew(&self) -> Result<Reservation> {
+        Ok(Reservation::Held)
+    }
+
+    async fn delete(&self) -> Result<Reservation> {
+        self.record(DeliveryAction::Ack);
+        Ok(Reservation::Held)
+    }
+
+    async fn release(&self, delay: Duration) -> Result<Reservation> {
+        self.record(DeliveryAction::Retry { delay });
+        Ok(Reservation::Held)
+    }
+
+    async fn fail(&self, _error: &Error) -> Result<Failed> {
+        self.record(DeliveryAction::Fail);
+        Ok(Failed::Removed)
+    }
+}
+
 pub(crate) struct Worker {
     connection: String,
-    driver: Arc<dyn ErasedDriver>,
+    driver: Option<Arc<dyn ErasedDriver>>,
     #[cfg(feature = "database")]
     failed: Option<database::Failed>,
 }
@@ -53,14 +191,48 @@ impl Worker {
 
         Ok(Self {
             connection: connection.to_owned(),
-            driver,
+            driver: Some(driver),
+            #[cfg(feature = "database")]
+            failed,
+        })
+    }
+
+    pub(crate) fn for_delivery(manager: &QueueManager, connection: &str) -> Result<Self> {
+        #[cfg_attr(
+            not(feature = "database"),
+            expect(unused_variables, reason = "failed jobs need a database")
+        )]
+        let failed = manager.failed()?;
+
+        Ok(Self {
+            connection: connection.to_owned(),
+            driver: None,
             #[cfg(feature = "database")]
             failed,
         })
     }
 
     pub(crate) async fn reserve(&self, queues: &[String]) -> Result<Option<Reserved>> {
-        self.driver.reserve(queues).await
+        let driver = self
+            .driver
+            .as_ref()
+            .ok_or_else(|| crate::error::fail("this worker only processes push-delivered jobs"))?;
+        driver.reserve(queues).await
+    }
+
+    pub(crate) async fn process_delivery(
+        &self,
+        queue: &str,
+        payload: String,
+        attempts: u32,
+    ) -> Result<DeliveryOutcome> {
+        let delivered = Arc::new(DeliveredJob::new(queue.to_owned(), payload, attempts));
+        let job: Reserved = Arc::clone(&delivered) as Reserved;
+        let processed = self.process(job).await?;
+        Ok(DeliveryOutcome {
+            outcome: processed.outcome,
+            action: delivered.take_action(),
+        })
     }
 
     pub(crate) async fn process(&self, job: Reserved) -> Result<Processed> {
@@ -218,7 +390,7 @@ impl Run<'_> {
         let renewals = heartbeat(Arc::clone(self.job)).instrument(untraced());
         let heartbeat = AbortOnDrop(crate::task::spawn(renewals));
 
-        let ran = match tokio::time::timeout(self.timeout, self.payload.attempt(self.place)).await {
+        let ran = match crate::rt::timeout(self.timeout, self.payload.attempt(self.place)).await {
             Ok(Ran {
                 outcome,
                 chain,
@@ -361,7 +533,7 @@ impl Run<'_> {
             }
             Failed::Kept => {}
         }
-        if tokio::time::timeout(self.timeout, payload.run_failed_hook(place, &error, context))
+        if crate::rt::timeout(self.timeout, payload.run_failed_hook(place, &error, context))
             .await
             .is_err()
         {
@@ -383,9 +555,8 @@ impl Run<'_> {
 }
 
 async fn heartbeat(job: Reserved) {
-    let mut interval = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
     loop {
-        interval.tick().await;
+        crate::rt::sleep(HEARTBEAT).await;
         match job.renew().await {
             Ok(Reservation::Held) => {}
             Ok(Reservation::Lost) => {
