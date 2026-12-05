@@ -468,7 +468,7 @@ async fn find_referencing_table(
         .await?;
     for row in tables {
         let other: String = row.try_get("name")?;
-        if other.eq_ignore_ascii_case(&table.name)
+        if (dropped_columns.is_none() && other.eq_ignore_ascii_case(&table.name))
             || other
                 .as_bytes()
                 .get(..7)

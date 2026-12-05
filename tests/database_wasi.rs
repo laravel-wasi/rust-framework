@@ -720,6 +720,32 @@ async fn wasi_batch_only_rejects_dropping_referenced_parent_table_under_enforced
         // Once the referencing child table is dropped, dropping the parent succeeds.
         conn.schema().drop("sqliteOrders").await?;
         conn.schema().drop("accounts").await?;
+
+        // Dropping a unique column referenced by a self-referencing FK must also fail closed.
+        conn.schema()
+            .create("nodes", |table| {
+                table.id();
+                table.string("code").unique();
+                table
+                    .string("parent_code")
+                    .nullable()
+                    .references("nodes")
+                    .column("code");
+            })
+            .await?;
+        let self_ref_err = conn
+            .schema()
+            .alter("nodes", |table| {
+                table.drop_column("code");
+            })
+            .await
+            .expect_err("dropping a self-referenced column on batch-only transport must fail");
+        assert!(
+            self_ref_err.to_string().contains("cannot drop referenced column(s)")
+                && self_ref_err.to_string().contains("nodes"),
+            "unexpected error: {self_ref_err}"
+        );
+        conn.schema().drop("nodes").await?;
         Ok(())
     })
     .await

@@ -21,6 +21,7 @@ database = ["laravel_core/database"]
 database-mysql = ["database", "laravel_core/database-mysql"]
 database-postgres = ["database", "laravel_core/database-postgres"]
 database-sqlite = ["database", "laravel_core/database-sqlite"]
+database-wasi = ["database", "laravel_core/database-wasi"]
 redis = ["dep:redis", "laravel_redis/redis"]
 
 [dependencies]
