@@ -493,13 +493,24 @@ async fn find_referencing_table(
                 None => return Ok(Some(other)),
                 Some(cols) => {
                     let target: Option<String> = fk.try_get("to")?;
-                    let matches = match target.as_deref() {
-                        Some(col) => cols.iter().any(|dropped| dropped.eq_ignore_ascii_case(col)),
-                        None => pk_columns
+                    let matched_pos = match target.as_deref() {
+                        Some(col) => cols.iter().position(|dropped| dropped.eq_ignore_ascii_case(col)),
+                        None => cols
                             .iter()
-                            .any(|pk| cols.iter().any(|dropped| dropped.eq_ignore_ascii_case(pk))),
+                            .position(|dropped| pk_columns.iter().any(|pk| dropped.eq_ignore_ascii_case(pk))),
                     };
-                    if matches {
+                    if let Some(target_pos) = matched_pos {
+                        // A self-referencing FK whose child column (`from`) is dropped earlier in the
+                        // same `drop_columns` list is already removed before the parent column drops.
+                        if other.eq_ignore_ascii_case(&table.name) {
+                            let from_col: String = fk.try_get("from")?;
+                            if cols[..target_pos]
+                                .iter()
+                                .any(|dropped| dropped.eq_ignore_ascii_case(&from_col))
+                            {
+                                continue;
+                            }
+                        }
                         return Ok(Some(other));
                     }
                 }

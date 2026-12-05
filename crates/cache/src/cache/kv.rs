@@ -132,7 +132,8 @@ impl Store for KvStore {
         };
         let entry = decode_entry(&bytes)?;
         if entry.expires_at_ns <= now_ns() {
-            let _ = self.backend.delete(key).await;
+            // Do not delete on read: KV lacks conditional delete, so deleting here could
+            // remove a fresher `put` written concurrently after our `get`.
             return Ok(None);
         }
         Ok(Some(entry.v))
