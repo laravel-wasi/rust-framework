@@ -21,7 +21,7 @@ database = ["laravel_core/database", "laravel_cache/database", "laravel_events/d
 database-mysql = ["database", "laravel_core/database-mysql", "laravel_cache/database-mysql", "laravel_events/database-mysql", "laravel_queue/database-mysql"]
 database-postgres = ["database", "laravel_core/database-postgres", "laravel_cache/database-postgres", "laravel_events/database-postgres", "laravel_queue/database-postgres"]
 database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_cache/database-sqlite", "laravel_events/database-sqlite", "laravel_queue/database-sqlite"]
-database-wasi = ["database", "laravel_core/database-wasi", "laravel_cache/database-wasi", "laravel_queue/database-wasi"]
+database-wasi = ["database", "laravel_core/database-wasi", "laravel_cache/database-wasi", "laravel_events/database-wasi", "laravel_queue/database-wasi"]
 inertia = ["laravel_core/inertia", "laravel_events/inertia", "laravel_queue/inertia"]
 
 [dependencies]

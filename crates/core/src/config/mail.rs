@@ -287,7 +287,7 @@ impl Ses {
     ///
     /// | Variable | Setting |
     /// | --- | --- |
-    /// | `AWS_DEFAULT_REGION` | `region` |
+    /// | `AWS_DEFAULT_REGION` or `AWS_REGION` | `region` |
     /// | `AWS_ENDPOINT_URL_SESV2` | `endpoint` |
     /// | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | `credentials`, when both the key and the secret are set |
     /// | `SES_CONFIGURATION_SET` | `configuration_set` |
@@ -302,7 +302,7 @@ impl Ses {
             });
 
         Self {
-            region: env.get("AWS_DEFAULT_REGION"),
+            region: env.get("AWS_DEFAULT_REGION").or_else(|| env.get("AWS_REGION")),
             endpoint: env.get("AWS_ENDPOINT_URL_SESV2"),
             credentials,
             configuration_set: env.get("SES_CONFIGURATION_SET"),

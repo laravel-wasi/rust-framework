@@ -97,6 +97,10 @@ path = "tests/suite_schedule_wasi.rs"
 name = "notifications_wasi"
 path = "tests/suite_notifications_wasi.rs"
 
+[[test]]
+name = "d7_wasi"
+path = "tests/suite_d7_wasi.rs"
+
 [features]
 default = ["runtime-native", "inertia", "minijinja"]
 ## Native Tokio multi-thread runtime (default).
@@ -106,7 +110,7 @@ runtime-wasi = ["laravel_core/runtime-wasi", "laravel_rt/runtime-wasi"]
 ## Cloudflare Workers runtime (`wasm32-unknown-unknown`, JS-backed scheduling + Workers bindings).
 runtime-workers = ["laravel_core/runtime-workers", "laravel_rt/runtime-workers"]
 ## WASI/Workers SQL transport database backend (`sqlx-wasi`).
-database-wasi = ["database", "dep:sqlx-wasi", "laravel_core/database-wasi", "laravel_database/database-wasi", "laravel_cache/database-wasi", "laravel_queue/database-wasi", "laravel_schedule/database-wasi"]
+database-wasi = ["database", "dep:sqlx-wasi", "laravel_core/database-wasi", "laravel_database/database-wasi", "laravel_cache/database-wasi", "laravel_queue/database-wasi", "laravel_events/database-wasi", "laravel_workflow/database-wasi", "laravel_schedule/database-wasi", "laravel_feature/database-wasi"]
 ## Storage disks on `wasm32-wasip2`, served by the laravel-wasi host through `laravel-wasi:blob`. A component built
 ## with it starts on that host only.
 host-blob = ["laravel_http/host-blob"]

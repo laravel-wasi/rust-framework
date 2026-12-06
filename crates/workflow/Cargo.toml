@@ -21,6 +21,7 @@ database = ["laravel_core/database", "laravel_database/database", "laravel_http/
 database-mysql = ["database", "laravel_core/database-mysql", "laravel_database/database-mysql", "laravel_http/database-mysql", "laravel_queue/database-mysql"]
 database-postgres = ["database", "laravel_core/database-postgres", "laravel_database/database-postgres", "laravel_http/database-postgres", "laravel_queue/database-postgres"]
 database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite"]
+database-wasi = ["database", "laravel_core/database-wasi", "laravel_database/database-wasi", "laravel_queue/database-wasi"]
 inertia = ["laravel_core/inertia", "laravel_database/inertia", "laravel_http/inertia", "laravel_queue/inertia"]
 testing = []
 
@@ -30,6 +31,7 @@ laravel_console.workspace = true
 laravel_database.workspace = true
 laravel_http.workspace = true
 laravel_queue.workspace = true
+laravel_rt.workspace = true
 axum.workspace = true
 clap.workspace = true
 comfy-table.workspace = true

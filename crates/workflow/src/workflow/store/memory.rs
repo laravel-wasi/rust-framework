@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use jiff::Timestamp;
+use laravel_rt::Instant;
 
 use super::{Claim, Created, Delivery, Entry, EntryStatus, Filter, Lease, NewRun, Outcome, RunRecord, Store, Waited};
 use crate::Result;

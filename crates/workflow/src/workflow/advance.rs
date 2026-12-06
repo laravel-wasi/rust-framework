@@ -262,7 +262,7 @@ async fn emit<E: Send + Sync + 'static>(event: E) {
 async fn renewing<F: Future>(store: &dyn ErasedStore, id: RunId, lease: &Lease, future: F) -> Option<F::Output> {
     let mut future = pin!(future);
     let period = LEASE / 3;
-    let mut renewals = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    let mut renewals = laravel_rt::interval_at(laravel_rt::now() + period, period);
     loop {
         tokio::select! {
             output = &mut future => return Some(output),
