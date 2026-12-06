@@ -177,7 +177,7 @@ impl<'a, N, J> crate::notification::Notifiables<'a, N> for &'a Joined<N, J> {
 )]
 pub trait JoinItem<N>: Clone + Send + Sync + 'static {
     /// The item the field holds for each related model.
-    type Item: 'static;
+    type Item: Send + Sync + 'static;
 
     /// The values that the relation's writes accept for a join row. They're [`Values`] without a
     /// join row, or the [`JoinValues`] of the join row.
@@ -200,7 +200,7 @@ pub trait JoinItem<N>: Clone + Send + Sync + 'static {
     fn __unwritten() -> Option<Self>;
 }
 
-impl<N: 'static> JoinItem<N> for () {
+impl<N: Model> JoinItem<N> for () {
     type Item = N;
     type Values = Values;
 
@@ -227,7 +227,7 @@ impl<N: 'static> JoinItem<N> for () {
     }
 }
 
-impl<N: 'static, J: JoinRow> JoinItem<N> for J {
+impl<N: Model, J: JoinRow> JoinItem<N> for J {
     type Item = Joined<N, J>;
     type Values = JoinValues<J>;
 

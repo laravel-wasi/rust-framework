@@ -176,6 +176,10 @@ pub use laravel_rust_database_macros::FromRow;
 /// A type that implements only `Serialize` binds but doesn't decode. When it also implements
 /// `Deserialize`, it works as a [`FromRow`](macro@FromRow) field and with `try_get`.
 ///
+/// To accept a struct with named fields in a form, mark it `#[laravel::input]` in place of
+/// deriving `Deserialize`. Requests then validate its fields with their own rules. An enum or tuple
+/// struct that derives `db::Json` validates as the JSON it serializes to.
+///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
 /// use laravel::db;

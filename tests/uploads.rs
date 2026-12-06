@@ -451,6 +451,52 @@ async fn malformed_multipart_bodies_are_bad_requests() {
 }
 
 #[tokio::test]
+async fn a_guests_trickled_form_is_scanned_once() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+            config.session.driver = Driver::Memory;
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route: &mut Router| {
+                route.post("/login", async |_request: Request| "logged in");
+            });
+        })
+        .create();
+    let body = format!(
+        "{}\r\n--b\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{}\r\n--b--\r\n",
+        "-b".repeat(2 << 20),
+        "x".repeat(4096)
+    );
+    let pieces: Vec<_> = body
+        .as_bytes()
+        .chunks(1024)
+        .map(bytes::Bytes::copy_from_slice)
+        .collect();
+    let trickled = futures_util::stream::unfold(pieces.into_iter(), |mut pieces| async move {
+        let piece = pieces.next()?;
+        tokio::task::yield_now().await;
+        Some((Ok::<_, std::convert::Infallible>(piece), pieces))
+    });
+    let request = http::Request::post("/login")
+        .header("host", "localhost")
+        .header("content-type", "multipart/form-data; boundary=b")
+        .body(laravel::axum::body::Body::from_stream(trickled))
+        .unwrap();
+
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tower::ServiceExt::oneshot(app.into_router(), request),
+    )
+    .await
+    .expect("each byte is scanned once, not once for every piece after it")
+    .unwrap();
+
+    assert_eq!(response.status(), 419);
+}
+
+#[tokio::test]
 async fn method_spoofing_leaves_the_upload_for_the_route() {
     app()
         .post("/api/stream")

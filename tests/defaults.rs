@@ -613,6 +613,25 @@ async fn configured_proxies_report_the_client() {
 }
 
 #[tokio::test]
+async fn laravel_cloud_reports_the_client_its_proxy_saw() {
+    let app = Application::configure()
+        .replace_env([("LARAVEL_CLOUD", "1")].into_iter().collect())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.get("/ip", |request: Request| async move { request.ip().to_string() });
+            });
+        })
+        .create();
+
+    app.get("/api/ip")
+        .with_ip([10, 0, 0, 1])
+        .header("x-forwarded-for", "203.0.113.66, 198.51.100.7")
+        .await
+        .assert_see("198.51.100.7")
+        .assert_dont_see("203.0.113.66");
+}
+
+#[tokio::test]
 async fn invalid_proxies_are_an_error_that_keeps_the_trusted_proxies() {
     let app = Application::configure()
         .replace_env(Env::default())

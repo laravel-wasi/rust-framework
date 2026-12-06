@@ -688,3 +688,32 @@ async fn throttle_convenience_constructors_match_limit_constructors() {
         app.get(path).await.assert_status(429);
     }
 }
+
+#[tokio::test]
+async fn a_guest_behind_a_trusted_proxy_cant_leave_its_limit_by_claiming_another_address() {
+    let app = Application::configure()
+        .replace_env(
+            [("LARAVEL_CLOUD", "1"), ("CACHE_STORE", "memory")]
+                .into_iter()
+                .collect(),
+        )
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route
+                    .post("/login", || async { "wrong password" })
+                    .middleware(Throttle::per_minute(1));
+            });
+        })
+        .create();
+
+    app.post("/api/login")
+        .with_ip([10, 0, 0, 1])
+        .header("x-forwarded-for", "203.0.113.1, 198.51.100.7")
+        .await
+        .assert_ok();
+    app.post("/api/login")
+        .with_ip([10, 0, 0, 1])
+        .header("x-forwarded-for", "203.0.113.2, 198.51.100.7")
+        .await
+        .assert_status(429);
+}

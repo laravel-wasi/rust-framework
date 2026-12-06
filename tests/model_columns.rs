@@ -78,9 +78,12 @@ pub enum Plan {
     Pro,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, db::Json)]
+/// A JSON column that requests also fill and validate field by field.
+#[laravel::input]
+#[derive(Clone, Debug, PartialEq, Serialize, db::Json)]
 pub struct Address {
     city: String,
+    #[validate(min_length(2), max_length(2))]
     country: String,
 }
 
@@ -636,6 +639,20 @@ async fn requests_validate_and_fill_columns_of_application_types(app: Applicatio
         .await
         .assert_unprocessable()
         .assert_json_path("errors", json!({ "email": ["The email field is invalid."] }));
+    app.post("/customers")
+        .json(json!({
+            "email": "abigail@laravel.com",
+            "balance": 0,
+            "locale": { "tag": "en_US" },
+            "plan": "free",
+            "address": { "city": "London", "country": "GBR" },
+        }))
+        .await
+        .assert_unprocessable()
+        .assert_json_path(
+            "errors",
+            json!({ "address.country": ["The address.country field must not be greater than 2 characters."] }),
+        );
 
     Ok(())
 }

@@ -158,9 +158,9 @@ pub use laravel_http::validation::{
 ///
 /// Every field's type must be one that validation can read: text, numbers, `bool`, `Decimal`, the
 /// `jiff` date and time types, `Uuid`, `Ulid`, IP addresses, `Password`, `UploadedFile`,
-/// `serde_json::Value`, a type that derives `Validate`, `Enum`, `Newtype`, or `db::Json`,
-/// or one of the containers above holding them. Any other field type, such as a tuple, fails to
-/// compile with an error that names the derive to add.
+/// `serde_json::Value`, a type that derives `Validate`, `Enum`, or `Newtype`, an enum or tuple
+/// struct that derives `db::Json`, or one of the containers above holding them. Any other field
+/// type, such as a tuple, fails to compile with an error that names the derive to add.
 ///
 /// These attributes go on the struct itself:
 ///
