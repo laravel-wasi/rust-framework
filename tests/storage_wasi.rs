@@ -91,6 +91,11 @@ async fn copy_move_cross_disk_and_self_transfer_guard() {
 
         let err = primary.copy("c.txt", "c.txt").await.unwrap_err();
         assert!(err.is::<InvalidPath>(), "expected InvalidPath, got {err}");
+
+        // Two independent backends that happen to share a disk name can still transfer files.
+        let other_primary = Disk::from_backend("primary", Arc::new(MemoryBlobBackend::new()));
+        primary.copy_to_disk(&other_primary, "c.txt").await.unwrap();
+        assert_eq!(other_primary.get("c.txt").await.unwrap(), "alpha");
     })
     .await;
 }

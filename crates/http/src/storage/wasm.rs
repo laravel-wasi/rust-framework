@@ -52,6 +52,18 @@ pub struct Metadata {
     pub last_modified: Option<SystemTime>,
 }
 
+impl Metadata {
+    /// Creates file metadata from its parts (for external [`BlobBackend`] implementations).
+    #[must_use]
+    pub const fn new(size: u64, content_type: Option<String>, last_modified: Option<SystemTime>) -> Self {
+        Self {
+            size,
+            content_type,
+            last_modified,
+        }
+    }
+}
+
 /// An open file, which [`Disk::read_stream`] returns.
 #[non_exhaustive]
 pub struct ReadFile {
@@ -673,7 +685,9 @@ impl Disk {
         let path = normalize(path, false)?;
         let to = normalize(to, false)?;
         // The host knows when two keys are one file: through a link, or two disks on one directory or bucket.
-        if (self.0.name == destination.0.name && path == to)
+        // For async backends, `same_object` compares the underlying `Arc<dyn BlobBackend>` pointer so two
+        // independent backends that happen to share a disk name can still transfer files between each other.
+        if (Arc::ptr_eq(&self.0, &destination.0) && path == to)
             || self.0.store.same_object(&path, &destination.0.store, &to)?
         {
             return Err(error::invalid_path(&path, "can't transfer a file onto itself"));
