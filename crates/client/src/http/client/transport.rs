@@ -120,7 +120,7 @@ impl Client {
             client: self.clone(),
             method,
             url,
-            headers: self.default_headers.clone(),
+            headers: HeaderMap::new(),
             body: None,
             error: None,
         }
@@ -142,9 +142,13 @@ impl ClientBuilder {
     }
 
     pub fn default_headers(mut self, headers: HeaderMap) -> Self {
+        let mut current = None;
         for (key, value) in headers {
             if let Some(key) = key {
-                self.default_headers.insert(key, value);
+                current = Some(key);
+            }
+            if let Some(ref key) = current {
+                self.default_headers.insert(key.clone(), value);
             }
         }
         self
@@ -251,9 +255,13 @@ fn is_redirect_status(status: StatusCode) -> bool {
 
 impl RequestBuilder {
     pub fn headers(mut self, headers: HeaderMap) -> Self {
+        let mut current = None;
         for (name, value) in headers {
             if let Some(name) = name {
-                self.headers.append(name, value);
+                current = Some(name);
+            }
+            if let Some(ref name) = current {
+                self.headers.append(name.clone(), value);
             }
         }
         self
@@ -315,6 +323,12 @@ impl RequestBuilder {
 
         if let Some(auth) = extract_url_basic_auth(&mut url) {
             headers.entry(header::AUTHORIZATION).or_insert(auth);
+        }
+
+        for (name, value) in &self.client.default_headers {
+            if !headers.contains_key(name) {
+                headers.insert(name.clone(), value.clone());
+            }
         }
 
         let send_fut = SendFuture::new(async move {
@@ -629,7 +643,6 @@ pub mod multipart {
     fn put_escaped_quoted(out: &mut BytesMut, value: &str) {
         for ch in value.chars() {
             match ch {
-                '\\' => out.put_slice(b"\\\\"),
                 '"' => out.put_slice(b"\\\""),
                 '\r' => out.put_slice(b"%0D"),
                 '\n' => out.put_slice(b"%0A"),
