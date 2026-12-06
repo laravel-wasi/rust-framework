@@ -604,7 +604,7 @@ pub mod multipart {
                 out.put_slice(b"--");
                 out.put_slice(boundary.as_bytes());
                 out.put_slice(b"\r\nContent-Disposition: form-data; name=\"");
-                put_escaped_quoted(&mut out, &name);
+                put_escaped_name(&mut out, &name);
                 out.put_slice(b"\"\r\n\r\n");
                 out.put_slice(value.as_bytes());
                 out.put_slice(b"\r\n");
@@ -614,11 +614,11 @@ pub mod multipart {
                 out.put_slice(b"--");
                 out.put_slice(boundary.as_bytes());
                 out.put_slice(b"\r\nContent-Disposition: form-data; name=\"");
-                put_escaped_quoted(&mut out, &name);
+                put_escaped_name(&mut out, &name);
                 out.put_slice(b"\"");
                 if let Some(ref file_name) = part.file_name {
                     out.put_slice(b"; filename=\"");
-                    put_escaped_quoted(&mut out, file_name);
+                    put_escaped_filename(&mut out, file_name);
                     out.put_slice(b"\"");
                 }
                 out.put_slice(b"\r\n");
@@ -640,9 +640,24 @@ pub mod multipart {
         }
     }
 
-    fn put_escaped_quoted(out: &mut BytesMut, value: &str) {
+    fn put_escaped_name(out: &mut BytesMut, value: &str) {
         for ch in value.chars() {
             match ch {
+                '"' => out.put_slice(b"\\\""),
+                '\r' => out.put_slice(b"%0D"),
+                '\n' => out.put_slice(b"%0A"),
+                other => {
+                    let mut buf = [0u8; 4];
+                    out.put_slice(other.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        }
+    }
+
+    fn put_escaped_filename(out: &mut BytesMut, value: &str) {
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.put_slice(b"\\\\"),
                 '"' => out.put_slice(b"\\\""),
                 '\r' => out.put_slice(b"%0D"),
                 '\n' => out.put_slice(b"%0A"),
