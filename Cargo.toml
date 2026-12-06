@@ -93,6 +93,10 @@ path = "tests/suite_queue_wasi.rs"
 name = "schedule_wasi"
 path = "tests/suite_schedule_wasi.rs"
 
+[[test]]
+name = "notifications_wasi"
+path = "tests/suite_notifications_wasi.rs"
+
 [features]
 default = ["runtime-native", "inertia", "minijinja"]
 ## Native Tokio multi-thread runtime (default).

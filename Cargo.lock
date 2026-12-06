@@ -2965,6 +2965,7 @@ dependencies = [
  "hex",
  "hmac",
  "inventory",
+ "jiff 1.0.0",
  "laravel-rust",
  "laravel-rust-core",
  "laravel-rust-http",

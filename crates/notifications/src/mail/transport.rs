@@ -172,10 +172,10 @@ impl Transport for LogTransport {
 
 /// Refuses each email, for an SES mailer in a build without the `ses` feature, so a failover
 /// mailer moves on to its next mailer.
-#[cfg(not(feature = "ses"))]
+#[cfg(all(not(feature = "ses"), not(target_arch = "wasm32")))]
 pub(super) struct SesUnavailable(pub(super) String);
 
-#[cfg(not(feature = "ses"))]
+#[cfg(all(not(feature = "ses"), not(target_arch = "wasm32")))]
 impl Transport for SesUnavailable {
     async fn send(&self, _: &Email) -> Result<SentMessage> {
         Err(crate::Error::new(
