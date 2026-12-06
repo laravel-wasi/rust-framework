@@ -716,7 +716,10 @@ impl Decode for Decimal {
             #[cfg(feature = "database-wasi")]
             AnyRow::Wasi(native_row) => match native_row.try_get_raw(index)?.type_info().name() {
                 "INTEGER" => Ok(i64::decode(row, index)?.into()),
-                "REAL" => Ok(f64::decode(row, index)?.to_string().parse()?),
+                "REAL" => {
+                    let value = f64::decode(row, index)?;
+                    Ok(format!("{value:.14e}").parse::<Decimal>()?.normalized())
+                }
                 _ => Ok(native_row.try_get::<String, _>(index).map_err(native)?.parse()?),
             },
         }
