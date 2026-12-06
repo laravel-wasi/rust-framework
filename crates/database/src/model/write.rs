@@ -560,7 +560,10 @@ pub fn __first_or_create<M: Model>(condition: impl IntoCondition, values: impl I
     let create = values
         .__into_create(location)
         .with_attributes(attributes(condition.as_ref()));
-    let query = __query::<M>().called_at(location).filter(condition);
+    let query = __query::<M>()
+        .called_at(location)
+        .use_write_connection()
+        .filter(condition);
     let existing = query.first();
     FindOrCreate(Box::pin(async move {
         match existing.await? {
@@ -578,7 +581,10 @@ pub fn __update_or_create<M: Model>(condition: impl IntoCondition, values: impl 
     let create = values
         .__into_create(location)
         .with_attributes(attributes(condition.as_ref()));
-    let query = __query::<M>().called_at(location).filter(condition);
+    let query = __query::<M>()
+        .called_at(location)
+        .use_write_connection()
+        .filter(condition);
     let existing = query.first();
     FindOrCreate(Box::pin(async move {
         if let Some(mut model) = existing.await? {

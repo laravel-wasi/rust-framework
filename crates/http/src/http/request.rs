@@ -136,15 +136,22 @@ impl BodyKind {
 
 #[derive(Debug, Clone)]
 enum Loaded {
-    Bytes(Bytes),
+    Bytes { bytes: Bytes, json_key_bytes: usize },
     Multipart { length: usize },
 }
 
 impl Loaded {
     const fn length(&self) -> usize {
         match self {
-            Self::Bytes(bytes) => bytes.len(),
+            Self::Bytes { bytes, .. } => bytes.len(),
             Self::Multipart { length } => *length,
+        }
+    }
+
+    const fn json_key_bytes(&self) -> usize {
+        match self {
+            Self::Bytes { json_key_bytes, .. } => *json_key_bytes,
+            Self::Multipart { .. } => 0,
         }
     }
 }
@@ -274,7 +281,7 @@ impl Request {
         let body = match self.loaded.take() {
             Some(loaded) => {
                 let replayed = match &loaded {
-                    Loaded::Bytes(bytes) => Body::from(bytes.clone()),
+                    Loaded::Bytes { bytes, .. } => Body::from(bytes.clone()),
                     Loaded::Multipart { .. } => Body::empty(),
                 };
                 self.parts.extensions.insert(LoadedInput {
@@ -330,11 +337,12 @@ impl Request {
     ///
     /// Fails with `413 Content Too Large` when the body is larger than its
     /// [`LimitBody`](crate::http::middleware::LimitBody), which defaults to 2 MB. It also fails
-    /// with `413` in three cases: a multipart form is larger than its
-    /// [`LimitUploads`](crate::http::middleware::LimitUploads), which defaults to 16 MB, the form's
-    /// text fields together are larger than the `LimitBody`, or the form has more fields or files
-    /// than the `server` config section allows. It fails with `400 Bad Request` when the body
-    /// can't be read or isn't valid for its content type.
+    /// with `413` when a JSON body's keys (each counted with its parent keys) add up to more than
+    /// ten times the `LimitBody`, when a multipart form is larger than its
+    /// [`LimitUploads`](crate::http::middleware::LimitUploads) (16 MB by default), when a
+    /// multipart form's text fields together are larger than the `LimitBody`, or when a form has
+    /// more fields or files than the `server` config section allows. It fails with `400 Bad
+    /// Request` when the body can't be read or isn't valid for its content type.
     pub async fn load_input(&mut self) -> Result<()> {
         let limit = self.max_body().unwrap_or(usize::MAX);
 
@@ -342,6 +350,11 @@ impl Request {
             // Global middleware may have read the body under a larger limit than the route's...
             if loaded.length() > limit {
                 return Err(limits::too_large(self.body_kind(), limit));
+            }
+            if let Some(max_keys) = limits::max_json_key_bytes(&self.parts.extensions)
+                && loaded.json_key_bytes() > max_keys
+            {
+                return Err(limits::json_keys_too_large(max_keys));
             }
             return Ok(());
         }
@@ -374,10 +387,11 @@ impl Request {
         })?;
 
         let max_fields = config_of(&self.parts.extensions).server.max_input_vars;
-        let body = body_input(kind, &bytes, max_fields)?;
+        let max_key_bytes = limits::max_json_key_bytes(&self.parts.extensions);
+        let (body, json_key_bytes) = body_input(kind, &bytes, max_fields, max_key_bytes)?;
 
         self.merge_body_input(body);
-        self.loaded = Some(Loaded::Bytes(bytes));
+        self.loaded = Some(Loaded::Bytes { bytes, json_key_bytes });
         Ok(())
     }
 
@@ -749,7 +763,7 @@ impl Request {
     /// to disk rather than kept in memory.
     pub const fn content(&self) -> Option<&Bytes> {
         match &self.loaded {
-            Some(Loaded::Bytes(bytes)) => Some(bytes),
+            Some(Loaded::Bytes { bytes, .. }) => Some(bytes),
             Some(Loaded::Multipart { .. }) | None => None,
         }
     }
@@ -757,7 +771,7 @@ impl Request {
     /// The body as JSON, whatever its shape, with the request's input transforms applied to an object.
     pub(crate) fn json_body(&self) -> Result<InputValue> {
         let bytes = match &self.loaded {
-            Some(Loaded::Bytes(bytes)) => bytes,
+            Some(Loaded::Bytes { bytes, .. }) => bytes,
             Some(Loaded::Multipart { .. }) => {
                 return Err(crate::abort_with(
                     StatusCode::BAD_REQUEST,
@@ -771,7 +785,8 @@ impl Request {
             }
         };
 
-        let mut value = parse_json_body(bytes)?;
+        let max_key_bytes = limits::max_json_key_bytes(&self.parts.extensions);
+        let (mut value, _) = parse_json_body(bytes, max_key_bytes)?;
         if let (InputValue::Object(body), Some(transforms)) = (&mut value, Transforms::of(&self.parts.extensions)) {
             transforms.apply_input(body);
         }
@@ -827,24 +842,27 @@ impl<S: Send + Sync> FromRequest<S> for Request {
     }
 }
 
-fn body_input(kind: BodyKind, bytes: &[u8], max_fields: usize) -> Result<InputObject> {
+fn body_input(
+    kind: BodyKind,
+    bytes: &[u8],
+    max_fields: usize,
+    max_key_bytes: Option<usize>,
+) -> Result<(InputObject, usize)> {
     match kind {
-        BodyKind::Json if !bytes.is_empty() => match parse_json_body(bytes)? {
-            InputValue::Object(object) => Ok(object),
-            _ => Ok(InputObject::new()),
+        BodyKind::Json if !bytes.is_empty() => match parse_json_body(bytes, max_key_bytes)? {
+            (InputValue::Object(object), key_bytes) => Ok((object, key_bytes)),
+            (_, key_bytes) => Ok((InputObject::new(), key_bytes)),
         },
-        BodyKind::Form => input::parse_form_body(bytes, max_fields).map(input::from_json_map),
-        _ => Ok(InputObject::new()),
+        BodyKind::Form => input::parse_form_body(bytes, max_fields).map(|form| (input::from_json_map(form), 0)),
+        _ => Ok((InputObject::new(), 0)),
     }
 }
 
 /// Parses a JSON body into an [`InputValue`], keeping exact raw number text via `serde_json::value::RawValue`.
-fn parse_json_body(bytes: &[u8]) -> Result<InputValue> {
-    let invalid =
-        |error: &dyn fmt::Display| crate::abort_with(StatusCode::BAD_REQUEST, format!("Invalid JSON body: {error}"));
-    let text = std::str::from_utf8(bytes).map_err(|error| invalid(&error))?;
-    let raw: &serde_json::value::RawValue = serde_json::from_str(text).map_err(|error| invalid(&error))?;
-    input::from_raw_json(raw).map_err(|error| invalid(&error))
+fn parse_json_body(bytes: &[u8], max_key_bytes: Option<usize>) -> Result<(InputValue, usize)> {
+    let text = std::str::from_utf8(bytes).map_err(|error| input::invalid_json(&error))?;
+    let raw: &serde_json::value::RawValue = serde_json::from_str(text).map_err(|error| input::invalid_json(&error))?;
+    input::from_raw_json(raw, max_key_bytes)
 }
 
 async fn read_body(body: Body, limit: usize) -> std::result::Result<Bytes, axum::Error> {

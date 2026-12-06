@@ -839,7 +839,17 @@ async fn cross_site_writes_without_the_csrf_token_are_rejected() {
 
 #[tokio::test]
 async fn a_long_key_doesnt_make_trimming_json_input_quadratic() {
-    let app = app(Driver::Memory);
+    // Use `LimitBody::none()` so the request bypasses the JSON key-byte cap and actually reaches
+    // `TrimStrings` and `ConvertEmptyStringsToNull`.
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| configure(config, Driver::Memory))
+        .with_routing(|routing, _| {
+            routing.web(|route: &mut Router| {
+                route.post("/echo", echo).middleware(LimitBody::none());
+            });
+        })
+        .create();
     let mut body = serde_json::Map::new();
     body.insert("k".repeat(1024 * 1024), json!(vec![0; 256 * 1024]));
 

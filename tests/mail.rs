@@ -1263,7 +1263,8 @@ async fn ses_sends_raw_mime_with_every_recipient_in_the_envelope() {
     assert_eq!(sent.id(), Some("ses-message-1"));
     let (path, body) = received.lock().unwrap()[0].clone();
     assert_eq!(path, "/v2/email/outbound-emails");
-    assert_eq!(body["FromEmailAddress"], "orders@acme.test");
+    // SES would put a `FromEmailAddress` over the raw `From` header and drop the display name.
+    assert_eq!(body.get("FromEmailAddress"), None);
     assert_eq!(
         body["Destination"],
         json!({
@@ -1281,6 +1282,11 @@ async fn ses_sends_raw_mime_with_every_recipient_in_the_envelope() {
     )
     .unwrap();
     assert!(raw.contains("Subject: Hi") && raw.contains("Hello"), "{raw}");
+    // "Café Zoë", encoded.
+    assert!(
+        raw.contains("From: =?utf-8?B?Q2Fmw6kgWm/Dqw==?= <orders@acme.test>"),
+        "{raw}"
+    );
     assert!(!raw.contains("audit@acme.test"), "{raw}");
     assert!(raw.contains("xn--bcher-kva.de") && !raw.contains("bücher"), "{raw}");
 }

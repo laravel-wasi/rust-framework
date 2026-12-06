@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-core"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-macro-support"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -855,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-macros"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-rt"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "futures-channel",
  "futures-util",

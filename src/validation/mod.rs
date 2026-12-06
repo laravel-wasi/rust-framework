@@ -263,7 +263,7 @@ pub use self::database::{DatabaseRules, Exists, Unique};
 pub mod __private {
     pub use laravel_http::validation::__private::{
         Children, Decoded, DecodedStructBuilder, FieldNav, FieldPath, Project, ProjectContext, TextTransform,
-        TransformText, UnvalidatedChildren, ValidateFields, ValidatedChildren, field_path, project_confirm,
+        TransformText, UnvalidatedChildren, ValidateFields, ValidatedChildren, project_confirm,
         project_confirm_transformed, project_enum, project_json, serde, submitted_field_raw, value,
     };
     pub use laravel_http::validation::{Lenient, Schema};

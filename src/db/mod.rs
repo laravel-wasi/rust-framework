@@ -64,11 +64,19 @@ pub use laravel_database::db::{
 #[doc(inline)]
 pub use laravel_database::model::Embed;
 
-/// Compile a directory of migrations into the binary, returning [`Migrations`].
+/// Compile a directory of migrations into the binary, defining a function that returns
+/// [`Migrations`].
 ///
-/// The path is relative to the crate's `Cargo.toml`. Each `.rs` file in the directory, but not in
-/// its subdirectories, is a migration named after the file, such as
-/// `2026_10_27_143000_create_posts_table`. Migrations run in name order.
+/// Invoke the macro at module level with `[vis] fn name = "directory"`. The path is relative to
+/// the crate's `Cargo.toml`. Each `.rs` file in the directory, but not in its subdirectories, is a
+/// migration named after the file, such as `2026_10_27_143000_create_posts_table`. Migrations run
+/// in name order.
+///
+/// ```ignore
+/// laravel::db::migrations!(fn migrations = "database/migrations");
+///
+/// laravel::Application::configure().with_migrations(migrations());
+/// ```
 ///
 /// A migration has one public `migrate` function. Migrations only run forward, so a file that
 /// defines `up` or `down` is a compile error. To change or undo a migration that has run, add a new
@@ -116,8 +124,10 @@ pub use laravel_rust_database_macros::migrations;
 /// [`ApplicationBuilder::with_schema`](crate::foundation::ApplicationBuilder::with_schema):
 ///
 /// ```ignore
+/// laravel::db::migrations!(fn migrations = "database/migrations");
+///
 /// laravel::Application::configure()
-///     .with_migrations(laravel::db::migrations!("database/migrations"))
+///     .with_migrations(migrations())
 ///     .with_schema(laravel::db::schema!("database/schema"));
 /// ```
 ///

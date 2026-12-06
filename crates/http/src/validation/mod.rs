@@ -158,11 +158,6 @@ pub mod __private {
         }
     }
 
-    /// Formats a child dotted path segment for projection.
-    pub fn field_path(prefix: &str, name: &str) -> String {
-        super::child_path(prefix, name)
-    }
-
     #[derive(Debug)]
     pub struct Children<T: ?Sized>(PhantomData<fn() -> T>);
 
@@ -353,8 +348,8 @@ pub trait Validate: decoded::Project {
 async fn validate_root<T: Validate + Sync + ?Sized>(value: &T) -> Result<(), ValidationError> {
     let mut visited = HashSet::new();
     let ctx = ProjectContext::new(T::__schema().has_confirmed_inner(&mut visited));
-    let raw = value.project(None, "", &ctx).to_input_value();
-    let tree = value.project(Some(&raw), "", &ctx);
+    let raw = value.project(None, &ctx).to_input_value();
+    let tree = value.project(Some(&raw), &ctx);
     let empty_failures = HashMap::new();
     let mut validation = Validation::default();
 
@@ -374,19 +369,18 @@ async fn validate_root<T: Validate + Sync + ?Sized>(value: &T) -> Result<(), Val
                 request: None,
                 mode: ValidationMode::Request,
             };
+            let mut walk = WalkPath::default();
             validate_decoded_children(
                 &tree,
                 Some(&raw),
-                "",
-                &[],
+                &mut walk,
+                ParentScope::default(),
                 &DEFAULT_PRESENTATION,
                 &DEFAULT_PRESENTATION,
                 None,
                 false,
                 None,
                 &EMPTY_OBJECT,
-                "",
-                &[],
                 &empty_rules,
                 None,
                 &vctx,
@@ -1395,7 +1389,8 @@ impl Rules {
             mode,
         };
         let root_struct = matches!(decoded, Decoded::Struct(_)).then_some(decoded);
-        self.validate_decoded_object(root_struct, input, "", &[], &ctx, &mut validation)
+        let mut walk = WalkPath::default();
+        self.validate_decoded_object(root_struct, input, &mut walk, &ctx, &mut validation)
             .await?;
         Ok(validation)
     }
@@ -1429,12 +1424,12 @@ impl Rules {
         &'a self,
         decoded_object: Option<&'a Decoded<'a>>,
         object: &'a InputObject,
-        prefix: &'a str,
-        parent_segments: &'a [String],
+        walk: &'a mut WalkPath,
         ctx: &'a ValidateContext<'a>,
         validation: &'a mut Validation,
     ) -> std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            let parent = walk.snapshot();
             for (declared_name, definition) in &self.0 {
                 if validation.errors.is_full() {
                     return Ok(());
@@ -1447,78 +1442,120 @@ impl Rules {
 
                 let (name, raw_value) = self.submitted_for(declared_name, definition, object);
                 let name = name.as_ref();
-                let path = child_path(prefix, name);
-                let declared_path = child_path(prefix, declared_name);
-                if name != declared_name {
-                    validation.submitted_paths.insert(declared_path.clone(), path.clone());
-                }
-                validation.remember_presentation(&path, &definition.presentation);
+                let declared_path = (name != declared_name).then(|| child_path(walk.scope(parent), declared_name));
+                let prev_len = walk.push(name);
+                let step = async {
+                    if let Some(declared_path) = &declared_path {
+                        validation
+                            .submitted_paths
+                            .insert(declared_path.clone(), walk.dotted().to_owned());
+                    }
+                    validation.remember_presentation(walk.dotted(), &definition.presentation);
 
-                let (decoded_ref, is_option, confirm) =
-                    lookup_decoded_field(decoded_object, declared_name, self, raw_value);
+                    let (decoded_ref, is_option, confirm) =
+                        lookup_decoded_field(decoded_object, declared_name, self, raw_value);
 
-                let decode_failure = ctx
-                    .failed_paths
-                    .get(&path)
-                    .or_else(|| {
-                        (name != declared_name)
-                            .then(|| ctx.failed_paths.get(&declared_path))
-                            .flatten()
-                    })
-                    .copied();
+                    let decode_failure = if ctx.failed_paths.is_empty() {
+                        None
+                    } else {
+                        ctx.failed_paths
+                            .get(walk.dotted())
+                            .or_else(|| declared_path.as_deref().and_then(|path| ctx.failed_paths.get(path)))
+                            .copied()
+                    };
 
-                match decode_failure {
-                    Some(DecodeFailure::MissingOrNull) => {
-                        let missing_or_null = if raw_value.is_some() {
-                            &NULL_DECODED
-                        } else {
-                            &MISSING_DECODED
-                        };
-                        let field = Field {
-                            name: &path,
-                            value: raw_value,
-                            input: ctx.input,
-                            decoded: missing_or_null,
-                            decoded_object,
-                            object,
-                            key: Some(name),
-                            scope: prefix,
-                            parent_segments,
-                            rules: self,
-                            presentation: &definition.presentation,
-                            request: ctx.request,
-                            message_override: None,
-                            from_type: false,
-                            mode: ctx.mode,
-                            is_option,
-                            confirm: None,
-                            failed_paths: ctx.failed_paths,
-                        };
-                        if definition.sometimes && !field.is_present() {
-                            continue;
+                    match decode_failure {
+                        Some(DecodeFailure::MissingOrNull) => {
+                            let missing_or_null = if raw_value.is_some() {
+                                &NULL_DECODED
+                            } else {
+                                &MISSING_DECODED
+                            };
+                            let field = Field {
+                                name: walk.dotted(),
+                                value: raw_value,
+                                input: ctx.input,
+                                decoded: missing_or_null,
+                                decoded_object,
+                                object,
+                                key: Some(name),
+                                scope: walk.scope(parent),
+                                parent_segments: walk.parent_segments(parent),
+                                rules: self,
+                                presentation: &definition.presentation,
+                                request: ctx.request,
+                                message_override: None,
+                                from_type: false,
+                                mode: ctx.mode,
+                                is_option,
+                                confirm: None,
+                                failed_paths: ctx.failed_paths,
+                            };
+                            if definition.sometimes && !field.is_present() {
+                                return Ok(());
+                            }
+                            validate_matching_rules(
+                                &definition.rules,
+                                definition.nullable,
+                                &field,
+                                validation,
+                                Rule::implicit,
+                            )
+                            .await?;
+                            return Ok(());
                         }
-                        validate_matching_rules(
-                            &definition.rules,
-                            definition.nullable,
-                            &field,
-                            validation,
-                            Rule::implicit,
-                        )
-                        .await?;
-                        continue;
+                        Some(DecodeFailure::TypeMismatch) => {
+                            let raw_decoded = raw_value.map_or(Decoded::Missing, Decoded::Raw);
+                            let field = Field {
+                                name: walk.dotted(),
+                                value: raw_value,
+                                input: ctx.input,
+                                decoded: &raw_decoded,
+                                decoded_object,
+                                object,
+                                key: Some(name),
+                                scope: walk.scope(parent),
+                                parent_segments: walk.parent_segments(parent),
+                                rules: self,
+                                presentation: &definition.presentation,
+                                request: ctx.request,
+                                message_override: None,
+                                from_type: false,
+                                mode: ctx.mode,
+                                is_option,
+                                confirm: None,
+                                failed_paths: ctx.failed_paths,
+                            };
+                            validate_matching_rules(
+                                &definition.rules,
+                                definition.nullable,
+                                &field,
+                                validation,
+                                Rule::is_format_or_type_rule,
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        None => {}
                     }
-                    Some(DecodeFailure::TypeMismatch) => {
-                        let raw_decoded = raw_value.map_or(Decoded::Missing, Decoded::Raw);
+
+                    let transformed_value = match (&*decoded_ref, raw_value) {
+                        (Decoded::String(text), Some(InputValue::String(raw))) if raw != text => {
+                            Some(InputValue::String(text.clone()))
+                        }
+                        _ => None,
+                    };
+                    let should_descend = {
                         let field = Field {
-                            name: &path,
-                            value: raw_value,
+                            name: walk.dotted(),
+                            value: transformed_value.as_ref().or(raw_value),
                             input: ctx.input,
-                            decoded: &raw_decoded,
+                            decoded: &decoded_ref,
                             decoded_object,
                             object,
                             key: Some(name),
-                            scope: prefix,
-                            parent_segments,
+                            scope: walk.scope(parent),
+                            parent_segments: walk.parent_segments(parent),
                             rules: self,
                             presentation: &definition.presentation,
                             request: ctx.request,
@@ -1526,115 +1563,72 @@ impl Rules {
                             from_type: false,
                             mode: ctx.mode,
                             is_option,
-                            confirm: None,
+                            confirm,
                             failed_paths: ctx.failed_paths,
                         };
-                        validate_matching_rules(
-                            &definition.rules,
-                            definition.nullable,
-                            &field,
-                            validation,
-                            Rule::is_format_or_type_rule,
+                        if (definition.sometimes && !field.is_present())
+                            || !validate_rules(&definition.rules, definition.nullable, &field, validation).await?
+                        {
+                            false
+                        } else {
+                            field.is_present() && !(decoded_ref.is_null() && definition.nullable)
+                        }
+                    };
+                    if !should_descend {
+                        return Ok(());
+                    }
+
+                    // Dotted runtime rules already ran against the resolved child value; don't re-walk
+                    // the child struct/container a second time if it's already owned by its parent field.
+                    if declared_name.contains('.')
+                        && matches!(
+                            &*decoded_ref,
+                            Decoded::Struct(_) | Decoded::List(_) | Decoded::Set(_) | Decoded::Map(_)
                         )
-                        .await?;
-                        continue;
+                    {
+                        if let Some(each_rules) = definition.each_rules.as_deref() {
+                            validate_decoded_children(
+                                &decoded_ref,
+                                raw_value,
+                                walk,
+                                parent,
+                                &definition.presentation,
+                                &definition.item_presentation,
+                                Some(each_rules),
+                                definition.nullable_items,
+                                None,
+                                object,
+                                self,
+                                decoded_object,
+                                ctx,
+                                validation,
+                            )
+                            .await?;
+                        }
+                        return Ok(());
                     }
-                    None => {}
-                }
 
-                let transformed_value = match (&*decoded_ref, raw_value) {
-                    (Decoded::String(text), Some(InputValue::String(raw))) if raw != text => {
-                        Some(InputValue::String(text.clone()))
-                    }
-                    _ => None,
-                };
-                let field = Field {
-                    name: &path,
-                    value: transformed_value.as_ref().or(raw_value),
-                    input: ctx.input,
-                    decoded: &decoded_ref,
-                    decoded_object,
-                    object,
-                    key: Some(name),
-                    scope: prefix,
-                    parent_segments,
-                    rules: self,
-                    presentation: &definition.presentation,
-                    request: ctx.request,
-                    message_override: None,
-                    from_type: false,
-                    mode: ctx.mode,
-                    is_option,
-                    confirm,
-                    failed_paths: ctx.failed_paths,
-                };
-                if definition.sometimes && !field.is_present() {
-                    continue;
-                }
-                if !validate_rules(&definition.rules, definition.nullable, &field, validation).await? {
-                    continue;
-                }
-                if !field.is_present() {
-                    continue;
-                }
-                if decoded_ref.is_null() && definition.nullable {
-                    continue;
-                }
-
-                let mut child_segments = parent_segments.to_vec();
-                child_segments.push(name.to_owned());
-
-                // Dotted runtime rules already ran against the resolved child value; don't re-walk
-                // the child struct/container a second time if it's already owned by its parent field.
-                if declared_name.contains('.')
-                    && matches!(
-                        &*decoded_ref,
-                        Decoded::Struct(_) | Decoded::List(_) | Decoded::Set(_) | Decoded::Map(_)
+                    validate_decoded_children(
+                        &decoded_ref,
+                        raw_value,
+                        walk,
+                        parent,
+                        &definition.presentation,
+                        &definition.item_presentation,
+                        definition.each_rules.as_deref(),
+                        definition.nullable_items,
+                        definition.resolved_schema().as_ref(),
+                        object,
+                        self,
+                        decoded_object,
+                        ctx,
+                        validation,
                     )
-                {
-                    if let Some(each_rules) = definition.each_rules.as_deref() {
-                        validate_decoded_children(
-                            &decoded_ref,
-                            raw_value,
-                            &path,
-                            &child_segments,
-                            &definition.presentation,
-                            &definition.item_presentation,
-                            Some(each_rules),
-                            definition.nullable_items,
-                            None,
-                            object,
-                            prefix,
-                            parent_segments,
-                            self,
-                            decoded_object,
-                            ctx,
-                            validation,
-                        )
-                        .await?;
-                    }
-                    continue;
+                    .await
                 }
-
-                validate_decoded_children(
-                    &decoded_ref,
-                    raw_value,
-                    &path,
-                    &child_segments,
-                    &definition.presentation,
-                    &definition.item_presentation,
-                    definition.each_rules.as_deref(),
-                    definition.nullable_items,
-                    definition.resolved_schema().as_ref(),
-                    object,
-                    prefix,
-                    parent_segments,
-                    self,
-                    decoded_object,
-                    ctx,
-                    validation,
-                )
-                .await?;
+                .await;
+                walk.pop(prev_len);
+                step?;
             }
             Ok(())
         })
@@ -1988,6 +1982,68 @@ fn lookup_decoded_field<'a>(
     (DecodedRef::Owned(fallback), false, None)
 }
 
+/// Reusable dotted path and segment stack for recursive validation walks so collection items don't
+/// clone the full parent prefix on every element.
+#[derive(Default)]
+struct WalkPath {
+    dotted: String,
+    segments: Vec<String>,
+}
+
+/// Snapshot of the enclosing struct's prefix in [`WalkPath`], passed as lengths instead of borrows
+/// so the walker can push and pop child segments without cloning the parent path.
+#[derive(Clone, Copy, Default)]
+struct ParentScope {
+    dotted_len: usize,
+    segment_len: usize,
+}
+
+impl WalkPath {
+    const fn snapshot(&self) -> ParentScope {
+        ParentScope {
+            dotted_len: self.dotted.len(),
+            segment_len: self.segments.len(),
+        }
+    }
+
+    fn push(&mut self, segment: &str) -> usize {
+        let prev_len = self.dotted.len();
+        if !self.dotted.is_empty() {
+            self.dotted.push('.');
+        }
+        self.dotted.push_str(segment);
+        self.segments.push(segment.to_owned());
+        prev_len
+    }
+
+    fn push_owned(&mut self, segment: String) -> usize {
+        let prev_len = self.dotted.len();
+        if !self.dotted.is_empty() {
+            self.dotted.push('.');
+        }
+        self.dotted.push_str(&segment);
+        self.segments.push(segment);
+        prev_len
+    }
+
+    fn pop(&mut self, prev_len: usize) {
+        self.dotted.truncate(prev_len);
+        self.segments.pop();
+    }
+
+    fn dotted(&self) -> &str {
+        &self.dotted
+    }
+
+    fn scope(&self, parent: ParentScope) -> &str {
+        &self.dotted[..parent.dotted_len]
+    }
+
+    fn parent_segments(&self, parent: ParentScope) -> &[String] {
+        &self.segments[..parent.segment_len]
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "recursive Decode-First walker carries field context"
@@ -1995,16 +2051,14 @@ fn lookup_decoded_field<'a>(
 fn validate_decoded_children<'a>(
     decoded: &'a Decoded<'a>,
     raw: Option<&'a InputValue>,
-    path: &'a str,
-    segments: &'a [String],
+    walk: &'a mut WalkPath,
+    parent: ParentScope,
     presentation: &'a Presentation,
     item_presentation: &'a Presentation,
     each_rules: Option<&'a [Rule]>,
     nullable_items: bool,
     fallback_schema: Option<&'a Schema>,
     parent_object: &'a InputObject,
-    parent_scope: &'a str,
-    parent_segments: &'a [String],
     parent_rules: &'a Rules,
     parent_decoded: Option<&'a Decoded<'a>>,
     ctx: &'a ValidateContext<'a>,
@@ -2019,11 +2073,12 @@ fn validate_decoded_children<'a>(
                     _ => &EMPTY_OBJECT,
                 };
                 child_rules
-                    .validate_decoded_object(Some(decoded), child_obj, path, segments, ctx, validation)
+                    .validate_decoded_object(Some(decoded), child_obj, walk, ctx, validation)
                     .await
             }
             Decoded::Map(map) => {
                 if map.has_colliding_keys {
+                    let path = walk.dotted();
                     if !validation.errors.errors().contains_key(path) {
                         add_error(
                             &mut validation.errors,
@@ -2037,31 +2092,29 @@ fn validate_decoded_children<'a>(
                     if validation.errors.is_full() {
                         return Ok(());
                     }
-                    let entry_path = child_path(path, entry_key);
-                    validation.remember_presentation(&entry_path, item_presentation);
                     let entry_raw = match raw {
                         Some(InputValue::Object(obj)) => obj.get(entry_key),
                         _ => None,
                     };
-                    let mut entry_segments = segments.to_vec();
-                    entry_segments.push(entry_key.clone());
-                    validate_decoded_entry(
+                    let prev_len = walk.push(entry_key);
+                    validation.remember_presentation(walk.dotted(), item_presentation);
+                    let result = validate_decoded_entry(
                         entry_val,
                         entry_raw,
-                        &entry_path,
-                        &entry_segments,
+                        walk,
+                        parent,
                         each_rules,
                         nullable_items,
                         item_presentation,
                         parent_object,
-                        parent_scope,
-                        parent_segments,
                         parent_rules,
                         parent_decoded,
                         ctx,
                         validation,
                     )
-                    .await?;
+                    .await;
+                    walk.pop(prev_len);
+                    result?;
                 }
                 Ok(())
             }
@@ -2072,55 +2125,50 @@ fn validate_decoded_children<'a>(
                         if validation.errors.is_full() {
                             return Ok(());
                         }
-                        let entry_path = child_path(path, &entry_key);
-                        validation.remember_presentation(&entry_path, item_presentation);
-                        let mut entry_segments = segments.to_vec();
-                        entry_segments.push(entry_key);
-                        validate_decoded_entry(
+                        let prev_len = walk.push_owned(entry_key);
+                        validation.remember_presentation(walk.dotted(), item_presentation);
+                        let result = validate_decoded_entry(
                             entry_val,
                             Some(entry_raw),
-                            &entry_path,
-                            &entry_segments,
+                            walk,
+                            parent,
                             each_rules,
                             nullable_items,
                             item_presentation,
                             parent_object,
-                            parent_scope,
-                            parent_segments,
                             parent_rules,
                             parent_decoded,
                             ctx,
                             validation,
                         )
-                        .await?;
+                        .await;
+                        walk.pop(prev_len);
+                        result?;
                     }
                 } else {
                     for (index, entry_val) in set.items.iter().enumerate() {
                         if validation.errors.is_full() {
                             return Ok(());
                         }
-                        let entry_key = index.to_string();
-                        let entry_path = child_path(path, &entry_key);
-                        validation.remember_presentation(&entry_path, item_presentation);
-                        let mut entry_segments = segments.to_vec();
-                        entry_segments.push(entry_key);
-                        validate_decoded_entry(
+                        let prev_len = walk.push_owned(index.to_string());
+                        validation.remember_presentation(walk.dotted(), item_presentation);
+                        let result = validate_decoded_entry(
                             entry_val,
                             None,
-                            &entry_path,
-                            &entry_segments,
+                            walk,
+                            parent,
                             each_rules,
                             nullable_items,
                             item_presentation,
                             parent_object,
-                            parent_scope,
-                            parent_segments,
                             parent_rules,
                             parent_decoded,
                             ctx,
                             validation,
                         )
-                        .await?;
+                        .await;
+                        walk.pop(prev_len);
+                        result?;
                     }
                 }
                 Ok(())
@@ -2146,55 +2194,50 @@ fn validate_decoded_children<'a>(
                         if validation.errors.is_full() {
                             return Ok(());
                         }
-                        let entry_path = child_path(path, &entry_key);
-                        validation.remember_presentation(&entry_path, item_presentation);
-                        let mut entry_segments = segments.to_vec();
-                        entry_segments.push(entry_key);
-                        validate_decoded_entry(
+                        let prev_len = walk.push_owned(entry_key);
+                        validation.remember_presentation(walk.dotted(), item_presentation);
+                        let result = validate_decoded_entry(
                             entry_val,
                             Some(entry_raw),
-                            &entry_path,
-                            &entry_segments,
+                            walk,
+                            parent,
                             each_rules,
                             nullable_items,
                             item_presentation,
                             parent_object,
-                            parent_scope,
-                            parent_segments,
                             parent_rules,
                             parent_decoded,
                             ctx,
                             validation,
                         )
-                        .await?;
+                        .await;
+                        walk.pop(prev_len);
+                        result?;
                     }
                 } else {
                     for (index, entry_val) in items.iter().enumerate() {
                         if validation.errors.is_full() {
                             return Ok(());
                         }
-                        let entry_key = index.to_string();
-                        let entry_path = child_path(path, &entry_key);
-                        validation.remember_presentation(&entry_path, item_presentation);
-                        let mut entry_segments = segments.to_vec();
-                        entry_segments.push(entry_key);
-                        validate_decoded_entry(
+                        let prev_len = walk.push_owned(index.to_string());
+                        validation.remember_presentation(walk.dotted(), item_presentation);
+                        let result = validate_decoded_entry(
                             entry_val,
                             None,
-                            &entry_path,
-                            &entry_segments,
+                            walk,
+                            parent,
                             each_rules,
                             nullable_items,
                             item_presentation,
                             parent_object,
-                            parent_scope,
-                            parent_segments,
                             parent_rules,
                             parent_decoded,
                             ctx,
                             validation,
                         )
-                        .await?;
+                        .await;
+                        walk.pop(prev_len);
+                        result?;
                     }
                 }
                 Ok(())
@@ -2206,13 +2249,11 @@ fn validate_decoded_children<'a>(
                 schema
                     .validate_raw(
                         raw_val,
-                        path,
-                        segments,
+                        walk,
+                        parent,
                         presentation,
                         Some(item_presentation),
                         parent_object,
-                        parent_scope,
-                        parent_segments,
                         parent_rules,
                         ctx,
                         validation,
@@ -2231,21 +2272,21 @@ fn validate_decoded_children<'a>(
 fn validate_decoded_entry<'a>(
     entry_val: &'a Decoded<'a>,
     entry_raw: Option<&'a InputValue>,
-    entry_path: &'a str,
-    entry_segments: &'a [String],
+    walk: &'a mut WalkPath,
+    parent: ParentScope,
     each_rules: Option<&'a [Rule]>,
     nullable_items: bool,
     item_presentation: &'a Presentation,
     parent_object: &'a InputObject,
-    parent_scope: &'a str,
-    parent_segments: &'a [String],
     parent_rules: &'a Rules,
     parent_decoded: Option<&'a Decoded<'a>>,
     ctx: &'a ValidateContext<'a>,
     validation: &'a mut Validation,
 ) -> std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'a>> {
     Box::pin(async move {
-        if let Some(&failure) = ctx.failed_paths.get(entry_path) {
+        if !ctx.failed_paths.is_empty()
+            && let Some(&failure) = ctx.failed_paths.get(walk.dotted())
+        {
             if let Some(rules) = each_rules {
                 let (decoded_for_err, filter): (Decoded<'_>, fn(&Rule) -> bool) = match failure {
                     DecodeFailure::MissingOrNull => (
@@ -2262,15 +2303,15 @@ fn validate_decoded_entry<'a>(
                     ),
                 };
                 let item = Field {
-                    name: entry_path,
+                    name: walk.dotted(),
                     value: entry_raw,
                     input: ctx.input,
                     decoded: &decoded_for_err,
                     decoded_object: parent_decoded,
                     object: parent_object,
                     key: None,
-                    scope: parent_scope,
-                    parent_segments,
+                    scope: walk.scope(parent),
+                    parent_segments: walk.parent_segments(parent),
                     rules: parent_rules,
                     presentation: item_presentation,
                     request: ctx.request,
@@ -2294,27 +2335,30 @@ fn validate_decoded_entry<'a>(
                 }
                 _ => None,
             };
-            let item = Field {
-                name: entry_path,
-                value: transformed_entry.as_ref().or(entry_raw),
-                input: ctx.input,
-                decoded: entry_val,
-                decoded_object: parent_decoded,
-                object: parent_object,
-                key: None,
-                scope: parent_scope,
-                parent_segments,
-                rules: parent_rules,
-                presentation: item_presentation,
-                request: ctx.request,
-                message_override: None,
-                from_type: false,
-                mode: ctx.mode,
-                is_option: entry_nullable,
-                confirm: None,
-                failed_paths: ctx.failed_paths,
+            let passed = {
+                let item = Field {
+                    name: walk.dotted(),
+                    value: transformed_entry.as_ref().or(entry_raw),
+                    input: ctx.input,
+                    decoded: entry_val,
+                    decoded_object: parent_decoded,
+                    object: parent_object,
+                    key: None,
+                    scope: walk.scope(parent),
+                    parent_segments: walk.parent_segments(parent),
+                    rules: parent_rules,
+                    presentation: item_presentation,
+                    request: ctx.request,
+                    message_override: None,
+                    from_type: false,
+                    mode: ctx.mode,
+                    is_option: entry_nullable,
+                    confirm: None,
+                    failed_paths: ctx.failed_paths,
+                };
+                validate_rules(rules, entry_nullable, &item, validation).await?
             };
-            if !validate_rules(rules, entry_nullable, &item, validation).await? {
+            if !passed {
                 return Ok(());
             }
         }
@@ -2325,16 +2369,14 @@ fn validate_decoded_entry<'a>(
         validate_decoded_children(
             entry_val,
             entry_raw,
-            entry_path,
-            entry_segments,
+            walk,
+            parent,
             item_presentation,
             &DEFAULT_PRESENTATION,
             None,
             false,
             None,
             parent_object,
-            parent_scope,
-            parent_segments,
             parent_rules,
             parent_decoded,
             ctx,
@@ -2380,13 +2422,11 @@ impl Schema {
     fn validate_raw<'a>(
         &'a self,
         value: &'a InputValue,
-        path: &'a str,
-        segments: &'a [String],
+        walk: &'a mut WalkPath,
+        parent: ParentScope,
         presentation: &'a Presentation,
         item_presentation: Option<&'a Presentation>,
         parent_object: &'a InputObject,
-        parent_scope: &'a str,
-        parent_segments: &'a [String],
         parent_rules: &'a Rules,
         ctx: &'a ValidateContext<'a>,
         validation: &'a mut Validation,
@@ -2399,15 +2439,15 @@ impl Schema {
                         if let Self::Values(rules) | Self::And(rules, _) = inner {
                             let decoded = Decoded::Raw(value);
                             let item = Field {
-                                name: path,
+                                name: walk.dotted(),
                                 value: Some(value),
                                 input: ctx.input,
                                 decoded: &decoded,
                                 decoded_object: None,
                                 object: parent_object,
                                 key: None,
-                                scope: parent_scope,
-                                parent_segments,
+                                scope: walk.scope(parent),
+                                parent_segments: walk.parent_segments(parent),
                                 rules: parent_rules,
                                 presentation,
                                 request: ctx.request,
@@ -2425,13 +2465,11 @@ impl Schema {
                     inner
                         .validate_raw(
                             value,
-                            path,
-                            segments,
+                            walk,
+                            parent,
                             presentation,
                             item_presentation,
                             parent_object,
-                            parent_scope,
-                            parent_segments,
                             parent_rules,
                             ctx,
                             validation,
@@ -2442,14 +2480,17 @@ impl Schema {
                     match value {
                         InputValue::Object(object) => {
                             rules
-                                .validate_decoded_object(None, object, path, segments, ctx, validation)
+                                .validate_decoded_object(None, object, walk, ctx, validation)
                                 .await?;
                         }
-                        _ if !validation.errors.errors().contains_key(path) => add_error(
-                            &mut validation.errors,
-                            path,
-                            shape_message(value).render(path, presentation, None),
-                        ),
+                        _ if !validation.errors.errors().contains_key(walk.dotted()) => {
+                            let path = walk.dotted();
+                            add_error(
+                                &mut validation.errors,
+                                path,
+                                shape_message(value).render(path, presentation, None),
+                            );
+                        }
                         _ => {}
                     }
                     Ok(())
@@ -2461,6 +2502,7 @@ impl Schema {
                         _ => None,
                     };
                     let Some(entries) = entries else {
+                        let path = walk.dotted();
                         if !validation.errors.errors().contains_key(path) {
                             add_error(
                                 &mut validation.errors,
@@ -2475,63 +2517,62 @@ impl Schema {
                         if validation.errors.is_full() {
                             return Ok(());
                         }
-                        let entry_path = child_path(path, &entry_key);
-                        validation.remember_presentation(&entry_path, entry_presentation);
-                        let mut entry_segments = segments.to_vec();
-                        entry_segments.push(entry_key);
-                        inner
+                        let prev_len = walk.push_owned(entry_key);
+                        validation.remember_presentation(walk.dotted(), entry_presentation);
+                        let result = inner
                             .validate_raw(
                                 entry_value,
-                                &entry_path,
-                                &entry_segments,
+                                walk,
+                                parent,
                                 entry_presentation,
                                 None,
                                 parent_object,
-                                parent_scope,
-                                parent_segments,
                                 parent_rules,
                                 ctx,
                                 validation,
                             )
-                            .await?;
+                            .await;
+                        walk.pop(prev_len);
+                        result?;
                     }
                     Ok(())
                 }
                 Self::And(rules, inner) => {
                     let decoded = Decoded::Raw(value);
-                    let item = Field {
-                        name: path,
-                        value: Some(value),
-                        input: ctx.input,
-                        decoded: &decoded,
-                        decoded_object: None,
-                        object: parent_object,
-                        key: None,
-                        scope: parent_scope,
-                        parent_segments,
-                        rules: parent_rules,
-                        presentation,
-                        request: ctx.request,
-                        message_override: None,
-                        from_type: false,
-                        mode: ctx.mode,
-                        is_option: false,
-                        confirm: None,
-                        failed_paths: ctx.failed_paths,
+                    let passed = {
+                        let item = Field {
+                            name: walk.dotted(),
+                            value: Some(value),
+                            input: ctx.input,
+                            decoded: &decoded,
+                            decoded_object: None,
+                            object: parent_object,
+                            key: None,
+                            scope: walk.scope(parent),
+                            parent_segments: walk.parent_segments(parent),
+                            rules: parent_rules,
+                            presentation,
+                            request: ctx.request,
+                            message_override: None,
+                            from_type: false,
+                            mode: ctx.mode,
+                            is_option: false,
+                            confirm: None,
+                            failed_paths: ctx.failed_paths,
+                        };
+                        validate_rules(rules, false, &item, validation).await?
                     };
-                    if !validate_rules(rules, false, &item, validation).await? {
+                    if !passed {
                         return Ok(());
                     }
                     inner
                         .validate_raw(
                             value,
-                            path,
-                            segments,
+                            walk,
+                            parent,
                             presentation,
                             item_presentation,
                             parent_object,
-                            parent_scope,
-                            parent_segments,
                             parent_rules,
                             ctx,
                             validation,
@@ -2541,15 +2582,15 @@ impl Schema {
                 Self::Values(rules) => {
                     let decoded = Decoded::Raw(value);
                     let item = Field {
-                        name: path,
+                        name: walk.dotted(),
                         value: Some(value),
                         input: ctx.input,
                         decoded: &decoded,
                         decoded_object: None,
                         object: parent_object,
                         key: None,
-                        scope: parent_scope,
-                        parent_segments,
+                        scope: walk.scope(parent),
+                        parent_segments: walk.parent_segments(parent),
                         rules: parent_rules,
                         presentation,
                         request: ctx.request,
@@ -2566,15 +2607,15 @@ impl Schema {
                 Self::Password => {
                     let decoded = Decoded::Raw(value);
                     let item = Field {
-                        name: path,
+                        name: walk.dotted(),
                         value: Some(value),
                         input: ctx.input,
                         decoded: &decoded,
                         decoded_object: None,
                         object: parent_object,
                         key: None,
-                        scope: parent_scope,
-                        parent_segments,
+                        scope: walk.scope(parent),
+                        parent_segments: walk.parent_segments(parent),
                         rules: parent_rules,
                         presentation,
                         request: ctx.request,
@@ -2927,13 +2968,18 @@ pub(super) fn child_path(prefix: &str, name: &str) -> String {
     }
 }
 
+/// Parses a canonical base-10 non-negative list index (no leading zeros or signs).
+pub(super) fn parse_list_index(key: &str) -> Option<usize> {
+    match key.as_bytes() {
+        [b'0'] => Some(0),
+        [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => key.parse::<usize>().ok(),
+        _ => None,
+    }
+}
+
 /// Whether `key` is a canonical base-10 non-negative list index (no leading zeros or signs).
 pub(super) fn is_list_index(key: &str) -> bool {
-    match key.as_bytes() {
-        [b'0'] => true,
-        [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => key.parse::<usize>().is_ok(),
-        _ => false,
-    }
+    parse_list_index(key).is_some()
 }
 
 /// Resolves the `index`-th decoded element of a list, matching `typed::deserialize_seq`'s

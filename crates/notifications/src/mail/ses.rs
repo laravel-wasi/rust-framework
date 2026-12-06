@@ -89,7 +89,6 @@ impl Transport for SesTransport {
             .client()
             .await
             .send_email()
-            .from_email_address(email.from().email())
             .destination(destination)
             .content(EmailContent::builder().raw(raw).build())
             .set_email_tags(Some(tags).filter(|tags| !tags.is_empty()))

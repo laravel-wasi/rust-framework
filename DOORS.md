@@ -8,7 +8,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 
 | | |
 |---|---|
-| Upstream release this branch sits on | `v0.1.6` (`7e1ad76`) |
+| Upstream release this branch sits on | `v0.2.0` (`9d3d535`) |
 | Upstream branch | `0.x` |
 
 ## Rules

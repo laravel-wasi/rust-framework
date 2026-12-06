@@ -13,9 +13,11 @@ use crate::errors::Status;
 use crate::http::input::{InputObject, InputValue};
 use crate::http::{Redirect, Request};
 
-// Validation and typed decoding stop at this many failed fields...
-// Otherwise a huge list of bad items makes the errors, and the response, many times larger than the input...
-const MAX_FAILED_FIELDS: usize = 1_000;
+// Validation and typed decoding stop at this many failed fields or bytes of keys and messages...
+// Otherwise a huge list of bad items, or a long key over many bad items, makes the errors and
+// response many times larger than the input...
+pub(crate) const MAX_FAILED_FIELDS: usize = 1_000;
+pub(crate) const MAX_ERROR_BYTES: usize = 256 * 1024;
 
 /// Field errors for invalid input, with messages keyed by field path, such as `user.email`.
 ///
@@ -43,14 +45,33 @@ const MAX_FAILED_FIELDS: usize = 1_000;
 /// that form. Errors without a form name belong to the `default` form. When a handler returns them
 /// after validating a type with `#[validate(form = "..")]`, such as with [`invalid!`], they belong
 /// to that type's form instead, like the rule errors from the same request.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Status)]
+#[derive(Clone, Default, Serialize, Deserialize, Status)]
 #[serde(transparent)]
 #[status(422)]
 pub struct InvalidInput {
     errors: IndexMap<String, Vec<String>>,
     #[serde(skip)]
     form: Option<String>,
+    #[serde(skip)]
+    bytes: usize,
 }
+
+impl fmt::Debug for InvalidInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InvalidInput")
+            .field("errors", &self.errors)
+            .field("form", &self.form)
+            .finish()
+    }
+}
+
+impl PartialEq for InvalidInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.errors == other.errors && self.form == other.form
+    }
+}
+
+impl Eq for InvalidInput {}
 
 impl InvalidInput {
     /// Returns an empty set of errors without a form name.
@@ -69,7 +90,19 @@ impl InvalidInput {
 
     /// Adds a message for a field, after any messages it already has.
     pub fn add(&mut self, field: impl Into<String>, message: impl Into<String>) -> &mut Self {
-        self.errors.entry(field.into()).or_default().push(message.into());
+        let field = field.into();
+        let message = message.into();
+        let message_len = message.len();
+        match self.errors.entry(field) {
+            indexmap::map::Entry::Occupied(mut entry) => {
+                self.bytes = self.bytes.saturating_add(message_len);
+                entry.get_mut().push(message);
+            }
+            indexmap::map::Entry::Vacant(entry) => {
+                self.bytes = self.bytes.saturating_add(entry.key().len()).saturating_add(message_len);
+                entry.insert(vec![message]);
+            }
+        }
         self
     }
 
@@ -85,9 +118,9 @@ impl InvalidInput {
         self.errors.is_empty()
     }
 
-    /// Whether as many fields have failed as validation and typed decoding report.
+    /// Whether as many fields or error bytes have accumulated as validation and typed decoding report.
     pub(crate) fn is_full(&self) -> bool {
-        self.errors.len() >= MAX_FAILED_FIELDS
+        self.errors.len() >= MAX_FAILED_FIELDS || self.bytes >= MAX_ERROR_BYTES
     }
 
     /// Names the form the errors belong to, for a page with several forms.

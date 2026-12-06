@@ -350,15 +350,48 @@ pub(crate) fn from_json_map(map: Map<String, Value>) -> InputObject {
 const MAX_JSON_DEPTH: usize = 128;
 
 /// Parses a validated raw JSON value into an [`InputValue`] in a single `O(N)` pass, preserving
-/// exact number text and enforcing [`MAX_JSON_DEPTH`].
-pub(crate) fn from_raw_json(raw: &serde_json::value::RawValue) -> serde_json::Result<InputValue> {
+/// exact number text and enforcing [`MAX_JSON_DEPTH`] and an optional cumulative key-byte budget.
+/// Returns the parsed value along with the cumulative key bytes counted across all keys and array
+/// indexes (each counted with its parent prefix).
+pub(crate) fn from_raw_json(
+    raw: &serde_json::value::RawValue,
+    max_key_bytes: Option<usize>,
+) -> Result<(InputValue, usize), Error> {
+    enum ParseError {
+        TooLarge(usize),
+        Invalid(serde_json::Error),
+    }
+
+    impl From<serde_json::Error> for ParseError {
+        fn from(error: serde_json::Error) -> Self {
+            Self::Invalid(error)
+        }
+    }
+
     struct Cursor<'a> {
         src: &'a str,
         pos: usize,
         depth: usize,
+        prefix: usize,
+        key_bytes: usize,
+        max_key_bytes: Option<usize>,
     }
 
     impl<'a> Cursor<'a> {
+        /// Counts a key of `len` bytes under the current prefix, then makes the key and a dot the
+        /// prefix of the keys in its value. Returns the prefix to restore after the value.
+        fn enter(&mut self, len: usize) -> Result<usize, ParseError> {
+            self.key_bytes = self.key_bytes.saturating_add(self.prefix.saturating_add(len));
+            if let Some(limit) = self.max_key_bytes
+                && self.key_bytes > limit
+            {
+                return Err(ParseError::TooLarge(limit));
+            }
+            let parent = self.prefix;
+            self.prefix = self.prefix.saturating_add(len).saturating_add(1);
+            Ok(parent)
+        }
+
         fn skip_ws(&mut self) {
             let bytes = self.src.as_bytes();
             while let Some(&byte) = bytes.get(self.pos) {
@@ -374,7 +407,7 @@ pub(crate) fn from_raw_json(raw: &serde_json::value::RawValue) -> serde_json::Re
             self.src.as_bytes().get(self.pos).copied()
         }
 
-        fn parse_value(&mut self) -> serde_json::Result<InputValue> {
+        fn parse_value(&mut self) -> Result<InputValue, ParseError> {
             self.skip_ws();
             match self.peek() {
                 Some(b'n') => {
@@ -389,11 +422,11 @@ pub(crate) fn from_raw_json(raw: &serde_json::value::RawValue) -> serde_json::Re
                     self.pos += 5;
                     Ok(InputValue::Bool(false))
                 }
-                Some(b'"') => self.parse_string().map(InputValue::String),
-                Some(b'-' | b'0'..=b'9') => self.parse_number().map(InputValue::Number),
+                Some(b'"') => Ok(InputValue::String(self.parse_string()?)),
+                Some(b'-' | b'0'..=b'9') => Ok(InputValue::Number(self.parse_number()?)),
                 Some(b'[') => self.parse_array(),
                 Some(b'{') => self.parse_object(),
-                _ => Err(serde::de::Error::custom("expected value")),
+                _ => Err(ParseError::Invalid(serde::de::Error::custom("expected value"))),
             }
         }
 
@@ -436,9 +469,11 @@ pub(crate) fn from_raw_json(raw: &serde_json::value::RawValue) -> serde_json::Re
             Ok(InputNumber(raw))
         }
 
-        fn parse_array(&mut self) -> serde_json::Result<InputValue> {
+        fn parse_array(&mut self) -> Result<InputValue, ParseError> {
             if self.depth >= MAX_JSON_DEPTH {
-                return Err(serde::de::Error::custom("recursion limit exceeded"));
+                return Err(ParseError::Invalid(serde::de::Error::custom(
+                    "recursion limit exceeded",
+                )));
             }
             self.depth += 1;
             self.pos += 1;
@@ -450,7 +485,10 @@ pub(crate) fn from_raw_json(raw: &serde_json::value::RawValue) -> serde_json::Re
                 return Ok(InputValue::Array(items));
             }
             loop {
+                let index = items.len();
+                let parent = self.enter(index.checked_ilog10().map_or(1, |digits| digits as usize + 1))?;
                 items.push(self.parse_value()?);
+                self.prefix = parent;
                 self.skip_ws();
                 match self.peek() {
                     Some(b',') => self.pos += 1,
@@ -459,14 +497,16 @@ pub(crate) fn from_raw_json(raw: &serde_json::value::RawValue) -> serde_json::Re
                         self.depth -= 1;
                         return Ok(InputValue::Array(items));
                     }
-                    _ => return Err(serde::de::Error::custom("expected `,` or `]`")),
+                    _ => return Err(ParseError::Invalid(serde::de::Error::custom("expected `,` or `]`"))),
                 }
             }
         }
 
-        fn parse_object(&mut self) -> serde_json::Result<InputValue> {
+        fn parse_object(&mut self) -> Result<InputValue, ParseError> {
             if self.depth >= MAX_JSON_DEPTH {
-                return Err(serde::de::Error::custom("recursion limit exceeded"));
+                return Err(ParseError::Invalid(serde::de::Error::custom(
+                    "recursion limit exceeded",
+                )));
             }
             self.depth += 1;
             self.pos += 1;
@@ -480,15 +520,19 @@ pub(crate) fn from_raw_json(raw: &serde_json::value::RawValue) -> serde_json::Re
             loop {
                 self.skip_ws();
                 if self.peek() != Some(b'"') {
-                    return Err(serde::de::Error::custom("expected object key string"));
+                    return Err(ParseError::Invalid(serde::de::Error::custom(
+                        "expected object key string",
+                    )));
                 }
                 let key = self.parse_string()?;
                 self.skip_ws();
                 if self.peek() != Some(b':') {
-                    return Err(serde::de::Error::custom("expected `:`"));
+                    return Err(ParseError::Invalid(serde::de::Error::custom("expected `:`")));
                 }
                 self.pos += 1;
+                let parent = self.enter(key.len())?;
                 let value = self.parse_value()?;
+                self.prefix = parent;
                 map.insert(key, value);
                 self.skip_ws();
                 match self.peek() {
@@ -498,23 +542,40 @@ pub(crate) fn from_raw_json(raw: &serde_json::value::RawValue) -> serde_json::Re
                         self.depth -= 1;
                         return Ok(InputValue::Object(map));
                     }
-                    _ => return Err(serde::de::Error::custom("expected `,` or `}`")),
+                    _ => return Err(ParseError::Invalid(serde::de::Error::custom("expected `,` or `}`"))),
                 }
             }
         }
+    }
+
+    fn parse(cursor: &mut Cursor<'_>) -> Result<InputValue, ParseError> {
+        let value = cursor.parse_value()?;
+        cursor.skip_ws();
+        if cursor.pos != cursor.src.len() {
+            return Err(ParseError::Invalid(serde::de::Error::custom("trailing characters")));
+        }
+        Ok(value)
     }
 
     let mut cursor = Cursor {
         src: raw.get(),
         pos: 0,
         depth: 0,
+        prefix: 0,
+        key_bytes: 0,
+        max_key_bytes,
     };
-    let value = cursor.parse_value()?;
-    cursor.skip_ws();
-    if cursor.pos != cursor.src.len() {
-        return Err(serde::de::Error::custom("trailing characters"));
-    }
-    Ok(value)
+    parse(&mut cursor)
+        .map(|value| (value, cursor.key_bytes))
+        .map_err(|error| match error {
+            ParseError::TooLarge(limit) => crate::http::middleware::limits::json_keys_too_large(limit),
+            ParseError::Invalid(error) => invalid_json(&error),
+        })
+}
+
+/// The `400` for a request body that isn't valid JSON.
+pub(crate) fn invalid_json(error: &dyn fmt::Display) -> Error {
+    crate::abort_with(http::StatusCode::BAD_REQUEST, format!("Invalid JSON body: {error}"))
 }
 
 /// Clones this input value without any [`InputValue::File`] entries, preserving exact number text.
@@ -1120,7 +1181,7 @@ mod tests {
             "nested": [true, false, null, -0, 1e400]
         }"#;
         let raw: &serde_json::value::RawValue = serde_json::from_str(json).unwrap();
-        let parsed = from_raw_json(raw).unwrap();
+        let (parsed, _) = from_raw_json(raw, None).unwrap();
         assert_eq!(parsed.get("plain").and_then(InputValue::as_str), Some("hello"));
         assert_eq!(parsed.get("escaped").and_then(InputValue::as_str), Some("line1\n$ok"));
         assert_eq!(
@@ -1143,10 +1204,24 @@ mod tests {
 
         let ok_depth = format!("{}{}", "[".repeat(MAX_JSON_DEPTH), "]".repeat(MAX_JSON_DEPTH));
         let ok_raw: &serde_json::value::RawValue = serde_json::from_str(&ok_depth).unwrap();
-        assert!(from_raw_json(ok_raw).is_ok());
+        assert!(from_raw_json(ok_raw, None).is_ok());
 
         let too_deep = format!("{}{}", "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1));
         let too_deep_raw: &serde_json::value::RawValue = serde_json::from_str(&too_deep).unwrap();
-        assert!(from_raw_json(too_deep_raw).is_err());
+        let err = from_raw_json(too_deep_raw, Some(1024 * 1024)).unwrap_err();
+        assert_eq!(err.status(), http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn from_raw_json_counts_nested_key_bytes_and_restores_sibling_prefixes() {
+        let json = r#"{"outer":{"inner":[10,20]},"sibling":[0,0,0]}"#;
+        // outer (5) + outer.inner (11) + outer.inner.0 (13) + outer.inner.1 (13)
+        // + sibling (7) + sibling.0 (9) + sibling.1 (9) + sibling.2 (9) = 76
+        let raw: &serde_json::value::RawValue = serde_json::from_str(json).unwrap();
+        let (_, key_bytes) = from_raw_json(raw, Some(76)).unwrap();
+        assert_eq!(key_bytes, 76);
+
+        let err = from_raw_json(raw, Some(75)).unwrap_err();
+        assert_eq!(err.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

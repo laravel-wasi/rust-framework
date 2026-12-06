@@ -67,7 +67,6 @@ pub(crate) fn expand_json(input: DeriveInput) -> TokenStream {
                 fn project<'__laravel_a>(
                     &'__laravel_a self,
                     _: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
-                    _: &str,
                     _: &::laravel::validation::__private::ProjectContext,
                 ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
                     ::laravel::validation::__private::project_json(self)
@@ -116,7 +115,6 @@ pub(crate) fn expand_enum(input: DeriveInput) -> syn::Result<TokenStream> {
             fn project<'__laravel_a>(
                 &'__laravel_a self,
                 _: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
-                _: &str,
                 _: &::laravel::validation::__private::ProjectContext,
             ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
                 ::laravel::validation::__private::project_enum(self)
@@ -270,10 +268,9 @@ pub(crate) fn expand_newtype(input: DeriveInput) -> syn::Result<TokenStream> {
             fn project<'__laravel_a>(
                 &'__laravel_a self,
                 raw: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
-                path: &str,
                 ctx: &::laravel::validation::__private::ProjectContext,
             ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
-                ::laravel::validation::__private::Project::project(&self.#member, raw, path, ctx)
+                ::laravel::validation::__private::Project::project(&self.#member, raw, ctx)
             }
 
             fn transform(&mut self) {
