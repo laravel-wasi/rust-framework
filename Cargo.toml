@@ -101,6 +101,10 @@ path = "tests/suite_notifications_wasi.rs"
 name = "d7_wasi"
 path = "tests/suite_d7_wasi.rs"
 
+[[test]]
+name = "storage_wasi"
+path = "tests/suite_storage_wasi.rs"
+
 [features]
 default = ["runtime-native", "inertia", "minijinja"]
 ## Native Tokio multi-thread runtime (default).

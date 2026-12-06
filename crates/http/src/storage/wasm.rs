@@ -17,13 +17,17 @@ mod error;
 mod keys;
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use futures_util::{Stream, StreamExt as _};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
 pub use self::error::{InvalidPath, NotFound, TooLarge};
 use self::keys::{entries, normalize};
@@ -46,6 +50,18 @@ pub struct Metadata {
     pub content_type: Option<String>,
     /// When the file was last modified, or `None` when the disk doesn't report it.
     pub last_modified: Option<SystemTime>,
+}
+
+impl Metadata {
+    /// Creates file metadata from its parts (for external [`BlobBackend`] implementations).
+    #[must_use]
+    pub const fn new(size: u64, content_type: Option<String>, last_modified: Option<SystemTime>) -> Self {
+        Self {
+            size,
+            content_type,
+            last_modified,
+        }
+    }
 }
 
 /// An open file, which [`Disk::read_stream`] returns.
@@ -102,6 +118,195 @@ impl<const N: usize> Contents for &[u8; N] {
     }
 }
 
+/// An object read from a [`BlobBackend`]: its metadata, optional ETag, and bytes.
+pub type BlobEntry = (Metadata, Option<String>, Bytes);
+
+/// An asynchronous object-storage backend for WebAssembly disks (such as Cloudflare R2 via
+/// `laravel-wasi-platform`, or [`MemoryBlobBackend`] for tests).
+pub trait BlobBackend: Send + Sync + std::fmt::Debug + 'static {
+    /// Reads an object's metadata, optional ETag, and bytes, or `None` when absent.
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<BlobEntry>>>;
+
+    /// Reads an object's metadata, or `None` when absent.
+    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Metadata>>>;
+
+    /// Writes `bytes` at `key`, replacing any existing object.
+    fn put<'a>(&'a self, key: &'a str, bytes: Bytes, content_type: Option<String>) -> BoxFuture<'a, Result<()>>;
+
+    /// Deletes the object at `key`. Deleting a missing key succeeds.
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>>;
+
+    /// Deletes `key` only when its current ETag matches `etag`, returning `true` when deleted.
+    ///
+    /// Backends that do not support conditional deletes may rely on the default implementation,
+    /// which deletes unconditionally.
+    fn delete_if<'a>(&'a self, key: &'a str, _etag: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            self.delete(key).await?;
+            Ok(true)
+        })
+    }
+
+    /// Lists all keys beginning with `prefix` (or every key when `prefix` is empty).
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>>;
+}
+
+/// An in-memory [`BlobBackend`] for tests and ephemeral disks on WebAssembly.
+#[derive(Debug, Default)]
+pub struct MemoryBlobBackend {
+    objects: Mutex<BTreeMap<String, MemoryObject>>,
+    next_etag: AtomicU64,
+}
+
+#[derive(Debug, Clone)]
+struct MemoryObject {
+    bytes: Bytes,
+    content_type: Option<String>,
+    etag: String,
+}
+
+impl MemoryBlobBackend {
+    /// Creates an empty in-memory blob backend.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl BlobBackend for MemoryBlobBackend {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<BlobEntry>>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            let objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+            Ok(objects.get(&key).map(|obj| {
+                let meta = Metadata {
+                    size: obj.bytes.len() as u64,
+                    content_type: obj.content_type.clone(),
+                    last_modified: None,
+                };
+                (meta, Some(obj.etag.clone()), obj.bytes.clone())
+            }))
+        })
+    }
+
+    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Metadata>>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            let objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+            Ok(objects.get(&key).map(|obj| Metadata {
+                size: obj.bytes.len() as u64,
+                content_type: obj.content_type.clone(),
+                last_modified: None,
+            }))
+        })
+    }
+
+    fn put<'a>(&'a self, key: &'a str, bytes: Bytes, content_type: Option<String>) -> BoxFuture<'a, Result<()>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            let etag = format!("mem-{}", self.next_etag.fetch_add(1, Ordering::Relaxed) + 1);
+            let mut objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+            objects.insert(
+                key,
+                MemoryObject {
+                    bytes,
+                    content_type,
+                    etag,
+                },
+            );
+            Ok(())
+        })
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            let mut objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+            objects.remove(&key);
+            Ok(())
+        })
+    }
+
+    fn delete_if<'a>(&'a self, key: &'a str, etag: &'a str) -> BoxFuture<'a, Result<bool>> {
+        let key = key.to_owned();
+        let etag = etag.to_owned();
+        Box::pin(async move {
+            let mut objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+            if objects.get(&key).is_some_and(|obj| obj.etag == etag) {
+                objects.remove(&key);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        let prefix = prefix.to_owned();
+        Box::pin(async move {
+            let objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+            Ok(objects.keys().filter(|k| k.starts_with(&prefix)).cloned().collect())
+        })
+    }
+}
+
+/// A fake disk for tests, which [`storage::fake`](fake) returns.
+#[derive(Clone, Debug)]
+pub struct FakeDisk(Disk);
+
+impl Deref for FakeDisk {
+    type Target = Disk;
+    fn deref(&self) -> &Disk {
+        &self.0
+    }
+}
+
+impl FakeDisk {
+    /// Asserts that a file exists.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the file is absent or the existence check fails.
+    pub async fn assert_exists(&self, path: &str) {
+        assert!(
+            self.exists(path)
+                .await
+                .unwrap_or_else(|error| panic!("storage existence check for `{path}` failed: {error}")),
+            "expected storage file `{path}` to exist"
+        );
+    }
+
+    /// Asserts that a file is missing.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the file exists or the existence check fails.
+    pub async fn assert_missing(&self, path: &str) {
+        assert!(
+            self.missing(path)
+                .await
+                .unwrap_or_else(|error| panic!("storage existence check for `{path}` failed: {error}")),
+            "expected storage file `{path}` to be missing"
+        );
+    }
+
+    /// Asserts that a file's contents are exactly `expected`. Reads up to 8 MiB.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the file can't be read or its contents differ.
+    pub async fn assert_contents(&self, path: &str, expected: impl AsRef<[u8]>) {
+        assert_eq!(
+            self.get(path)
+                .await
+                .unwrap_or_else(|error| panic!("storage read of `{path}` failed: {error}"))
+                .as_ref(),
+            expected.as_ref(),
+            "unexpected storage file contents for `{path}`"
+        );
+    }
+}
+
 /// The application's disks, by name.
 #[derive(Debug)]
 pub struct StorageManager {
@@ -119,11 +324,39 @@ impl StorageManager {
         }
     }
 
-    /// Returns the host's disk with this name. The first lookup opens it, and later lookups share it.
+    /// Registers a pre-built [`Disk`] under `name`, replacing any existing disk with that name.
+    pub fn register_disk(&self, name: impl Into<String>, disk: Disk) {
+        let mut disks = self.disks.lock().unwrap_or_else(PoisonError::into_inner);
+        disks.insert(name.into(), disk);
+    }
+
+    /// Registers an asynchronous [`BlobBackend`] (such as Cloudflare R2) under `name` and returns
+    /// the resulting [`Disk`].
+    pub fn register_backend(&self, name: impl Into<String>, backend: Arc<dyn BlobBackend>) -> Disk {
+        let name = name.into();
+        let disk = Disk::from_backend(name.clone(), backend);
+        self.register_disk(name, disk.clone());
+        disk
+    }
+
+    /// Replaces `name` with an in-memory [`FakeDisk`] for tests.
     ///
     /// # Errors
     ///
-    /// Fails when the host serves no disk by that name, or without the `host-blob` feature.
+    /// Never fails on WebAssembly.
+    #[track_caller]
+    pub fn fake(&self, name: &str) -> Result<FakeDisk> {
+        let disk = self.register_backend(name, Arc::new(MemoryBlobBackend::new()));
+        Ok(FakeDisk(disk))
+    }
+
+    /// Returns the disk with this name. Registered backends (such as R2 or fakes) take precedence;
+    /// otherwise, with the `host-blob` feature on WASI, the host's disk is opened on first lookup.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no disk is registered under that name and the host serves no disk by that name
+    /// (or `host-blob` is not enabled).
     #[track_caller]
     pub fn disk(&self, name: &str) -> Result<Disk> {
         let mut disks = self.disks.lock().unwrap_or_else(PoisonError::into_inner);
@@ -132,7 +365,8 @@ impl StorageManager {
         }
         let disk = Disk(Arc::new(Inner {
             name: name.to_owned(),
-            store: Store::open(name)?,
+            store: Store::open_host(name)?,
+            public_url: None,
         }));
         disks.insert(name.to_owned(), disk.clone());
         Ok(disk)
@@ -149,7 +383,8 @@ impl StorageManager {
     }
 }
 
-/// A disk the host keeps objects on. Clones are cheap and share the same disk.
+/// A disk that keeps objects on WebAssembly (host-blob, Cloudflare R2, or an in-memory backend).
+/// Clones are cheap and share the same disk.
 #[derive(Clone, Debug)]
 pub struct Disk(Arc<Inner>);
 
@@ -157,13 +392,71 @@ pub struct Disk(Arc<Inner>);
 struct Inner {
     name: String,
     store: Store,
+    public_url: Option<String>,
 }
 
+const URL_SEGMENT: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
 impl Disk {
+    /// Creates a [`Disk`] backed by an asynchronous [`BlobBackend`] (such as Cloudflare R2).
+    #[must_use]
+    pub fn from_backend(name: impl Into<String>, backend: Arc<dyn BlobBackend>) -> Self {
+        Self(Arc::new(Inner {
+            name: name.into(),
+            store: Store::Backend(backend),
+            public_url: None,
+        }))
+    }
+
+    /// Returns a copy of this disk configured to build public URLs under `base_url`
+    /// (for example `"https://cdn.example.com"`).
+    #[must_use]
+    pub fn with_public_url(&self, base_url: impl Into<String>) -> Self {
+        let base = base_url.into().trim_end_matches('/').to_owned();
+        Self(Arc::new(Inner {
+            name: self.0.name.clone(),
+            store: self.0.store.clone(),
+            public_url: (!base.is_empty()).then_some(base),
+        }))
+    }
+
     /// The disk's name.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.0.name
+    }
+
+    /// Builds the public URL for `path` when the disk was configured with
+    /// [`with_public_url`](Self::with_public_url).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`] for an invalid path, or when the disk has no public URL.
+    #[track_caller]
+    pub fn url(&self, path: &str) -> Result<String> {
+        let path = normalize(path, false)?;
+        let Some(base) = self.0.public_url.as_deref() else {
+            return Err(crate::error::fail(format!(
+                "disk `{}` has no public URL configured",
+                self.0.name
+            )));
+        };
+        let encoded = path
+            .split('/')
+            .map(|seg| utf8_percent_encode(seg, URL_SEGMENT).to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        Ok(format!("{base}/{encoded}"))
     }
 
     /// Writes `contents` to a file, replacing any file there. Its MIME type is guessed from its extension.
@@ -177,7 +470,7 @@ impl Disk {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
             let content_type = mime_guess::from_path(&path).first_raw().map(str::to_owned);
-            self.0.store.put(&path, &bytes, content_type.as_deref())
+            self.0.store.put(&path, bytes, content_type).await
         })
     }
 
@@ -200,7 +493,7 @@ impl Disk {
                 bytes.extend_from_slice(&chunk.map_err(Into::into)?);
             }
             let content_type = mime_guess::from_path(&path).first_raw().map(str::to_owned);
-            self.0.store.put(&path, &bytes, content_type.as_deref())
+            self.0.store.put(&path, Bytes::from(bytes), content_type).await
         })
     }
 
@@ -214,7 +507,7 @@ impl Disk {
     pub fn read_stream(&self, path: &str) -> impl Future<Output = Result<ReadFile>> + Send {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
-            let (metadata, _, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
+            let (metadata, _, bytes) = self.0.store.get(&path).await?.ok_or_else(|| error::not_found(&path))?;
             Ok(ReadFile {
                 metadata,
                 stream: Box::pin(futures_util::stream::once(async move { Ok(bytes) })),
@@ -242,11 +535,11 @@ impl Disk {
     pub fn get_with_limit(&self, path: &str, limit: u64) -> impl Future<Output = Result<Bytes>> + Send {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
-            let metadata = self.0.store.head(&path)?.ok_or_else(|| error::not_found(&path))?;
+            let metadata = self.0.store.head(&path).await?.ok_or_else(|| error::not_found(&path))?;
             if metadata.size > limit {
                 return Err(error::too_large(limit));
             }
-            let (_, _, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
+            let (_, _, bytes) = self.0.store.get(&path).await?.ok_or_else(|| error::not_found(&path))?;
             if bytes.len() as u64 > limit {
                 return Err(error::too_large(limit));
             }
@@ -277,7 +570,7 @@ impl Disk {
     pub fn metadata(&self, path: &str) -> impl Future<Output = Result<Metadata>> + Send {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
-            self.0.store.head(&path)?.ok_or_else(|| error::not_found(&path))
+            self.0.store.head(&path).await?.ok_or_else(|| error::not_found(&path))
         })
     }
 
@@ -290,7 +583,7 @@ impl Disk {
     pub fn exists(&self, path: &str) -> impl Future<Output = Result<bool>> + Send {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
-            Ok(self.0.store.head(&path)?.is_some())
+            Ok(self.0.store.head(&path).await?.is_some())
         })
     }
 
@@ -343,7 +636,7 @@ impl Disk {
     pub fn delete(&self, path: &str) -> impl Future<Output = Result<()>> + Send {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
-            self.0.store.delete(&path)
+            self.0.store.delete(&path).await
         })
     }
 
@@ -392,18 +685,20 @@ impl Disk {
         let path = normalize(path, false)?;
         let to = normalize(to, false)?;
         // The host knows when two keys are one file: through a link, or two disks on one directory or bucket.
-        if (self.0.name == destination.0.name && path == to)
+        // For async backends, `same_object` compares the underlying `Arc<dyn BlobBackend>` pointer so two
+        // independent backends that happen to share a disk name can still transfer files between each other.
+        if (Arc::ptr_eq(&self.0, &destination.0) && path == to)
             || self.0.store.same_object(&path, &destination.0.store, &to)?
         {
             return Err(error::invalid_path(&path, "can't transfer a file onto itself"));
         }
-        let (metadata, etag, bytes) = self.0.store.get(&path)?.ok_or_else(|| error::not_found(&path))?;
-        destination.0.store.put(&to, &bytes, metadata.content_type.as_deref())?;
+        let (metadata, etag, bytes) = self.0.store.get(&path).await?.ok_or_else(|| error::not_found(&path))?;
+        destination.0.store.put(&to, bytes, metadata.content_type).await?;
         if delete {
             // Deletes only what was copied: a write that replaced the source meanwhile is kept.
             let deleted = match etag {
-                Some(etag) => self.0.store.delete_if(&path, &etag)?,
-                None => self.0.store.delete(&path).map(|()| true)?,
+                Some(etag) => self.0.store.delete_if(&path, &etag).await?,
+                None => self.0.store.delete(&path).await.map(|()| true)?,
             };
             if !deleted {
                 return Err(crate::error::fail(format!(
@@ -442,13 +737,21 @@ impl Disk {
 
     #[track_caller]
     fn list(&self, path: &str, recursive: bool, directories: bool) -> EntryStream {
-        let entries = normalize(path, true).and_then(|path| {
-            let prefix = if path.is_empty() { path } else { format!("{path}/") };
-            let keys = self.0.store.list(&prefix)?;
-            Ok(entries(&prefix, &keys, recursive, directories))
-        });
-        match entries {
-            Ok(entries) => Box::pin(futures_util::stream::iter(entries.into_iter().map(Ok))),
+        match normalize(path, true) {
+            Ok(path) => {
+                let prefix = if path.is_empty() { path } else { format!("{path}/") };
+                let store = self.0.store.clone();
+                Box::pin(
+                    futures_util::stream::once(async move {
+                        let keys = store.list(&prefix).await?;
+                        Ok::<_, crate::Error>(entries(&prefix, &keys, recursive, directories))
+                    })
+                    .flat_map(|res| match res {
+                        Ok(items) => futures_util::stream::iter(items.into_iter().map(Ok).collect::<Vec<_>>()),
+                        Err(err) => futures_util::stream::iter(vec![Err(err)]),
+                    }),
+                )
+            }
             Err(error) => Box::pin(futures_util::stream::once(async { Err(error) })),
         }
     }
@@ -472,7 +775,7 @@ impl Disk {
     pub fn directory_exists(&self, path: &str) -> impl Future<Output = Result<bool>> + Send {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
-            Ok(!self.0.store.list(&format!("{path}/"))?.is_empty())
+            Ok(!self.0.store.list(&format!("{path}/")).await?.is_empty())
         })
     }
 
@@ -486,8 +789,8 @@ impl Disk {
     pub fn delete_directory(&self, path: &str) -> impl Future<Output = Result<()>> + Send {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
-            for key in self.0.store.list(&format!("{path}/"))? {
-                self.0.store.delete(&key)?;
+            for key in self.0.store.list(&format!("{path}/")).await? {
+                self.0.store.delete(&key).await?;
             }
             Ok(())
         })
@@ -510,19 +813,93 @@ mod bindings {
     });
 }
 
-/// The host's disk.
-#[cfg(all(target_os = "wasi", feature = "host-blob"))]
-struct Store {
-    name: String,
-    disk: bindings::laravel_wasi::blob::store::Disk,
+/// Backing store for a WebAssembly [`Disk`]: either the laravel-wasi host's `laravel-wasi:blob`
+/// interface (when `host-blob` is enabled on WASI) or an asynchronous [`BlobBackend`] (such as
+/// Cloudflare R2 or [`MemoryBlobBackend`]).
+#[derive(Clone, Debug)]
+enum Store {
+    #[cfg(all(target_os = "wasi", feature = "host-blob"))]
+    Host(Arc<host::HostStore>),
+    Backend(Arc<dyn BlobBackend>),
 }
 
-#[cfg(all(target_os = "wasi", feature = "host-blob"))]
-impl std::fmt::Debug for Store {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Store")
-            .field("name", &self.name)
-            .finish_non_exhaustive()
+impl Store {
+    #[track_caller]
+    fn open_host(name: &str) -> Result<Self> {
+        #[cfg(all(target_os = "wasi", feature = "host-blob"))]
+        {
+            Ok(Self::Host(Arc::new(host::HostStore::open(name)?)))
+        }
+        #[cfg(not(all(target_os = "wasi", feature = "host-blob")))]
+        {
+            Err(crate::error::fail(format!(
+                "the `{name}` disk is not available: on WebAssembly, register a backend (such as Cloudflare R2) with \
+                 `storage::register_backend`, use `storage::fake`, or build with the `host-blob` feature for the \
+                 laravel-wasi host"
+            )))
+        }
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<BlobEntry>> {
+        match self {
+            #[cfg(all(target_os = "wasi", feature = "host-blob"))]
+            Self::Host(host) => host.get(key),
+            Self::Backend(backend) => backend.get(key).await,
+        }
+    }
+
+    async fn delete_if(&self, key: &str, etag: &str) -> Result<bool> {
+        match self {
+            #[cfg(all(target_os = "wasi", feature = "host-blob"))]
+            Self::Host(host) => host.delete_if(key, etag),
+            Self::Backend(backend) => backend.delete_if(key, etag).await,
+        }
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<Metadata>> {
+        match self {
+            #[cfg(all(target_os = "wasi", feature = "host-blob"))]
+            Self::Host(host) => host.head(key),
+            Self::Backend(backend) => backend.head(key).await,
+        }
+    }
+
+    async fn put(&self, key: &str, bytes: Bytes, content_type: Option<String>) -> Result<()> {
+        match self {
+            #[cfg(all(target_os = "wasi", feature = "host-blob"))]
+            Self::Host(host) => host.put(key, &bytes, content_type.as_deref()),
+            Self::Backend(backend) => backend.put(key, bytes, content_type).await,
+        }
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        match self {
+            #[cfg(all(target_os = "wasi", feature = "host-blob"))]
+            Self::Host(host) => host.delete(key),
+            Self::Backend(backend) => backend.delete(key).await,
+        }
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "wasi", feature = "host-blob")),
+        allow(clippy::unnecessary_wraps, reason = "host-blob's same_object is fallible")
+    )]
+    fn same_object(&self, key: &str, other: &Self, other_key: &str) -> Result<bool> {
+        match (self, other) {
+            #[cfg(all(target_os = "wasi", feature = "host-blob"))]
+            (Self::Host(left), Self::Host(right)) => left.same_object(key, right, other_key),
+            (Self::Backend(left), Self::Backend(right)) => Ok(Arc::ptr_eq(left, right) && key == other_key),
+            #[cfg(all(target_os = "wasi", feature = "host-blob"))]
+            _ => Ok(false),
+        }
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        match self {
+            #[cfg(all(target_os = "wasi", feature = "host-blob"))]
+            Self::Host(host) => host.list(prefix),
+            Self::Backend(backend) => backend.list(prefix).await,
+        }
     }
 }
 
@@ -533,8 +910,21 @@ mod host {
     use bytes::Bytes;
 
     use super::bindings::laravel_wasi::blob::store;
-    use super::{Metadata, Store, error};
+    use super::{Metadata, error};
     use crate::Result;
+
+    pub(super) struct HostStore {
+        name: String,
+        disk: store::Disk,
+    }
+
+    impl std::fmt::Debug for HostStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("HostStore")
+                .field("name", &self.name)
+                .finish_non_exhaustive()
+        }
+    }
 
     #[track_caller]
     fn fail(disk: &str, key: &str, problem: store::Error) -> crate::Error {
@@ -559,7 +949,7 @@ mod host {
         }
     }
 
-    impl Store {
+    impl HostStore {
         #[track_caller]
         pub(super) fn open(name: &str) -> Result<Self> {
             let disk = store::Disk::open(name).map_err(|problem| fail(name, "", problem))?;
@@ -624,51 +1014,6 @@ mod host {
     }
 }
 
-/// No disk: there is no host to keep files on.
-#[cfg(not(all(target_os = "wasi", feature = "host-blob")))]
-#[derive(Debug)]
-enum Store {}
-
-#[cfg(not(all(target_os = "wasi", feature = "host-blob")))]
-#[allow(clippy::unused_self, clippy::trivially_copy_pass_by_ref)]
-impl Store {
-    #[track_caller]
-    fn open(name: &str) -> Result<Self> {
-        Err(crate::error::fail(format!(
-            "the `{name}` disk is not available: on WebAssembly, disks need the laravel-wasi host and the `host-blob` \
-             feature"
-        )))
-    }
-
-    fn get(&self, _key: &str) -> Result<Option<(Metadata, Option<String>, Bytes)>> {
-        match *self {}
-    }
-
-    fn delete_if(&self, _key: &str, _etag: &str) -> Result<bool> {
-        match *self {}
-    }
-
-    fn head(&self, _key: &str) -> Result<Option<Metadata>> {
-        match *self {}
-    }
-
-    fn put(&self, _key: &str, _bytes: &[u8], _content_type: Option<&str>) -> Result<()> {
-        match *self {}
-    }
-
-    fn delete(&self, _key: &str) -> Result<()> {
-        match *self {}
-    }
-
-    fn same_object(&self, _key: &str, _other: &Self, _other_key: &str) -> Result<bool> {
-        match *self {}
-    }
-
-    fn list(&self, _prefix: &str) -> Result<Vec<String>> {
-        match *self {}
-    }
-}
-
 /// Resolves the application's storage manager from the application context.
 ///
 /// # Panics
@@ -705,6 +1050,39 @@ pub fn disk(name: &str) -> Result<Disk> {
 #[track_caller]
 pub fn default_disk() -> Result<Disk> {
     manager().default_disk()
+}
+
+/// Replaces `name` with an in-memory [`FakeDisk`] for tests.
+///
+/// # Errors
+///
+/// Never fails on WebAssembly.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
+pub fn fake(name: &str) -> Result<FakeDisk> {
+    manager().fake(name)
+}
+
+/// Registers a pre-built [`Disk`] under `name`, replacing any existing disk with that name.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+pub fn register_disk(name: impl Into<String>, disk: Disk) {
+    manager().register_disk(name, disk);
+}
+
+/// Registers an asynchronous [`BlobBackend`] (such as Cloudflare R2) under `name` and returns the
+/// resulting [`Disk`].
+///
+/// # Panics
+///
+/// Panics outside an application context.
+pub fn register_backend(name: impl Into<String>, backend: Arc<dyn BlobBackend>) -> Disk {
+    manager().register_backend(name, backend)
 }
 
 #[doc(hidden)]
