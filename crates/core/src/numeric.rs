@@ -243,7 +243,7 @@ impl fmt::Display for Decimal {
         // BigDecimal switches to an exponent past a few leading or trailing zeros (`0.0000001` is
         // `1E-7`), so write plain digits whenever they would parse back as a `Decimal`...
         if formatter.precision().is_some()
-            || self.0.is_zero()
+            || (self.0.is_zero() && self.0.fractional_digit_count() <= 0)
             || plain_digit_count(&self.0) > MAX_DECIMAL_DIGITS as u128
         {
             return self.0.fmt(formatter);
@@ -532,7 +532,7 @@ mod tests {
             ("-5e-7", "-0.0000005"),
             ("1e20", "100000000000000000000"),
             ("0e500", "0"),
-            ("-0.000", "0"),
+            ("-0.000", "0.000"),
             ("19.99", "19.99"),
         ] {
             let value: Decimal = text.parse().unwrap();
@@ -558,6 +558,61 @@ mod tests {
         assert_eq!(long.to_string().parse::<Decimal>().unwrap(), long);
         let extreme = Decimal::from_bigdecimal(BigDecimal::new(1.into(), i64::MAX));
         assert_eq!(extreme.to_string(), "1E-9223372036854775807");
+    }
+
+    #[test]
+    fn zero_keeps_its_scale_like_non_zero_values() {
+        for (text, expected) in [
+            ("0.00", "0.00"),
+            ("0.0", "0.0"),
+            ("-0.00", "0.00"),
+            ("+0.00", "0.00"),
+            (".00", "0.00"),
+            ("0", "0"),
+            ("-0", "0"),
+            ("0e-3", "0.000"),
+            ("0e500", "0"),
+            ("0.000000000000000000000000000000", "0.000000000000000000000000000000"),
+            ("3.00", "3.00"),
+            ("10.50", "10.50"),
+            ("-10.50", "-10.50"),
+            ("123456789012345678901234567890.00", "123456789012345678901234567890.00"),
+            ("0.0000000001", "0.0000000001"),
+        ] {
+            let value: Decimal = text.parse().unwrap();
+            assert_eq!(value.to_string(), expected, "{text}");
+            assert_eq!(
+                serde_json::to_string(&value).unwrap(),
+                format!("\"{expected}\""),
+                "{text}"
+            );
+            assert_eq!(expected.parse::<Decimal>().unwrap(), value, "{text}");
+        }
+
+        let price: Decimal = "3.00".parse().unwrap();
+        assert_eq!((&price - &price).to_string(), "0.00");
+        assert_eq!((&price * Decimal::from(0)).to_string(), "0.00");
+        assert_eq!(Decimal::default().to_string(), "0");
+        assert_eq!(Decimal::from(0).with_scale(2).to_string(), "0.00");
+        assert_eq!("0.004".parse::<Decimal>().unwrap().round(2).to_string(), "0.00");
+
+        let zero: Decimal = "0.00".parse().unwrap();
+        assert_eq!(format!("{zero:>6}"), "  0.00");
+        assert_eq!(format!("{zero:+}"), "+0.00");
+        assert_eq!(format!("{zero:.1}"), "0.0");
+        assert_eq!(format!("{zero:.3}"), "0.000");
+
+        #[derive(serde::Serialize)]
+        struct Balance {
+            amount: Decimal,
+        }
+        assert_eq!(
+            serde_json::to_string(&Balance { amount: zero }).unwrap(),
+            r#"{"amount":"0.00"}"#
+        );
+
+        let unbounded = Decimal::from_bigdecimal(BigDecimal::new(0.into(), 5000));
+        assert_eq!(unbounded.to_string(), "0");
     }
 
     #[test]

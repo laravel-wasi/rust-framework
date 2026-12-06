@@ -28,7 +28,8 @@ use crate::time::ExactDuration;
 /// `Content-Length` is larger, the request fails with `413 Content Too Large` before the route's
 /// middleware and handler run, whether or not they read the body. When a body arrives without a
 /// length, the request fails once the input, an extractor such as `Json`, or a middleware reads
-/// past the limit.
+/// past the limit. For JSON bodies, `LimitBody` also caps the cumulative byte length of all keys
+/// (each counted with its enclosing keys) at ten times the body limit (20 MB by default).
 ///
 /// Multipart forms, whose files stream to disk, are held to [`LimitUploads`] instead. A multipart
 /// form's text fields are read into memory, though, so those fields together are also held to
@@ -190,10 +191,18 @@ pub(crate) fn max_upload(extensions: &http::Extensions) -> Option<usize> {
         .0
 }
 
+/// The multiplier from a route's [`LimitBody`] to the cumulative key bytes a JSON body may
+/// contain, each key counted with its parent prefix (20 MB at the default 2 MB body limit).
+const JSON_KEY_BYTES_MULTIPLIER: usize = 10;
+
 pub(crate) fn max_in_memory(extensions: &http::Extensions) -> Option<usize> {
     closest(extensions, |limits| limits.body)
         .unwrap_or(LimitBody::DEFAULT)
         .0
+}
+
+pub(crate) fn max_json_key_bytes(extensions: &http::Extensions) -> Option<usize> {
+    max_in_memory(extensions).map(|limit| limit.saturating_mul(JSON_KEY_BYTES_MULTIPLIER))
 }
 
 /// The `413` for a body whose `Content-Length` is over its limit, checked once the request is
@@ -231,6 +240,14 @@ pub(crate) fn too_large(kind: BodyKind, limit: usize) -> Error {
 pub(crate) fn text_fields_too_large(limit: usize) -> Error {
     post_too_large(format!(
         "the form's text fields are larger than their {} limit (`LimitBody`)",
+        size(limit)
+    ))
+}
+
+/// The `413` for a JSON body whose cumulative key bytes exceed `limit`.
+pub(crate) fn json_keys_too_large(limit: usize) -> Error {
+    post_too_large(format!(
+        "the JSON body's keys add up to more than their {} limit (`LimitBody`)",
         size(limit)
     ))
 }

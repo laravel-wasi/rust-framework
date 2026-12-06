@@ -1526,6 +1526,8 @@ async fn column_values_round_trip(db: AnyConnection) -> laravel::Result<()> {
     let civil: DateTime = "2026-11-02T13:45:10".parse()?;
 
     assert_eq!(row().value::<Decimal>("price").await?, Some("19.99".parse()?));
+    row().increment("price", "0.20".parse::<Decimal>()?).await?;
+    assert_eq!(row().value::<Decimal>("price").await?, Some("20.19".parse()?));
     for column in ["starts_at", "ends_at", "created_at", "updated_at"] {
         assert_eq!(row().value::<Timestamp>(column).await?, Some(at), "{column}");
         assert_eq!(row().value::<DateTime>(column).await?, Some(civil), "{column}");

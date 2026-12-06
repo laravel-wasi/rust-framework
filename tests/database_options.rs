@@ -309,7 +309,7 @@ fn replica_variables_replace_only_the_default_connection_s_settings_they_name() 
         reporting.read.as_ref().unwrap().hosts.as_slice(),
         [Host::Address(address)] if address == "code-replica"
     ));
-    assert!(reporting.write.is_none() && !reporting.sticky);
+    assert!(reporting.write.is_none() && reporting.sticky);
     let debug = format!("{database:?}");
     assert!(debug.contains("replica-1:5432"));
     assert!(!debug.contains("reader-secret") && !debug.contains("writer-secret"));

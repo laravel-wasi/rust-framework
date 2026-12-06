@@ -274,7 +274,6 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
                     ::laravel::validation::__private::Project::project(
                         &self.#ident,
                         __laravel_raw,
-                        &__laravel_path,
                         #field_ctx,
                     )
                 };
@@ -306,7 +305,6 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
                     let __laravel_val = ::laravel::validation::__private::Project::project(
                         &self.#ident,
                         __laravel_raw,
-                        &__laravel_path,
                         #field_ctx,
                     );
                     let __laravel_confirm = ::core::option::Option::None;
@@ -317,7 +315,6 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
                     let __laravel_val = ::laravel::validation::__private::Project::project(
                         &self.#ident,
                         __laravel_raw,
-                        &__laravel_path,
                         #field_ctx,
                     );
                     let __laravel_confirm = ::core::option::Option::None;
@@ -331,7 +328,6 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
                     __laravel_object,
                     &[#field_name #(, #alias_strs)*],
                 );
-                let __laravel_path = ::laravel::validation::__private::field_path(__laravel_prefix, #field_name);
                 #project_expr
                 __laravel_builder.field(
                     #field_name,
@@ -417,7 +413,6 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
                 __laravel_ctx: &::laravel::validation::__private::ProjectContext,
             ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
                 let __laravel_object = ::core::option::Option::Some(__laravel_input);
-                let __laravel_prefix = "";
                 #project_body
             }
         }
@@ -428,7 +423,6 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
             fn project<'__laravel_a>(
                 &'__laravel_a self,
                 __laravel_raw: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
-                __laravel_prefix: &str,
                 __laravel_ctx: &::laravel::validation::__private::ProjectContext,
             ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
                 let __laravel_object = match __laravel_raw {

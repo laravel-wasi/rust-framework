@@ -248,14 +248,16 @@ New applications register their `database/migrations` directory in `src/app.rs`,
 use laravel::Application;
 use laravel::foundation::ApplicationBuilder;
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
-        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_migrations(migrations())
         // ...
 }
 ```
 
-The `migrations!` macro reads that directory at compile time and embeds every `.rs` file directly inside it. Subdirectories are not scanned, so keep all migration files directly inside `database/migrations`.
+The `migrations!` macro reads that directory at compile time, embeds every `.rs` file directly inside it, and defines the `migrations` function that returns them. Subdirectories are not scanned, so keep all migration files directly inside `database/migrations`.
 
 <a name="rebuilding-after-adding-a-migration"></a>
 ### Rebuilding after adding a migration
@@ -278,9 +280,14 @@ Packages can ship their own migrations and register them in their [service provi
 
 ```rust
 use laravel::container::Registrar;
+use laravel::foundation::ServiceProvider;
 
-fn register(&self, app: &mut Registrar) {
-    app.migrations().add(laravel::db::migrations!("database/migrations"));
+laravel::db::migrations!(fn migrations = "database/migrations");
+
+impl ServiceProvider for InspireServiceProvider {
+    fn register(&self, app: &mut Registrar) {
+        app.migrations().add(migrations());
+    }
 }
 ```
 
@@ -312,9 +319,11 @@ New applications embed `database/schema` into the compiled binary alongside your
 
 ```rust
 // src/app.rs
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
-        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_migrations(migrations())
         .with_schema(laravel::db::schema!("database/schema"))
         // ...
 }

@@ -703,11 +703,14 @@ impl Decode for Decimal {
                 }
             }
             #[cfg(feature = "database-sqlite")]
-            // A `decimal` column has numeric affinity, so SQLite stores a fraction as a float. Its
-            // shortest representation gives back the written decimal up to 15 significant digits.
+            // A `decimal` column has numeric affinity, so SQLite stores a fraction as a float...
+            // Rounding to 15 significant digits strips SQL float noise regardless of SQLite version...
             AnyRow::Sqlite(native_row) => match native_row.try_get_raw(index)?.type_info().name() {
                 "INTEGER" => Ok(i64::decode(row, index)?.into()),
-                "REAL" => Ok(f64::decode(row, index)?.to_string().parse()?),
+                "REAL" => {
+                    let value = f64::decode(row, index)?;
+                    Ok(format!("{value:.14e}").parse::<Decimal>()?.normalized())
+                }
                 _ => Ok(native_row.try_get::<String, _>(index).map_err(native)?.parse()?),
             },
             #[cfg(feature = "database-wasi")]

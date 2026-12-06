@@ -642,7 +642,7 @@ mod tests {
 
     #[test]
     fn decimal_to_encoded_json_preserves_exact_precision() {
-        for raw in ["0.1", "12.00", "-12345678901234567890.1234567890"] {
+        for raw in ["0.1", "12.00", "0.00", "-12345678901234567890.1234567890"] {
             let decimal: Decimal = raw.parse().unwrap();
             let value = Value::Decimal(Some(Cow::Borrowed(&decimal)));
             let encoded = value.to_encoded_json().unwrap();

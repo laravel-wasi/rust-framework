@@ -18,7 +18,7 @@ use serde_json::Value;
 use super::numeric::Decimal as RuleDecimal;
 use super::presence::{parse_bool, parse_bool_str};
 use super::typed;
-use super::{Rules, Sometimes, blank, child_path, sorted_list_entries};
+use super::{Rules, Sometimes, blank, sorted_list_entries};
 use crate::http::UploadedFile;
 use crate::http::input::{InputNumber, InputObject, InputValue};
 
@@ -335,10 +335,10 @@ impl<T: Project + DeserializeOwned + Sync + 'static> ConfirmOps for ProjectConfi
     fn confirm(&self, confirmation: &InputValue) -> (bool, Vec<Vec<String>>) {
         let (decoded, passwords) = typed::deserialize_value_with_passwords::<T>(confirmation);
         let ctx = ProjectContext::new(false);
-        let left = self.0.project(None, "", &ctx);
+        let left = self.0.project(None, &ctx);
         let matched = decoded.is_ok_and(|mut other| {
             other.transform();
-            left == other.project(Some(confirmation), "", &ctx)
+            left == other.project(Some(confirmation), &ctx)
         });
         (matched, passwords)
     }
@@ -353,10 +353,10 @@ impl<T: Project + TransformText + DeserializeOwned + Sync + 'static> ConfirmOps 
     fn confirm(&self, confirmation: &InputValue) -> (bool, Vec<Vec<String>>) {
         let (decoded, passwords) = typed::deserialize_value_with_passwords::<T>(confirmation);
         let ctx = ProjectContext::new(false).with_transform(Some(self.1));
-        let left = self.0.project(None, "", &ctx);
+        let left = self.0.project(None, &ctx);
         let matched = decoded.is_ok_and(|mut other| {
             other.transform_text(self.1);
-            left == other.project(Some(confirmation), "", &ctx)
+            left == other.project(Some(confirmation), &ctx)
         });
         (matched, passwords)
     }
@@ -1080,13 +1080,13 @@ impl Hash for Decoded<'_> {
 pub trait Project {
     const HAS_TRANSFORM: bool = false;
 
-    fn project<'a>(&'a self, raw: Option<&'a InputValue>, path: &str, ctx: &ProjectContext) -> Decoded<'a>;
+    fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a>;
 
     fn transform(&mut self) {}
 }
 
 impl Project for bool {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Bool(*self)
     }
 }
@@ -1095,7 +1095,7 @@ macro_rules! impl_signed_project {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl Project for $ty {
-                fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+                fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
                     Decoded::Int(i128::from(*self))
                 }
             }
@@ -1107,7 +1107,7 @@ macro_rules! impl_unsigned_project {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl Project for $ty {
-                fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+                fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
                     Decoded::UInt(u128::from(*self))
                 }
             }
@@ -1119,7 +1119,7 @@ macro_rules! impl_nonzero_signed_project {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl Project for $ty {
-                fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+                fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
                     Decoded::Int(i128::from(self.get()))
                 }
             }
@@ -1131,7 +1131,7 @@ macro_rules! impl_nonzero_unsigned_project {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl Project for $ty {
-                fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+                fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
                     Decoded::UInt(u128::from(self.get()))
                 }
             }
@@ -1145,157 +1145,157 @@ impl_nonzero_signed_project!(NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZ
 impl_nonzero_unsigned_project!(NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128);
 
 impl Project for isize {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Int(*self as i128)
     }
 }
 
 impl Project for usize {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::UInt(*self as u128)
     }
 }
 
 impl Project for NonZeroIsize {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Int(self.get() as i128)
     }
 }
 
 impl Project for NonZeroUsize {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::UInt(self.get() as u128)
     }
 }
 
 impl Project for f32 {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::F32(*self)
     }
 }
 
 impl Project for f64 {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::F64(*self)
     }
 }
 
 impl Project for crate::numeric::Decimal {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Decimal(self.clone())
     }
 }
 
 impl Project for String {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::String(self.clone())
     }
 }
 
 impl Project for char {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::String(self.to_string())
     }
 }
 
 impl Project for crate::hash::Password {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::String(self.as_str().to_owned())
     }
 }
 
 impl Project for UploadedFile {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::File(self.clone())
     }
 }
 
 impl Project for uuid::Uuid {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Uuid(*self)
     }
 }
 
 impl Project for ulid::Ulid {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Ulid(*self)
     }
 }
 
 impl Project for IpAddr {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Ip(*self)
     }
 }
 
 impl Project for Ipv4Addr {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Ip(IpAddr::V4(*self))
     }
 }
 
 impl Project for Ipv6Addr {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Ip(IpAddr::V6(*self))
     }
 }
 
 impl Project for jiff::Timestamp {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Timestamp(*self)
     }
 }
 
 impl Project for jiff::civil::Date {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Date(*self)
     }
 }
 
 impl Project for jiff::civil::DateTime {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::DateTime(*self)
     }
 }
 
 impl Project for jiff::civil::Time {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Time(*self)
     }
 }
 
 impl Project for jiff::ZonedDateTime {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::ZonedDateTime(self.clone())
     }
 }
 
 impl Project for jiff::SignedDuration {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::SignedDuration(*self)
     }
 }
 
 impl Project for crate::time::ExactDuration {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Duration(Duration::from(*self))
     }
 }
 
 impl Project for Value {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Json(self.clone())
     }
 }
 
 impl Project for serde_json::Map<String, Value> {
-    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Json(Value::Object(self.clone()))
     }
 }
 
 impl Project for serde_json::value::RawValue {
-    fn project<'a>(&'a self, raw: Option<&'a InputValue>, _: &str, _: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, raw: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         if let Some(raw) = raw {
             return Decoded::Raw(raw);
         }
@@ -1306,9 +1306,9 @@ impl Project for serde_json::value::RawValue {
 impl<T: Project> Project for Option<T> {
     const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
 
-    fn project<'a>(&'a self, raw: Option<&'a InputValue>, path: &str, ctx: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
         match self {
-            Some(inner) => inner.project(raw, path, ctx),
+            Some(inner) => inner.project(raw, ctx),
             None => Decoded::Null,
         }
     }
@@ -1325,10 +1325,10 @@ impl<T: Project> Project for Option<T> {
 impl<T: Project> Project for Sometimes<T> {
     const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
 
-    fn project<'a>(&'a self, raw: Option<&'a InputValue>, path: &str, ctx: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
         match self {
             Self::Missing => Decoded::Missing,
-            Self::Present(inner) => inner.project(raw, path, ctx),
+            Self::Present(inner) => inner.project(raw, ctx),
         }
     }
 
@@ -1347,8 +1347,8 @@ macro_rules! impl_deref_wrapper_project {
             impl<T: Project + ?Sized> Project for $wrapper<T> {
                 const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
 
-                fn project<'a>(&'a self, raw: Option<&'a InputValue>, path: &str, ctx: &ProjectContext) -> Decoded<'a> {
-                    (**self).project(raw, path, ctx)
+                fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
+                    (**self).project(raw, ctx)
                 }
 
                 fn transform(&mut self) {
@@ -1366,18 +1366,16 @@ impl_deref_wrapper_project!(Box);
 pub(crate) fn project_seq<'a, T: 'a>(
     items: impl Iterator<Item = &'a T>,
     raw: Option<&'a InputValue>,
-    path: &str,
-    mut project_item: impl FnMut(&'a T, Option<&'a InputValue>, &str) -> Decoded<'a>,
+    mut project_item: impl FnMut(&'a T, Option<&'a InputValue>) -> Decoded<'a>,
 ) -> Decoded<'a> {
     let raw_entries = raw.and_then(sorted_list_entries);
     let mut projected = Vec::new();
     for (index, item) in items.enumerate() {
-        let (entry_key, entry_raw) = match raw_entries.as_ref().and_then(|entries| entries.get(index)) {
-            Some((k, v)) => (Cow::Borrowed(k.as_str()), Some(*v)),
-            None => (Cow::Owned(index.to_string()), None),
-        };
-        let entry_path = child_path(path, &entry_key);
-        projected.push(project_item(item, entry_raw, &entry_path));
+        let entry_raw = raw_entries
+            .as_ref()
+            .and_then(|entries| entries.get(index))
+            .map(|(_, v)| *v);
+        projected.push(project_item(item, entry_raw));
     }
     Decoded::List(projected)
 }
@@ -1385,8 +1383,8 @@ pub(crate) fn project_seq<'a, T: 'a>(
 impl<T: Project> Project for Vec<T> {
     const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
 
-    fn project<'a>(&'a self, raw: Option<&'a InputValue>, path: &str, ctx: &ProjectContext) -> Decoded<'a> {
-        project_seq(self.iter(), raw, path, |item, r, p| item.project(r, p, ctx))
+    fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
+        project_seq(self.iter(), raw, |item, r| item.project(r, ctx))
     }
 
     fn transform(&mut self) {
@@ -1408,14 +1406,13 @@ pub(crate) fn project_set<'a, T: Project + DeserializeOwned + 'a>(
     stored: impl Iterator<Item = &'a T>,
     get: impl Fn(&T) -> Option<&'a T>,
     raw: Option<&'a InputValue>,
-    path: &str,
     ctx: &ProjectContext,
-    mut project_item: impl FnMut(&'a T, Option<&'a InputValue>, &str) -> Decoded<'a>,
+    mut project_item: impl FnMut(&'a T, Option<&'a InputValue>) -> Decoded<'a>,
 ) -> Decoded<'a> {
     let items = match raw.and_then(sorted_list_entries) {
         Some(entries) => entries
             .into_iter()
-            .map(|(key, entry)| {
+            .map(|(_, entry)| {
                 let transformed_entry = ctx.text_transform.map(|t| transform_input_value(entry, t));
                 let lookup_entry = transformed_entry.as_ref().unwrap_or(entry);
                 typed::deserialize_value::<T>(lookup_entry)
@@ -1426,15 +1423,10 @@ pub(crate) fn project_set<'a, T: Project + DeserializeOwned + 'a>(
                         }
                         get(&item)
                     })
-                    .map_or(Decoded::Missing, |item| {
-                        project_item(item, Some(entry), &child_path(path, &key))
-                    })
+                    .map_or(Decoded::Missing, |item| project_item(item, Some(entry)))
             })
             .collect(),
-        None => stored
-            .enumerate()
-            .map(|(index, item)| project_item(item, None, &child_path(path, &index.to_string())))
-            .collect(),
+        None => stored.map(|item| project_item(item, None)).collect(),
     };
     Decoded::Set(DecodedSet { len, items })
 }
@@ -1442,15 +1434,14 @@ pub(crate) fn project_set<'a, T: Project + DeserializeOwned + 'a>(
 impl<T: Project + DeserializeOwned + Eq + Hash, S: BuildHasher> Project for HashSet<T, S> {
     const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
 
-    fn project<'a>(&'a self, raw: Option<&'a InputValue>, path: &str, ctx: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
         project_set(
             self.len(),
             self.iter(),
             |item| self.get(item),
             raw,
-            path,
             ctx,
-            |item, r, p| item.project(r, p, ctx),
+            |item, r| item.project(r, ctx),
         )
     }
 
@@ -1472,15 +1463,14 @@ impl<T: Project + DeserializeOwned + Eq + Hash, S: BuildHasher> Project for Hash
 impl<T: Project + DeserializeOwned + Ord> Project for BTreeSet<T> {
     const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
 
-    fn project<'a>(&'a self, raw: Option<&'a InputValue>, path: &str, ctx: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
         project_set(
             self.len(),
             self.iter(),
             |item| self.get(item),
             raw,
-            path,
             ctx,
-            |item, r, p| item.project(r, p, ctx),
+            |item, r| item.project(r, ctx),
         )
     }
 
@@ -1502,15 +1492,14 @@ impl<T: Project + DeserializeOwned + Ord> Project for BTreeSet<T> {
 impl<T: Project + DeserializeOwned + Eq + Hash, S: BuildHasher> Project for IndexSet<T, S> {
     const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
 
-    fn project<'a>(&'a self, raw: Option<&'a InputValue>, path: &str, ctx: &ProjectContext) -> Decoded<'a> {
+    fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
         project_set(
             self.len(),
             self.iter(),
             |item| self.get(item),
             raw,
-            path,
             ctx,
-            |item, r, p| item.project(r, p, ctx),
+            |item, r| item.project(r, ctx),
         )
     }
 
@@ -1537,16 +1526,15 @@ fn project_map<'a, K: Project + DeserializeOwned + 'a, V: 'a>(
     iter: impl Iterator<Item = (&'a K, &'a V)>,
     get: impl Fn(&K) -> Option<(&'a K, &'a V)>,
     raw: Option<&'a InputValue>,
-    path: &str,
-    mut project_val: impl FnMut(&'a V, Option<&'a InputValue>, &str) -> Decoded<'a>,
+    mut project_val: impl FnMut(&'a V, Option<&'a InputValue>) -> Decoded<'a>,
 ) -> Decoded<'a> {
     let ctx = ProjectContext::new(false);
     let Some(InputValue::Object(raw_map)) = raw else {
         let entries = iter
             .map(|(k_ref, v_ref)| {
-                let key = k_ref.project(None, "", &ctx);
+                let key = k_ref.project(None, &ctx);
                 let key_str = key.numeric_or_text().map(Cow::into_owned).unwrap_or_default();
-                let value = project_val(v_ref, None, &child_path(path, &key_str));
+                let value = project_val(v_ref, None);
                 (key_str, key, value)
             })
             .collect();
@@ -1561,8 +1549,8 @@ fn project_map<'a, K: Project + DeserializeOwned + 'a, V: 'a>(
         if let Ok(decoded_key) = typed::deserialize_key::<K>(raw_key)
             && let Some((k_ref, v_ref)) = get(&decoded_key)
         {
-            let value = project_val(v_ref, Some(raw_val), &child_path(path, raw_key));
-            entries.push((raw_key.clone(), k_ref.project(None, "", &ctx), value));
+            let value = project_val(v_ref, Some(raw_val));
+            entries.push((raw_key.clone(), k_ref.project(None, &ctx), value));
         }
     }
     Decoded::Map(DecodedMap {
@@ -1575,49 +1563,46 @@ fn project_map<'a, K: Project + DeserializeOwned + 'a, V: 'a>(
 pub(crate) fn project_hash_map<'a, K, V, S>(
     map: &'a HashMap<K, V, S>,
     raw: Option<&'a InputValue>,
-    path: &str,
-    project_val: impl FnMut(&'a V, Option<&'a InputValue>, &str) -> Decoded<'a>,
+    project_val: impl FnMut(&'a V, Option<&'a InputValue>) -> Decoded<'a>,
 ) -> Decoded<'a>
 where
     K: Project + DeserializeOwned + Eq + Hash,
     S: BuildHasher,
 {
     let get = |k: &K| map.get_key_value(k);
-    project_map(map.len(), map.iter(), get, raw, path, project_val)
+    project_map(map.len(), map.iter(), get, raw, project_val)
 }
 
 pub(crate) fn project_btree_map<'a, K, V>(
     map: &'a BTreeMap<K, V>,
     raw: Option<&'a InputValue>,
-    path: &str,
-    project_val: impl FnMut(&'a V, Option<&'a InputValue>, &str) -> Decoded<'a>,
+    project_val: impl FnMut(&'a V, Option<&'a InputValue>) -> Decoded<'a>,
 ) -> Decoded<'a>
 where
     K: Project + DeserializeOwned + Ord,
 {
     let get = |k: &K| map.get_key_value(k);
-    project_map(map.len(), map.iter(), get, raw, path, project_val)
+    project_map(map.len(), map.iter(), get, raw, project_val)
 }
 
 pub(crate) fn project_index_map<'a, K, V, S>(
     map: &'a IndexMap<K, V, S>,
     raw: Option<&'a InputValue>,
-    path: &str,
-    project_val: impl FnMut(&'a V, Option<&'a InputValue>, &str) -> Decoded<'a>,
+    project_val: impl FnMut(&'a V, Option<&'a InputValue>) -> Decoded<'a>,
 ) -> Decoded<'a>
 where
     K: Project + DeserializeOwned + Eq + Hash,
     S: BuildHasher,
 {
     let get = |k: &K| map.get_key_value(k);
-    project_map(map.len(), map.iter(), get, raw, path, project_val)
+    project_map(map.len(), map.iter(), get, raw, project_val)
 }
 
 impl<K: Project + DeserializeOwned + Eq + Hash, V: Project, S: BuildHasher> Project for HashMap<K, V, S> {
     const HAS_TRANSFORM: bool = V::HAS_TRANSFORM;
 
-    fn project<'a>(&'a self, raw: Option<&'a InputValue>, path: &str, ctx: &ProjectContext) -> Decoded<'a> {
-        project_hash_map(self, raw, path, |v, r, p| v.project(r, p, ctx))
+    fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
+        project_hash_map(self, raw, |v, r| v.project(r, ctx))
     }
 
     fn transform(&mut self) {
@@ -1633,8 +1618,8 @@ impl<K: Project + DeserializeOwned + Eq + Hash, V: Project, S: BuildHasher> Proj
 impl<K: Project + DeserializeOwned + Ord, V: Project> Project for BTreeMap<K, V> {
     const HAS_TRANSFORM: bool = V::HAS_TRANSFORM;
 
-    fn project<'a>(&'a self, raw: Option<&'a InputValue>, path: &str, ctx: &ProjectContext) -> Decoded<'a> {
-        project_btree_map(self, raw, path, |v, r, p| v.project(r, p, ctx))
+    fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
+        project_btree_map(self, raw, |v, r| v.project(r, ctx))
     }
 
     fn transform(&mut self) {
@@ -1650,8 +1635,8 @@ impl<K: Project + DeserializeOwned + Ord, V: Project> Project for BTreeMap<K, V>
 impl<K: Project + DeserializeOwned + Eq + Hash, V: Project, S: BuildHasher> Project for IndexMap<K, V, S> {
     const HAS_TRANSFORM: bool = V::HAS_TRANSFORM;
 
-    fn project<'a>(&'a self, raw: Option<&'a InputValue>, path: &str, ctx: &ProjectContext) -> Decoded<'a> {
-        project_index_map(self, raw, path, |v, r, p| v.project(r, p, ctx))
+    fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
+        project_index_map(self, raw, |v, r| v.project(r, ctx))
     }
 
     fn transform(&mut self) {

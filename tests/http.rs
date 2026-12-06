@@ -746,6 +746,144 @@ async fn json_over_the_body_limit_is_too_large() {
 }
 
 #[tokio::test]
+async fn json_key_budget_scales_with_limit_body() {
+    use laravel::http::middleware::LimitBody;
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                let echo =
+                    |Json(payload): Json<serde_json::Value>| async move { payload.to_string().len().to_string() };
+                route.post("/default", echo);
+                route.post("/large", echo).middleware(LimitBody::megabytes(10));
+                route.post("/unlimited", echo).middleware(LimitBody::none());
+                route.post("/tight", echo).middleware(LimitBody::bytes(64 * 1024));
+            });
+        })
+        .create();
+
+    let under_a_long_key = |key_len: usize, items: usize| {
+        let mut body = serde_json::Map::new();
+        body.insert("k".repeat(key_len), json!(vec![0; items]));
+        serde_json::Value::Object(body)
+    };
+
+    // Default LimitBody (2 MB) caps cumulative JSON key bytes at 20 MB.
+    app.post("/api/default")
+        .json(under_a_long_key(64 * 1024, 320))
+        .await
+        .assert_status(413)
+        .assert_header("content-type", "application/json")
+        .assert_json(json!({ "message": "The POST data is too large." }));
+    app.post("/api/default")
+        .json(under_a_long_key(64 * 1024, 300))
+        .await
+        .assert_ok();
+
+    // Raising or removing LimitBody scales or removes the JSON key budget accordingly.
+    app.post("/api/large")
+        .json(under_a_long_key(64 * 1024, 320))
+        .await
+        .assert_ok();
+    app.post("/api/unlimited")
+        .json(under_a_long_key(64 * 1024, 320))
+        .await
+        .assert_ok();
+
+    // Lowering LimitBody tightens the JSON key budget (64 KB -> 640 KB keys).
+    app.post("/api/tight")
+        .json(under_a_long_key(16 * 1024, 50))
+        .await
+        .assert_status(413)
+        .assert_json(json!({ "message": "The POST data is too large." }));
+    app.post("/api/tight")
+        .json(under_a_long_key(16 * 1024, 30))
+        .await
+        .assert_ok();
+}
+
+#[tokio::test]
+async fn validation_and_decoding_cap_accumulated_error_bytes() {
+    use std::collections::HashMap;
+
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    struct Group {
+        #[validate(each(min_value(10)))]
+        items: Vec<i64>,
+    }
+
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    #[validate(anyone)]
+    struct Batch {
+        groups: HashMap<String, Group>,
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post(
+                    "/batch",
+                    |laravel::validation::Valid(batch): laravel::validation::Valid<Batch>| async move {
+                        batch.groups.len().to_string()
+                    },
+                );
+            });
+        })
+        .create();
+
+    let long_key = "k".repeat(64 * 1024);
+
+    // 300 decode failures under a 64 KB key (~66 KB body, under the 20 MB key cap) would
+    // produce ~39 MB of JSON errors without an error-byte budget.
+    let bad_decode = json!({
+        "groups": {
+            &long_key: { "items": vec!["not-a-number"; 300] },
+        }
+    });
+    let decode_response = app.post("/api/batch").json(bad_decode).await;
+    decode_response.assert_unprocessable();
+    let decode_body = decode_response.text();
+    assert!(
+        decode_body.len() < 512 * 1024,
+        "422 decode response should be bounded, got {} bytes",
+        decode_body.len()
+    );
+    let decode_json = decode_response.json();
+    let decode_errors = decode_json["errors"].as_object().unwrap();
+    assert!(!decode_errors.is_empty());
+    assert!(decode_errors.len() < 10);
+
+    // 300 rule failures under a 64 KB key are bounded the same way.
+    let bad_rules = json!({
+        "groups": {
+            &long_key: { "items": vec![1; 300] },
+        }
+    });
+    let rule_response = app.post("/api/batch").json(bad_rules).await;
+    rule_response.assert_unprocessable();
+    let rule_body = rule_response.text();
+    assert!(
+        rule_body.len() < 512 * 1024,
+        "422 validation response should be bounded, got {} bytes",
+        rule_body.len()
+    );
+    let rule_json = rule_response.json();
+    let rule_errors = rule_json["errors"].as_object().unwrap();
+    assert!(!rule_errors.is_empty());
+    assert!(rule_errors.len() < 10);
+
+    // Valid values under the same long key pass cleanly.
+    let valid_batch = json!({
+        "groups": {
+            &long_key: { "items": vec![10; 300] },
+        }
+    });
+    app.post("/api/batch").json(valid_batch).await.assert_ok();
+}
+
+#[tokio::test]
 async fn json_that_cant_be_serialized_is_a_reported_failure() {
     json_app()
         .get("/api/grid")

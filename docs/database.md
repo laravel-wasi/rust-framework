@@ -964,7 +964,6 @@ As your traffic grows, you may want to send `SELECT` statements to read replicas
 ```ini
 DATABASE_URL=postgres://app:secret@primary.internal/app
 DB_READ_HOSTS=replica-1.internal,replica-2.internal:5433
-DB_STICKY=true
 ```
 
 Each replica connects with `DATABASE_URL`'s credentials, database, and options, and changes only the host, and the port when you give one. Laravel picks a replica at random for each new connection.
@@ -994,8 +993,7 @@ use laravel::config::database::{ConnectionConfig, Endpoint};
 database.add_connection(
     "reporting",
     ConnectionConfig::new("postgres://app:password@reporting/app")
-        .read(Endpoint::hosts(["reporting-replica-1", "reporting-replica-2"]))
-        .sticky(true),
+        .read(Endpoint::hosts(["reporting-replica-1", "reporting-replica-2"])),
 );
 ```
 
@@ -1005,7 +1003,7 @@ When you configure the default connection in code and call `apply_env`, each of 
 
 Laravel routes each query by the method that runs it. `select`, `select_one`, `scalar`, and cursors read from a replica. Writes, the returning methods, and every query in a transaction use the writer: `DB_WRITE_URL` when it's set, and `DATABASE_URL` otherwise. Raw queries, the query builder, and models all follow these rules.
 
-Replicas can lag briefly behind the writer. With `sticky` enabled, once a request, queued job, or console command writes to the connection, subsequent reads use the writer for the remainder of that request, job, or command so it always reads its own writes. To force a single query onto the writer (for example, reading a row written by another request), call `use_write_connection`:
+Replicas can lag briefly behind the writer. So once a request, queued job, or console command writes to the connection, subsequent reads use the writer for the remainder of that request, job, or command, and it always reads its own writes. If you'd rather keep those reads on the replicas, set `DB_STICKY` to `false`, or call `.sticky(false)` on a connection you configure in code. To force a single query onto the writer (for example, reading a row written by another request), call `use_write_connection`:
 
 ```rust
 use laravel::db;

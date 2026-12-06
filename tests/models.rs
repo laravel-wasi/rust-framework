@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use laravel::auth::{Access, Authenticatable, RememberToken, UserProvider, policy};
-use laravel::config::database::ConnectionConfig;
+use laravel::config::database::{ConnectionConfig, Endpoint};
 use laravel::crypt::{Cipher, Encrypted, Encrypter};
 use laravel::db;
 use laravel::hash::{Password, PasswordHash};
@@ -1734,6 +1734,211 @@ async fn first_or_create_returns_a_row_another_connection_committed_inside_a_pos
 async fn first_or_create_returns_a_row_another_connection_committed_inside_a_mysql_transaction() -> laravel::Result<()>
 {
     first_or_create_race(crate::support::mysql_or_mariadb_url().await?).await
+}
+
+#[tokio::test]
+async fn first_or_create_and_update_or_create_read_from_the_writer() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().to_owned();
+    let app = Application::configure()
+        .replace_env(laravel::config::Env::default())
+        .with_config(move |config, _| {
+            config.app.base_path = base;
+            config.database.default = "primary".into();
+            let mut primary = ConnectionConfig::new("sqlite://unused/never.sqlite");
+            primary.write = Some(Endpoint::new("sqlite://writer.sqlite?mode=rwc"));
+            primary.read = Some(Endpoint::new("sqlite://reader.sqlite?mode=rwc"));
+            config.database.add_connection("primary", primary);
+            config
+                .database
+                .add_connection("writer", ConnectionConfig::new("sqlite://writer.sqlite?mode=rwc"));
+            config
+                .database
+                .add_connection("reader", ConnectionConfig::new("sqlite://reader.sqlite?mode=rwc"));
+        })
+        .create();
+
+    app.scope(async || {
+        for name in ["writer", "reader"] {
+            db::connection(name)?
+                .schema()
+                .create("contestants", |table| {
+                    table.id();
+                    table.string("name");
+                    table.string("email").unique();
+                })
+                .await?;
+        }
+        // Row present on both with stale replica values.
+        db::connection("writer")?
+            .table("contestants")
+            .insert(db::values! { name: "Primary", email: "stale@laravel.com" })
+            .await?;
+        db::connection("reader")?
+            .table("contestants")
+            .insert(db::values! { name: "Replica", email: "stale@laravel.com" })
+            .await?;
+        // Rows present only on the writer, simulating replication lag.
+        db::connection("writer")?
+            .table("contestants")
+            .insert(db::values! { name: "WriterOnly", email: "writer-only@laravel.com" })
+            .await?;
+        db::connection("writer")?
+            .table("contestants")
+            .insert(db::values! { name: "UpdateOnly", email: "update-only@laravel.com" })
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // Confirm ordinary reads hit the replica before any write.
+    app.scope(async || {
+        let stale = Contestant::query()
+            .filter(Contestant::email.eq("stale@laravel.com"))
+            .first()
+            .await?
+            .expect("replica row");
+        assert_eq!(stale.name, "Replica");
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // `first_or_create` reads the writer's current row rather than the replica's stale copy.
+    app.scope(async || {
+        let found = Contestant::first_or_create(
+            Contestant::email.eq("stale@laravel.com"),
+            create!(Contestant { name: "Ignored", .. }),
+        )
+        .found_or_created()
+        .await?;
+        assert!(!found.was_created());
+        assert_eq!(found.model().name, "Primary");
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // `first_or_create` finds a writer-only row on a non-unique column without inserting a duplicate.
+    app.scope(async || {
+        let found = Contestant::first_or_create(
+            Contestant::name.eq("WriterOnly"),
+            create!(Contestant {
+                email: "duplicate@laravel.com",
+                ..
+            }),
+        )
+        .found_or_created()
+        .await?;
+        assert!(!found.was_created());
+        assert_eq!(found.model().email, "writer-only@laravel.com");
+        let count = db::connection("writer")?
+            .table("contestants")
+            .filter(db::col("name").eq("WriterOnly"))
+            .count()
+            .await?;
+        assert_eq!(count, 1);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // `update_or_create` loads the writer's row so dirty checking does not skip reverting a column
+    // back to the value the lagging replica still holds.
+    app.scope(async || {
+        let updated = Contestant::update_or_create(
+            Contestant::email.eq("stale@laravel.com"),
+            create!(Contestant { name: "Replica", .. }),
+        )
+        .found_or_created()
+        .await?;
+        assert!(!updated.was_created());
+        assert_eq!(updated.model().name, "Replica");
+        let on_writer: Option<String> = db::connection("writer")?
+            .table("contestants")
+            .filter(db::col("email").eq("stale@laravel.com"))
+            .value("name")
+            .await?;
+        assert_eq!(on_writer.as_deref(), Some("Replica"));
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // `update_or_create` updates a writer-only row instead of inserting a duplicate.
+    app.scope(async || {
+        let updated = Contestant::update_or_create(
+            Contestant::name.eq("UpdateOnly"),
+            create!(Contestant {
+                email: "update-only-new@laravel.com",
+                ..
+            }),
+        )
+        .found_or_created()
+        .await?;
+        assert!(!updated.was_created());
+        assert_eq!(updated.model().email, "update-only-new@laravel.com");
+        let count = db::connection("writer")?
+            .table("contestants")
+            .filter(db::col("name").eq("UpdateOnly"))
+            .count()
+            .await?;
+        assert_eq!(count, 1);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // Inside a transaction on a replicated connection, both stay on the active transaction and roll
+    // back cleanly.
+    app.scope(async || {
+        let rollback: laravel::Result<()> = db::transaction(async |_| {
+            let in_tx = create!(Contestant {
+                name: "InTx",
+                email: "in-tx@laravel.com",
+            })
+            .await?;
+            let found = Contestant::first_or_create(
+                Contestant::email.eq("in-tx@laravel.com"),
+                create!(Contestant { name: "Ignored", .. }),
+            )
+            .found_or_created()
+            .await?;
+            assert!(!found.was_created());
+            assert_eq!(found.model().id, in_tx.id);
+            assert_eq!(found.model().name, "InTx");
+
+            let updated = Contestant::update_or_create(
+                Contestant::email.eq("in-tx@laravel.com"),
+                create!(Contestant {
+                    name: "InTxUpdated",
+                    ..
+                }),
+            )
+            .found_or_created()
+            .await?;
+            assert!(!updated.was_created());
+            assert_eq!(updated.model().name, "InTxUpdated");
+
+            let created = Contestant::first_or_create(
+                Contestant::email.eq("tx-created@laravel.com"),
+                create!(Contestant { name: "TxCreated", .. }),
+            )
+            .found_or_created()
+            .await?;
+            assert!(created.was_created());
+
+            Err(laravel::Error::msg("rollback"))
+        })
+        .await;
+        assert!(rollback.is_err());
+
+        for email in ["in-tx@laravel.com", "tx-created@laravel.com"] {
+            let exists = db::connection("writer")?
+                .table("contestants")
+                .filter(db::col("email").eq(email))
+                .exists()
+                .await?;
+            assert!(!exists, "{email} should have rolled back");
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await
 }
 
 #[derive(Clone, Debug, Authenticatable)]

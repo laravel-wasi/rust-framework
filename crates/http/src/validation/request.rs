@@ -26,10 +26,11 @@ impl Request {
     ///
     /// # Errors
     ///
-    /// Returns a `400` error when the body isn't JSON or is a multipart form. Like
-    /// [`parse`](Self::parse), returns a `422` error that names the field when the body doesn't fit
-    /// the type. In middleware that hasn't read the body with [`load_input`](Self::load_input),
-    /// returns a `500` error.
+    /// Returns a `400` error when the body isn't JSON or is a multipart form, and a `413` error
+    /// when a JSON body's keys (each counted with its parent keys) exceed ten times the route's
+    /// [`LimitBody`](crate::http::middleware::LimitBody). Like [`parse`](Self::parse), returns a
+    /// `422` error that names the field when the body doesn't fit the type. In middleware that
+    /// hasn't read the body with [`load_input`](Self::load_input), returns a `500` error.
     pub fn json<T: FromInput>(&self) -> Result<T> {
         let value = self.json_body()?;
         let (decoded, passwords) = typed::deserialize_passwords::<T>(&value);
@@ -169,8 +170,9 @@ impl Request {
     ///
     /// Returns an [`InvalidInput`] error, a `422 Unprocessable Content`, that names each field
     /// that doesn't match the type. For example, a missing `email` field gets the message "The
-    /// email field is required." The error names at most 1,000 fields. For input of more than
-    /// about a thousand values, it names only the first missing fields.
+    /// email field is required." The error stops after 1,000 failed fields or 256 KB of error keys
+    /// and messages (always keeping at least the first error). For input of more than about a
+    /// thousand values, it names only the first missing fields.
     pub fn parse<T: FromInput>(&self) -> Result<T> {
         let input = self.non_file_input();
         let (decoded, passwords) = typed::deserialize_input_passwords::<T>(&input);

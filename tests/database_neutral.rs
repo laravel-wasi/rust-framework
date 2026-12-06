@@ -35,6 +35,7 @@ async fn mariadb(connection: &AnyConnection) -> laravel::Result<bool> {
 async fn primitive_and_transaction_contract(connection: AnyConnection) -> laravel::Result<()> {
     row_mapping_contract(&connection).await?;
     temporal_and_decimal_contract(&connection).await?;
+    decimal_zero_scale_contract(&connection).await?;
     json_and_identifier_contract(&connection).await?;
     unsigned_contract(&connection).await?;
     insert_returning_contract(&connection).await?;
@@ -1408,6 +1409,57 @@ async fn json_and_identifier_contract(connection: &AnyConnection) -> laravel::Re
     Ok(())
 }
 
+async fn decimal_zero_scale_contract(connection: &AnyConnection) -> laravel::Result<()> {
+    let decimal_type = match connection.driver() {
+        Driver::Postgres => "NUMERIC(10,2)",
+        Driver::MySql | Driver::MariaDb => "DECIMAL(10,2)",
+        Driver::Sqlite => "TEXT",
+    };
+    connection
+        .query(db::sqlx::AssertSqlSafe(format!(
+            "CREATE TEMPORARY TABLE neutral_balances (id INTEGER PRIMARY KEY, amount {decimal_type} NOT NULL)"
+        )))
+        .statement()
+        .await?;
+    for (id, raw) in [(1, "0.00"), (2, "3.00"), (3, "10.50"), (4, "-0.05")] {
+        let amount: Decimal = raw.parse()?;
+        db::query!(connection, "INSERT INTO neutral_balances VALUES ({id}, {amount})")
+            .insert()
+            .await?;
+    }
+
+    #[derive(db::FromRow, Serialize)]
+    struct Balance {
+        id: i32,
+        amount: Decimal,
+    }
+    let balances = connection
+        .query("SELECT id, amount FROM neutral_balances ORDER BY id")
+        .select_as::<Balance>()
+        .await?;
+    let amounts: Vec<String> = balances.iter().map(|balance| balance.amount.to_string()).collect();
+    assert_eq!(amounts, ["0.00", "3.00", "10.50", "-0.05"]);
+    assert_eq!(
+        serde_json::to_value(&balances)?,
+        json!([
+            {"id": 1, "amount": "0.00"},
+            {"id": 2, "amount": "3.00"},
+            {"id": 3, "amount": "10.50"},
+            {"id": 4, "amount": "-0.05"},
+        ])
+    );
+
+    if connection.driver() != Driver::Sqlite {
+        let difference = connection
+            .query("SELECT amount - amount FROM neutral_balances WHERE id = 2")
+            .scalar::<Decimal>()
+            .await?;
+        assert_eq!(difference.map(|value| value.to_string()).as_deref(), Some("0.00"));
+    }
+
+    Ok(())
+}
+
 async fn temporal_and_decimal_contract(connection: &AnyConnection) -> laravel::Result<()> {
     let (time_type, datetime_type, timestamp_type, decimal_type) = match connection.driver() {
         Driver::Postgres => ("TIME(6)", "TIMESTAMP(6)", "TIMESTAMPTZ(6)", "NUMERIC(60,30)"),
@@ -1603,6 +1655,32 @@ async fn temporal_and_decimal_contract(connection: &AnyConnection) -> laravel::R
             connection.query("SELECT 0.1").scalar::<Decimal>().await?,
             Some("0.1".parse::<Decimal>()?)
         );
+        for (sql, expected) in [
+            ("SELECT 19.99 + 0.20", "20.19"),
+            ("SELECT 0.1 + 0.2", "0.3"),
+            ("SELECT 19.99 + 0.01", "20"),
+            ("SELECT 0.00001", "0.00001"),
+            ("SELECT -0.0", "0"),
+            ("SELECT 1e20", "100000000000000000000"),
+        ] {
+            let decoded = connection
+                .query(db::sqlx::AssertSqlSafe(sql))
+                .scalar::<Decimal>()
+                .await?
+                .unwrap();
+            assert_eq!(decoded, expected.parse::<Decimal>()?, "{sql}");
+            assert_eq!(decoded.to_string(), expected, "{sql}");
+        }
+        for sql in ["SELECT 1e999", "SELECT -1e999"] {
+            assert!(
+                connection
+                    .query(db::sqlx::AssertSqlSafe(sql))
+                    .scalar::<Decimal>()
+                    .await
+                    .is_err(),
+                "{sql}"
+            );
+        }
         assert!(
             connection
                 .query("SELECT 'not a decimal'")
@@ -1710,7 +1788,7 @@ async fn neutral_postgres_queries_and_transactions() -> laravel::Result<()> {
             (1, "152.94".to_string(), 2),
             (2, "99.50".to_string(), 2),
             (3, "2.00".to_string(), 2),
-            (4, "0".to_string(), 2),
+            (4, "0.00".to_string(), 2),
             (5, "-0.05".to_string(), 2),
         ]
     );

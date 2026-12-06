@@ -270,7 +270,7 @@ members = ["crates/*", "macros/*"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -281,31 +281,31 @@ documentation = "https://docs.rs/laravel-rust"
 readme = "README.md"
 
 [workspace.dependencies]
-laravel_feature = { package = "laravel-rust-feature", path = "crates/feature", version = "=0.1.6", default-features = false }
-laravel_schedule = { package = "laravel-rust-schedule", path = "crates/schedule", version = "=0.1.6", default-features = false }
-laravel_workflow = { package = "laravel-rust-workflow", path = "crates/workflow", version = "=0.1.6", default-features = false }
-laravel_notifications = { package = "laravel-rust-notifications", path = "crates/notifications", version = "=0.1.6", default-features = false }
-laravel_events = { package = "laravel-rust-events", path = "crates/events", version = "=0.1.6", default-features = false }
-laravel_queue = { package = "laravel-rust-queue", path = "crates/queue", version = "=0.1.6", default-features = false }
-laravel_http = { package = "laravel-rust-http", path = "crates/http", version = "=0.1.6", default-features = false }
-laravel_client = { package = "laravel-rust-client", path = "crates/client", version = "=0.1.6", default-features = false }
-laravel_cache = { package = "laravel-rust-cache", path = "crates/cache", version = "=0.1.6", default-features = false }
-laravel_search = { package = "laravel-rust-search", path = "crates/search", version = "=0.1.6", default-features = false }
-laravel_reverb = { package = "laravel-rust-reverb", path = "crates/reverb", version = "=0.1.6", default-features = false }
-laravel_redis = { package = "laravel-rust-redis", path = "crates/redis", version = "=0.1.6", default-features = false }
-laravel_database = { package = "laravel-rust-database", path = "crates/database", version = "=0.1.6", default-features = false }
-laravel_console = { package = "laravel-rust-console", path = "crates/console", version = "=0.1.6", default-features = false }
-laravel_core = { package = "laravel-rust-core", path = "crates/core", version = "=0.1.6", default-features = false }
-laravel_rt = { package = "laravel-wasi-rt", path = "crates/rt", version = "=0.1.6", default-features = false }
-laravel_wasi_entry = { package = "laravel-wasi-entry", path = "crates/wasi", version = "=0.1.6" }
-laravel_workers_entry = { package = "laravel-workers-entry", path = "crates/workers", version = "=0.1.6" }
-laravel-rust-macro-support = { path = "macros/support", version = "=0.1.6" }
-laravel-rust-macros = { path = "macros/core", version = "=0.1.6" }
-laravel-rust-database-macros = { path = "macros/database", version = "=0.1.6" }
-laravel-rust-model-macros = { path = "macros/model", version = "=0.1.6" }
-laravel-rust-http-macros = { path = "macros/http", version = "=0.1.6" }
-laravel-rust-validation-macros = { path = "macros/validation", version = "=0.1.6" }
-laravel-rust-queue-macros = { path = "macros/queue", version = "=0.1.6" }
+laravel_feature = { package = "laravel-rust-feature", path = "crates/feature", version = "=0.2.0", default-features = false }
+laravel_schedule = { package = "laravel-rust-schedule", path = "crates/schedule", version = "=0.2.0", default-features = false }
+laravel_workflow = { package = "laravel-rust-workflow", path = "crates/workflow", version = "=0.2.0", default-features = false }
+laravel_notifications = { package = "laravel-rust-notifications", path = "crates/notifications", version = "=0.2.0", default-features = false }
+laravel_events = { package = "laravel-rust-events", path = "crates/events", version = "=0.2.0", default-features = false }
+laravel_queue = { package = "laravel-rust-queue", path = "crates/queue", version = "=0.2.0", default-features = false }
+laravel_http = { package = "laravel-rust-http", path = "crates/http", version = "=0.2.0", default-features = false }
+laravel_client = { package = "laravel-rust-client", path = "crates/client", version = "=0.2.0", default-features = false }
+laravel_cache = { package = "laravel-rust-cache", path = "crates/cache", version = "=0.2.0", default-features = false }
+laravel_search = { package = "laravel-rust-search", path = "crates/search", version = "=0.2.0", default-features = false }
+laravel_reverb = { package = "laravel-rust-reverb", path = "crates/reverb", version = "=0.2.0", default-features = false }
+laravel_redis = { package = "laravel-rust-redis", path = "crates/redis", version = "=0.2.0", default-features = false }
+laravel_database = { package = "laravel-rust-database", path = "crates/database", version = "=0.2.0", default-features = false }
+laravel_console = { package = "laravel-rust-console", path = "crates/console", version = "=0.2.0", default-features = false }
+laravel_core = { package = "laravel-rust-core", path = "crates/core", version = "=0.2.0", default-features = false }
+laravel_rt = { package = "laravel-wasi-rt", path = "crates/rt", version = "=0.2.0", default-features = false }
+laravel_wasi_entry = { package = "laravel-wasi-entry", path = "crates/wasi", version = "=0.2.0" }
+laravel_workers_entry = { package = "laravel-workers-entry", path = "crates/workers", version = "=0.2.0" }
+laravel-rust-macro-support = { path = "macros/support", version = "=0.2.0" }
+laravel-rust-macros = { path = "macros/core", version = "=0.2.0" }
+laravel-rust-database-macros = { path = "macros/database", version = "=0.2.0" }
+laravel-rust-model-macros = { path = "macros/model", version = "=0.2.0" }
+laravel-rust-http-macros = { path = "macros/http", version = "=0.2.0" }
+laravel-rust-validation-macros = { path = "macros/validation", version = "=0.2.0" }
+laravel-rust-queue-macros = { path = "macros/queue", version = "=0.2.0" }
 
 aes = "0.9"
 aes-gcm = "0.11"
@@ -383,7 +383,7 @@ shlex = "2"
 signal-hook = { version = "0.3.18", default-features = false }
 sqlx = { version = "0.9.1", default-features = false, features = ["time", "bigdecimal", "uuid", "json"] }
 sqlx-core = { version = "0.9.1", default-features = false }
-sqlx-wasi = { path = "crates/sqlx-wasi", version = "=0.1.6" }
+sqlx-wasi = { path = "crates/sqlx-wasi", version = "=0.2.0" }
 subtle = "2"
 syn = { version = "2", default-features = false, features = ["derive", "full", "parsing", "proc-macro", "printing", "visit-mut"] }
 sync_wrapper = "1"

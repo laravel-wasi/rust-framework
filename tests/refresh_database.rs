@@ -397,12 +397,15 @@ fn postgres_creates_a_database_for_each_concurrent_test_and_survives_failed_quer
 }
 
 #[cfg(feature = "database-postgres")]
+laravel::db::migrations!(fn cache = "tests/fixtures/migrations/cache");
+
+#[cfg(feature = "database-postgres")]
 #[test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 fn postgres_cache_and_its_locks_work_inside_an_application_transaction() -> laravel::Result<()> {
     let (server, name) = disposable(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?, "stores");
     let mut migrations = users();
-    migrations.add(laravel::db::migrations!("tests/fixtures/migrations/cache"));
+    migrations.add(cache());
 
     let ran = test(async || {
         let app = configure(&format!("{server}/{name}"))
