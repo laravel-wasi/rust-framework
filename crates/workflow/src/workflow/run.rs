@@ -691,7 +691,7 @@ where
     let work = CURRENT_STEP.scope(current, work.into_future());
     let limited = async move {
         match timeout {
-            Some(limit) => tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
+            Some(limit) => laravel_rt::timeout(limit, work).await.unwrap_or_else(|_| {
                 Err(crate::error::fail(format!(
                     "the step ran longer than its timeout of {}",
                     crate::time::ExactDuration::from(limit)

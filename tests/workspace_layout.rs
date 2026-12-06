@@ -225,6 +225,7 @@ const GRAPH: &[(&str, &[&str])] = &[
             "laravel-rust-http",
             "laravel-rust-queue",
             "laravel-rust-queue-macros",
+            "laravel-wasi-rt",
         ],
     ),
     (
