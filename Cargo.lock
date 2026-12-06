@@ -2615,6 +2615,7 @@ dependencies = [
  "http",
  "inventory",
  "jiff 1.0.0",
+ "js-sys",
  "laravel-rust",
  "laravel-rust-core",
  "mime_guess",
@@ -2622,6 +2623,7 @@ dependencies = [
  "reqwest",
  "rstest",
  "rustls",
+ "send_wrapper",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -2632,6 +2634,9 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

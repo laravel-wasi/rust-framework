@@ -111,9 +111,7 @@ impl Outgoing {
             Self::Bytes(body) => builder.body(body.clone()),
             Self::File(path) => {
                 let (file, length) = open(path).await?;
-                builder
-                    .header(header::CONTENT_LENGTH, length)
-                    .body(reqwest::Body::from(file))
+                builder.header(header::CONTENT_LENGTH, length).body(file)
             }
             Self::Multipart { fields, parts } => {
                 let mut form = Form::new();
@@ -128,7 +126,7 @@ impl Outgoing {
                         }
                         Source::Path(path) => {
                             let (file, length) = open(path).await?;
-                            multipart::Part::stream_with_length(reqwest::Body::from(file), length)
+                            multipart::Part::stream_with_length(file, length)
                         }
                     };
                     let body = body
@@ -192,18 +190,63 @@ pub(super) fn encode(fields: &[(String, String)]) -> String {
     encoded.finish()
 }
 
-async fn open(path: &Path) -> Result<(tokio::fs::File, u64), Error> {
+#[cfg(not(target_os = "wasi"))]
+async fn open(path: &Path) -> Result<(reqwest::Body, u64), Error> {
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|error| unreadable(path, error))?;
     let length = file.metadata().await.map_err(|error| unreadable(path, error))?.len();
 
-    Ok((file, length))
+    Ok((reqwest::Body::from(file), length))
 }
 
+#[cfg(target_os = "wasi")]
+struct WasiFileStream {
+    file: std::fs::File,
+}
+
+#[cfg(target_os = "wasi")]
+impl futures_util::Stream for WasiFileStream {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::io::Read as _;
+
+        let mut buf = vec![0_u8; 64 * 1024];
+        match self.file.read(&mut buf) {
+            Ok(0) => std::task::Poll::Ready(None),
+            Ok(n) => {
+                buf.truncate(n);
+                std::task::Poll::Ready(Some(Ok(Bytes::from(buf))))
+            }
+            Err(err) => std::task::Poll::Ready(Some(Err(err))),
+        }
+    }
+}
+
+#[cfg(target_os = "wasi")]
+#[expect(clippy::unused_async, reason = "matches the non-WASI signature")]
+async fn open(path: &Path) -> Result<(reqwest::Body, u64), Error> {
+    let file = std::fs::File::open(path).map_err(|error| unreadable(path, error))?;
+    let length = file.metadata().map_err(|error| unreadable(path, error))?.len();
+    Ok((reqwest::Body::wrap_stream(WasiFileStream { file }), length))
+}
+
+#[cfg(not(target_os = "wasi"))]
 pub(super) async fn read(path: &Path) -> Result<Bytes, Error> {
     tokio::fs::read(path)
         .await
+        .map(Bytes::from)
+        .map_err(|error| unreadable(path, error))
+}
+
+#[cfg(target_os = "wasi")]
+#[expect(clippy::unused_async, reason = "matches the non-WASI signature")]
+pub(super) async fn read(path: &Path) -> Result<Bytes, Error> {
+    std::fs::read(path)
         .map(Bytes::from)
         .map_err(|error| unreadable(path, error))
 }
