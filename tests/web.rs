@@ -838,6 +838,22 @@ async fn cross_site_writes_without_the_csrf_token_are_rejected() {
 }
 
 #[tokio::test]
+async fn a_long_key_doesnt_make_trimming_json_input_quadratic() {
+    let app = app(Driver::Memory);
+    let mut body = serde_json::Map::new();
+    body.insert("k".repeat(1024 * 1024), json!(vec![0; 256 * 1024]));
+
+    let started = std::time::Instant::now();
+    cross_site(&app).json(body).await.assert_status(419);
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "reading the input took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn cross_site_writes_with_the_xsrf_token_are_allowed() {
     let app = app(Driver::Memory);
     let page = app.get("/show").await;

@@ -365,7 +365,7 @@ impl Request {
             return Ok(());
         }
 
-        let bytes = axum::body::to_bytes(body, limit).await.map_err(|error| {
+        let bytes = read_body(body, limit).await.map_err(|error| {
             if is_over_limit(&error) {
                 limits::too_large(kind, limit)
             } else {
@@ -847,6 +847,18 @@ fn parse_json_body(bytes: &[u8]) -> Result<InputValue> {
     input::from_raw_json(raw).map_err(|error| invalid(&error))
 }
 
+async fn read_body(body: Body, limit: usize) -> std::result::Result<Bytes, axum::Error> {
+    let mut body = http_body_util::Limited::new(body, limit);
+    let mut bytes = bytes::BytesMut::new();
+    while let Some(frame) = http_body_util::BodyExt::frame(&mut body).await {
+        if let Ok(data) = frame.map_err(axum::Error::new)?.into_data() {
+            bytes.extend_from_slice(&data);
+        }
+    }
+
+    Ok(bytes.freeze())
+}
+
 pub(crate) fn is_over_limit(error: &(dyn StdError + 'static)) -> bool {
     std::iter::successors(Some(error), |&error| error.source()).any(<dyn StdError>::is::<LengthLimitError>)
 }
@@ -963,6 +975,8 @@ fn is_valid_host(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use rstest::rstest;
 
     use super::*;
@@ -1072,5 +1086,71 @@ mod tests {
 
         let error = request.load_input().await.unwrap_err();
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    }
+
+    struct Read {
+        bytes: Vec<u8>,
+        held: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for Read {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl Drop for Read {
+        fn drop(&mut self) {
+            self.held.fetch_sub(self.bytes.capacity(), Ordering::SeqCst);
+        }
+    }
+
+    fn sent_a_byte_per_read(content_type: &str, body: String, most_held: &Arc<AtomicUsize>) -> Request {
+        let held = Arc::new(AtomicUsize::new(0));
+        let most_held = Arc::clone(most_held);
+        let reads = body.into_bytes().into_iter().map(move |byte| {
+            let mut bytes = Vec::with_capacity(8 * 1024);
+            bytes.push(byte);
+            let size = bytes.capacity();
+            most_held.fetch_max(held.fetch_add(size, Ordering::SeqCst) + size, Ordering::SeqCst);
+            let read = Read {
+                bytes,
+                held: Arc::clone(&held),
+            };
+            Ok::<_, std::convert::Infallible>(Bytes::from_owner(read).slice(..1))
+        });
+
+        Request::from_http(
+            http::Request::post("/")
+                .header("content-type", content_type)
+                .body(Body::from_stream(futures_util::stream::iter(reads)))
+                .unwrap(),
+        )
+    }
+
+    #[rstest]
+    #[case::form("application/x-www-form-urlencoded", format!("name={}", "x".repeat(4096)))]
+    #[case::multipart(
+        "multipart/form-data; boundary=b",
+        format!("--b\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{}\r\n--b--\r\n", "x".repeat(4096))
+    )]
+    #[tokio::test]
+    async fn a_body_sent_a_byte_at_a_time_holds_only_its_bytes(#[case] content_type: &str, #[case] body: String) {
+        let most_held = Arc::new(AtomicUsize::new(0));
+        let mut request = sent_a_byte_per_read(content_type, body, &most_held);
+
+        request.peek_field("_method").await;
+        request.load_input().await.unwrap();
+
+        assert_eq!(
+            request.input("name").and_then(InputValue::as_str).map(str::len),
+            Some(4096)
+        );
+        let most_held = most_held.load(Ordering::SeqCst);
+        assert!(
+            most_held < 1 << 20,
+            "4 KB sent a byte per read held {} MB of read buffers",
+            most_held >> 20
+        );
     }
 }

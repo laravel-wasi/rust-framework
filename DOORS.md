@@ -8,7 +8,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 
 | | |
 |---|---|
-| Upstream release this branch sits on | `v0.1.5` (`8e5cd9b`) |
+| Upstream release this branch sits on | `v0.1.6` (`7e1ad76`) |
 | Upstream branch | `0.x` |
 
 ## Rules
@@ -72,6 +72,13 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `.gitignore` | A vendored crate's own lockfile and build directory |
 | `Cargo.lock` | Regenerated for the above |
 | `src/foundation/mod.rs`, `src/entry.rs` | `mod bridge` on WebAssembly; its config section is discovered from the framework's own crate; the entry's router has the console bridge mounted on it |
+| `crates/database/Cargo.toml`, `crates/database/src/db/{connection.rs,query.rs,schema.rs,transaction.rs,neutral.rs,neutral/{query,row,temporal,transaction,value}.rs}`, `src/db/mod.rs`, `tests/{database_queries,suite_database}.rs` | `database-wasi` backend routing through `sqlx-wasi` (WASI SQLite / Cloudflare D1) |
+| `crates/cache/Cargo.toml`, `crates/cache/src/{cache.rs,rate_limit.rs}`, `src/cache/mod.rs`, `tests/cache.rs` | `KvStore` cache driver and `database-wasi` cache/rate-limit support |
+| `crates/queue/Cargo.toml`, `crates/queue/src/queue.rs`, `crates/queue/src/queue/{batch/store,commands/control,database,driver,worker}.rs`, `src/queue.rs`, `tests/suite_queue.rs` | Wasm database queue, `work_tick`, push delivery, and `/__laravel/queue/work` bridge |
+| `crates/schedule/Cargo.toml`, `crates/schedule/src/schedule/{mod,commands,task}.rs`, `src/schedule.rs` | Wasm scheduler tick, overlap locks, and `/__laravel/schedule/run` bridge |
+| `crates/core/src/config/mail.rs`, `crates/notifications/Cargo.toml`, `crates/notifications/src/{mail.rs,mail/{email,transport}.rs}` | SES HTTP (SigV4) mail transport and Resend/log/fake mail support on Wasm |
+| `crates/client/src/http/client/{body,error,pending}.rs` | Workers `fetch` transport and WASI file uploads |
+| `crates/events/Cargo.toml`, `crates/feature/Cargo.toml`, `crates/workflow/Cargo.toml`, `crates/workflow/src/workflow/{advance,run,store/memory}.rs` | `laravel_rt` timers/clocks in `workflow` and `database-wasi` feature forwarding across events/workflow/feature |
 
 ## New files
 
@@ -97,6 +104,10 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/console/src/console/plain.rs` | The table styling calls for WebAssembly, where there is no terminal to style for |
 | `src/foundation/bridge.rs` | The console bridge: `POST /__laravel/console` runs a command in the guest for a signed request, as laravel-wasi's `docs/contracts.md` specifies |
 | `crates/core/tests/` | The discovery suite, run natively, under Wasmtime, Spin and workerd |
+| `crates/sqlx-wasi` | `sqlx-wasi`, the Wasm SQLx driver bridging `database-wasi` to WASI SQLite and Cloudflare D1 |
+| `crates/cache/src/cache/kv.rs` | `KvStore` cache backend for WASI key-value and Cloudflare KV |
+| `crates/notifications/src/mail/ses_http.rs` | SigV4-signed AWS SES HTTP mail transport for WASI and Workers |
+| `tests/{cache,d7,database,notifications,queue,schedule,storage}_wasi.rs`, `tests/suite_{cache,d7,notifications,queue,schedule,storage}_wasi.rs` | WASI/Wasm integration test suites for Track C & Track D features |
 | `DOORS.md` | This file |
 
 ## Fixes to send upstream

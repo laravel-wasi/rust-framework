@@ -413,6 +413,12 @@ pub struct MorphTo<T> {
     relation: &'static str,
 }
 
+// SAFETY: a `Morph` is `Send + Sync`, and so is the relation's name.
+unsafe impl<T: Morph> Send for MorphTo<T> {}
+unsafe impl<T: Morph> Sync for MorphTo<T> {}
+unsafe impl<T: Morph> Send for MorphTo<Option<T>> {}
+unsafe impl<T: Morph> Sync for MorphTo<Option<T>> {}
+
 impl<T> MorphTo<T> {
     #[doc(hidden)]
     #[must_use]

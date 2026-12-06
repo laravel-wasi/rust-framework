@@ -1,6 +1,6 @@
 //! Middleware that normalize string input before handlers read it.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -185,22 +185,31 @@ impl Middleware for ConvertEmptyStringsToNull {
 }
 
 fn each_string(input: &mut Map<String, Value>, visit: &impl Fn(&str, &mut Value)) {
+    let mut path = String::new();
     for (key, value) in input.iter_mut() {
-        walk(value, key, visit);
+        path.clear();
+        path.push_str(key);
+        walk(value, &mut path, visit);
     }
 }
 
-fn walk(value: &mut Value, path: &str, visit: &impl Fn(&str, &mut Value)) {
+fn walk(value: &mut Value, path: &mut String, visit: &impl Fn(&str, &mut Value)) {
+    let parent = path.len();
     match value {
         Value::String(_) => visit(path, value),
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
-                walk(item, &format!("{path}.{index}"), visit);
+                let _ = write!(path, ".{index}");
+                walk(item, path, visit);
+                path.truncate(parent);
             }
         }
         Value::Object(object) => {
             for (key, item) in object.iter_mut() {
-                walk(item, &format!("{path}.{key}"), visit);
+                path.push('.');
+                path.push_str(key);
+                walk(item, path, visit);
+                path.truncate(parent);
             }
         }
         _ => {}
@@ -263,5 +272,25 @@ mod tests {
         ConvertEmptyStringsToNull::except(["kept"]).transform()(&mut input);
 
         assert_eq!(Value::Object(input), json!({ "kept": "", "nulled": null }));
+    }
+
+    #[test]
+    fn nested_fields_are_excepted_by_their_dot_path() {
+        let Value::Object(mut input) = json!({
+            "address": { "line_1": " a ", "line_2": " b " },
+            "tags": [" x ", " y "],
+        }) else {
+            unreachable!()
+        };
+
+        TrimStrings::except(["address.line_2", "tags.1"]).transform()(&mut input);
+
+        assert_eq!(
+            Value::Object(input),
+            json!({
+                "address": { "line_1": "a", "line_2": " b " },
+                "tags": ["x", " y "],
+            })
+        );
     }
 }

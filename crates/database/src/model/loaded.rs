@@ -65,6 +65,11 @@ pub struct Aggregates {
     values: Vec<(Function, String, serde_json::Value)>,
 }
 
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<Aggregates>();
+};
+
 impl Aggregates {
     pub(super) const NONE: Self = Self {
         count: None,
@@ -417,6 +422,12 @@ macro_rules! single {
             relation: &'static str,
         }
 
+        // SAFETY: a `Model` is `Send + Sync`, and so are the other fields.
+        unsafe impl<T: Model> Send for $name<T> {}
+        unsafe impl<T: Model> Sync for $name<T> {}
+        unsafe impl<T: Model> Send for $name<Option<T>> {}
+        unsafe impl<T: Model> Sync for $name<Option<T>> {}
+
         impl<T> $name<T> {
             #[doc(hidden)]
             #[must_use]
@@ -629,6 +640,10 @@ macro_rules! list {
             aggregates: Aggregates,
             relation: &'static str,
         }
+
+        // SAFETY: a `JoinItem`'s item is `Send + Sync`, and so are the other fields.
+        unsafe impl<T: Model $(, $join: JoinItem<T>)?> Send for $name<T $(, $join)?> {}
+        unsafe impl<T: Model $(, $join: JoinItem<T>)?> Sync for $name<T $(, $join)?> {}
 
         impl<T $(, $join: JoinItem<T>)?> $name<T $(, $join)?> {
             #[doc(hidden)]

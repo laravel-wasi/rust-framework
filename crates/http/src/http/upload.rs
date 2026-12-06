@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes};
+use bytes::BytesMut;
 use futures_util::StreamExt;
 use http::StatusCode;
 use http_body::Body as _;
@@ -419,7 +420,7 @@ async fn next_chunk(field: &mut multer::Field<'_>, limit: usize) -> Result<Optio
 }
 
 fn multipart_error(error: &multer::Error, limit: usize) -> Error {
-    let too_large = matches!(error, multer::Error::StreamReadFailed(source) if is_over_limit(&**source));
+    let too_large = matches!(error, multer::Error::StreamReadFailed(source) if is_over_limit(&***source));
 
     if too_large {
         limits::too_large(BodyKind::Multipart, limit)
@@ -444,7 +445,7 @@ pub async fn peek_field(body: Body, content_type: &str, name: &str) -> (Option<S
 
     let peeking = Arc::new(Mutex::new(Peeking {
         body,
-        read: Vec::new(),
+        read: BytesMut::new(),
         length: 0,
         failed: None,
     }));
@@ -472,11 +473,11 @@ pub async fn peek_field(body: Body, content_type: &str, name: &str) -> (Option<S
     };
 
     let mut peeking = peeking.lock().unwrap_or_else(PoisonError::into_inner);
-    let read = std::mem::take(&mut peeking.read);
+    let read = std::mem::take(&mut peeking.read).freeze();
     let failed = peeking.failed.take();
     let rest = std::mem::take(&mut peeking.body);
 
-    let replayed = futures_util::stream::iter(read.into_iter().map(Ok))
+    let replayed = futures_util::stream::iter((!read.is_empty()).then_some(Ok(read)))
         .chain(futures_util::stream::iter(failed.map(Err)))
         .chain(rest.into_data_stream());
 
@@ -485,7 +486,7 @@ pub async fn peek_field(body: Body, content_type: &str, name: &str) -> (Option<S
 
 struct Peeking {
     body: Body,
-    read: Vec<Bytes>,
+    read: BytesMut,
     length: usize,
     failed: Option<axum::Error>,
 }
@@ -501,7 +502,7 @@ impl Peeking {
                 Poll::Ready(Some(Ok(frame))) => {
                     if let Ok(data) = frame.into_data() {
                         self.length += data.len();
-                        self.read.push(data.clone());
+                        self.read.extend_from_slice(&data);
                         return Poll::Ready(Some(Ok(data)));
                     }
                 }
@@ -591,6 +592,35 @@ mod tests {
 
         assert_eq!(method.as_deref(), Some("PUT"));
         assert_eq!(replayed(body).await, form);
+    }
+
+    fn trickled(body: &str, size: usize) -> Body {
+        let pieces: Vec<Bytes> = body.as_bytes().chunks(size).map(Bytes::copy_from_slice).collect();
+        Body::from_stream(futures_util::stream::unfold(
+            pieces.into_iter(),
+            |mut pieces| async move {
+                let piece = pieces.next()?;
+                tokio::task::yield_now().await;
+                Some((Ok::<_, Infallible>(piece), pieces))
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_trickled_form_is_scanned_once() {
+        let server = crate::config::server::Server::from_env(&crate::config::Env::from_iter([("APP_ENV", "testing")]));
+        let form = format!("{}\r\n{}", "-b".repeat(2 << 20), form(4096));
+
+        let (body, files, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            read(trickled(&form, 1024), CONTENT_TYPE, usize::MAX, usize::MAX, &server),
+        )
+        .await
+        .expect("each byte is scanned once, not once for every piece after it")
+        .expect("the form is valid");
+
+        assert_eq!(body["_method"], "PUT");
+        assert_eq!(files.len(), 1);
     }
 
     #[tokio::test]
