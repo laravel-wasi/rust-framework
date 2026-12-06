@@ -104,11 +104,15 @@ fn js_error_message(value: &JsValue) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct Client {
     follow_redirects: bool,
+    default_headers: HeaderMap,
 }
 
 impl Client {
     pub fn builder() -> ClientBuilder {
-        ClientBuilder { follow_redirects: true }
+        ClientBuilder {
+            follow_redirects: true,
+            default_headers: HeaderMap::new(),
+        }
     }
 
     pub fn request(&self, method: Method, url: Url) -> RequestBuilder {
@@ -126,6 +130,7 @@ impl Client {
 #[derive(Debug)]
 pub struct ClientBuilder {
     follow_redirects: bool,
+    default_headers: HeaderMap,
 }
 
 impl ClientBuilder {
@@ -133,6 +138,19 @@ impl ClientBuilder {
         // The Fetch API does not expose a separate TCP-connect phase; request
         // timeouts are enforced by `sending.rs`/`stream.rs` via `crate::rt::timeout`
         // and abort the underlying fetch via `AbortOnDrop`.
+        self
+    }
+
+    pub fn default_headers(mut self, headers: HeaderMap) -> Self {
+        let mut current = None;
+        for (key, value) in headers {
+            if let Some(key) = key {
+                current = Some(key);
+            }
+            if let Some(ref key) = current {
+                self.default_headers.insert(key.clone(), value);
+            }
+        }
         self
     }
 
@@ -148,6 +166,7 @@ impl ClientBuilder {
     pub fn build(self) -> Result<Client> {
         Ok(Client {
             follow_redirects: self.follow_redirects,
+            default_headers: self.default_headers,
         })
     }
 }
@@ -195,8 +214,32 @@ fn strip_sensitive_headers(headers: &mut HeaderMap) {
     headers.remove("cookie2");
 }
 
-fn header_value_to_byte_string(value: &HeaderValue) -> String {
-    value.as_bytes().iter().map(|&b| char::from(b)).collect()
+fn clear_body_headers(headers: &mut HeaderMap) {
+    headers.remove(header::CONTENT_LENGTH);
+    headers.remove(header::CONTENT_TYPE);
+    headers.remove(header::CONTENT_ENCODING);
+    headers.remove(header::TRANSFER_ENCODING);
+}
+
+fn extract_url_basic_auth(url: &mut Url) -> Option<HeaderValue> {
+    if url.username().is_empty() && url.password().is_none() {
+        return None;
+    }
+    let user = percent_encoding::percent_decode_str(url.username())
+        .decode_utf8_lossy()
+        .into_owned();
+    let pass = url
+        .password()
+        .map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned())
+        .unwrap_or_default();
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    let mut value = HeaderValue::from_str(&format!("Basic {encoded}")).ok()?;
+    value.set_sensitive(true);
+    Some(value)
 }
 
 fn is_redirect_status(status: StatusCode) -> bool {
@@ -212,9 +255,13 @@ fn is_redirect_status(status: StatusCode) -> bool {
 
 impl RequestBuilder {
     pub fn headers(mut self, headers: HeaderMap) -> Self {
+        let mut current = None;
         for (name, value) in headers {
             if let Some(name) = name {
-                self.headers.append(name, value);
+                current = Some(name);
+            }
+            if let Some(ref name) = current {
+                self.headers.append(name.clone(), value);
             }
         }
         self
@@ -274,6 +321,16 @@ impl RequestBuilder {
         let mut headers = self.headers;
         let mut body = self.body;
 
+        if let Some(auth) = extract_url_basic_auth(&mut url) {
+            headers.entry(header::AUTHORIZATION).or_insert(auth);
+        }
+
+        for (name, value) in &self.client.default_headers {
+            if !headers.contains_key(name) {
+                headers.insert(name.clone(), value.clone());
+            }
+        }
+
         let send_fut = SendFuture::new(async move {
             let global = js_sys::global();
             let fetch_fn = Reflect::get(&global, &JsValue::from_str("fetch"))
@@ -292,8 +349,9 @@ impl RequestBuilder {
 
                 let js_headers = Headers::new().map_err(Error::from_js)?;
                 for (name, value) in &headers {
-                    let val_str = header_value_to_byte_string(value);
-                    js_headers.append(name.as_str(), &val_str).map_err(Error::from_js)?;
+                    let val_str = std::str::from_utf8(value.as_bytes())
+                        .map_err(|err| Error::new(format!("header `{name}` is not valid UTF-8: {err}")))?;
+                    js_headers.append(name.as_str(), val_str).map_err(Error::from_js)?;
                 }
                 init.set_headers(&js_headers);
 
@@ -348,16 +406,12 @@ impl RequestBuilder {
                                 method = Method::GET;
                             }
                             body = None;
-                            headers.remove(header::CONTENT_LENGTH);
-                            headers.remove(header::CONTENT_TYPE);
-                            headers.remove(header::TRANSFER_ENCODING);
+                            clear_body_headers(&mut headers);
                         }
                         StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND if method == Method::POST => {
                             method = Method::GET;
                             body = None;
-                            headers.remove(header::CONTENT_LENGTH);
-                            headers.remove(header::CONTENT_TYPE);
-                            headers.remove(header::TRANSFER_ENCODING);
+                            clear_body_headers(&mut headers);
                         }
                         _ => {}
                     }
@@ -406,10 +460,9 @@ fn extract_headers(js_headers: &Headers) -> Result<HeaderMap> {
         let Some(val) = arr.get(1).as_string() else {
             continue;
         };
-        let raw_bytes: Vec<u8> = val.chars().filter_map(|c| u8::try_from(u32::from(c)).ok()).collect();
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(key.as_bytes()),
-            HeaderValue::from_bytes(&raw_bytes),
+            HeaderValue::from_bytes(val.as_bytes()),
         ) {
             map.append(name, value);
         }
@@ -551,7 +604,7 @@ pub mod multipart {
                 out.put_slice(b"--");
                 out.put_slice(boundary.as_bytes());
                 out.put_slice(b"\r\nContent-Disposition: form-data; name=\"");
-                put_escaped_quoted(&mut out, &name);
+                put_escaped_name(&mut out, &name);
                 out.put_slice(b"\"\r\n\r\n");
                 out.put_slice(value.as_bytes());
                 out.put_slice(b"\r\n");
@@ -561,11 +614,11 @@ pub mod multipart {
                 out.put_slice(b"--");
                 out.put_slice(boundary.as_bytes());
                 out.put_slice(b"\r\nContent-Disposition: form-data; name=\"");
-                put_escaped_quoted(&mut out, &name);
+                put_escaped_name(&mut out, &name);
                 out.put_slice(b"\"");
                 if let Some(ref file_name) = part.file_name {
                     out.put_slice(b"; filename=\"");
-                    put_escaped_quoted(&mut out, file_name);
+                    put_escaped_filename(&mut out, file_name);
                     out.put_slice(b"\"");
                 }
                 out.put_slice(b"\r\n");
@@ -587,10 +640,25 @@ pub mod multipart {
         }
     }
 
-    fn put_escaped_quoted(out: &mut BytesMut, value: &str) {
+    fn put_escaped_name(out: &mut BytesMut, value: &str) {
         for ch in value.chars() {
             match ch {
-                '"' => out.put_slice(b"%22"),
+                '"' => out.put_slice(b"\\\""),
+                '\r' => out.put_slice(b"%0D"),
+                '\n' => out.put_slice(b"%0A"),
+                other => {
+                    let mut buf = [0u8; 4];
+                    out.put_slice(other.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        }
+    }
+
+    fn put_escaped_filename(out: &mut BytesMut, value: &str) {
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.put_slice(b"\\\\"),
+                '"' => out.put_slice(b"\\\""),
                 '\r' => out.put_slice(b"%0D"),
                 '\n' => out.put_slice(b"%0A"),
                 other => {
