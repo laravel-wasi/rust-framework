@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as MimeAddress;
+use mail_builder::headers::content_type::ContentType;
 use mail_builder::headers::date::Date;
 use mail_builder::headers::message_id::MessageId;
 use mail_builder::headers::text::Text;
@@ -248,7 +249,7 @@ impl Email {
                 MimePart::new(attachment.mime_type(), BodyPart::Binary(Cow::Borrowed(contents)))
                     .attachment(attachment.file_name())
             }));
-            body = MimePart::new("multipart/mixed", parts);
+            body = multipart_part("multipart/mixed", "mixed", &self.id, parts);
         }
 
         builder
@@ -270,7 +271,7 @@ impl Email {
                     .inline()
                     .cid(attachment.content_id().unwrap_or_default())
             }));
-            MimePart::new("multipart/related", parts)
+            multipart_part("multipart/related", "related", &self.id, parts)
         });
         let text = self
             .text
@@ -278,11 +279,20 @@ impl Email {
             .map(|text| MimePart::new("text/plain", BodyPart::Text(Cow::Borrowed(text))));
 
         match (text, html) {
-            (Some(text), Some(html)) => MimePart::new("multipart/alternative", vec![text, html]),
+            (Some(text), Some(html)) => multipart_part("multipart/alternative", "alt", &self.id, vec![text, html]),
             (Some(part), None) | (None, Some(part)) => part,
             (None, None) => MimePart::new("text/plain", BodyPart::Text(Cow::Borrowed(""))),
         }
     }
+}
+
+/// Builds a multipart MIME container with an explicit boundary so `mail-builder` never calls
+/// `std::time::SystemTime::now()` (which panics on `wasm32-unknown-unknown` / Cloudflare Workers).
+fn multipart_part<'a>(content_type: &'static str, tag: &str, email_id: &str, parts: Vec<MimePart<'a>>) -> MimePart<'a> {
+    MimePart::new(
+        ContentType::new(content_type).attribute("boundary", format!("laravel_{tag}_{email_id}")),
+        parts,
+    )
 }
 
 fn contains(addresses: &[Address], email: &str) -> bool {

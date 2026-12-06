@@ -70,7 +70,7 @@ impl Transport for SesHttpTransport {
 
         let base = match self.settings.endpoint.as_deref().filter(|ep| !ep.is_empty()) {
             Some(endpoint) => endpoint.to_owned(),
-            None => format!("https://email.{region}.amazonaws.com"),
+            None => default_endpoint(region),
         };
 
         let mut url = url::Url::parse(&base)
@@ -257,6 +257,25 @@ fn sign_request(
     })
 }
 
+fn default_endpoint(region: &str) -> String {
+    let suffix = if region.starts_with("cn-") {
+        "amazonaws.com.cn"
+    } else if region.starts_with("eusc-") {
+        "amazonaws.eu"
+    } else if region.starts_with("us-isob-") {
+        "sc2s.sgov.gov"
+    } else if region.starts_with("us-isof-") {
+        "csp.hci.ic.gov"
+    } else if region.starts_with("us-iso-") {
+        "c2s.ic.gov"
+    } else if region.starts_with("eu-isoe-") {
+        "cloud.adc-e.uk"
+    } else {
+        "amazonaws.com"
+    };
+    format!("https://email.{region}.{suffix}")
+}
+
 fn host_header(url: &url::Url) -> String {
     let host = url.host_str().unwrap_or_default();
     match url.port() {
@@ -367,6 +386,27 @@ mod tests {
             signed
                 .authorization
                 .contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token,")
+        );
+    }
+
+    #[test]
+    fn default_endpoint_uses_partition_dns_suffix() {
+        assert_eq!(default_endpoint("us-east-1"), "https://email.us-east-1.amazonaws.com");
+        assert_eq!(
+            default_endpoint("us-gov-west-1"),
+            "https://email.us-gov-west-1.amazonaws.com"
+        );
+        assert_eq!(
+            default_endpoint("eusc-de-east-1"),
+            "https://email.eusc-de-east-1.amazonaws.eu"
+        );
+        assert_eq!(
+            default_endpoint("cn-north-1"),
+            "https://email.cn-north-1.amazonaws.com.cn"
+        );
+        assert_eq!(
+            default_endpoint("us-iso-east-1"),
+            "https://email.us-iso-east-1.c2s.ic.gov"
         );
     }
 }
