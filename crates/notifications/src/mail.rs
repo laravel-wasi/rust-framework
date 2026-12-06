@@ -11,8 +11,10 @@ mod message;
 pub mod pending;
 mod recipients;
 pub mod resend;
-#[cfg(feature = "ses")]
+#[cfg(all(feature = "ses", not(target_arch = "wasm32")))]
 mod ses;
+#[cfg(any(target_arch = "wasm32", test))]
+mod ses_http;
 mod text;
 mod transport;
 
@@ -282,9 +284,11 @@ fn build(
     } else {
         match settings {
             MailerConfig::Resend(settings) => Arc::new(resend::ResendTransport::new(settings.clone())),
-            #[cfg(feature = "ses")]
+            #[cfg(all(feature = "ses", not(target_arch = "wasm32")))]
             MailerConfig::Ses(settings) => Arc::new(ses::SesTransport::new(settings.clone())),
-            #[cfg(not(feature = "ses"))]
+            #[cfg(target_arch = "wasm32")]
+            MailerConfig::Ses(settings) => Arc::new(ses_http::SesHttpTransport::new(settings.clone())),
+            #[cfg(all(not(feature = "ses"), not(target_arch = "wasm32")))]
             MailerConfig::Ses(_) => Arc::new(transport::SesUnavailable(name.to_owned())),
             MailerConfig::Log => Arc::new(LogTransport),
             MailerConfig::Failover(failover) => {
