@@ -225,18 +225,16 @@ fn extract_url_basic_auth(url: &mut Url) -> Option<HeaderValue> {
     if url.username().is_empty() && url.password().is_none() {
         return None;
     }
-    let user = percent_encoding::percent_decode_str(url.username())
-        .decode_utf8_lossy()
-        .into_owned();
-    let pass = url
-        .password()
-        .map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned())
-        .unwrap_or_default();
+    let mut credentials: Vec<u8> = percent_encoding::percent_decode_str(url.username()).collect();
+    credentials.push(b':');
+    if let Some(password) = url.password() {
+        credentials.extend(percent_encoding::percent_decode_str(password));
+    }
     let _ = url.set_username("");
     let _ = url.set_password(None);
 
     use base64::Engine as _;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);
     let mut value = HeaderValue::from_str(&format!("Basic {encoded}")).ok()?;
     value.set_sensitive(true);
     Some(value)
@@ -643,7 +641,7 @@ pub mod multipart {
     fn put_escaped_name(out: &mut BytesMut, value: &str) {
         for ch in value.chars() {
             match ch {
-                '"' => out.put_slice(b"\\\""),
+                '"' => out.put_slice(b"%22"),
                 '\r' => out.put_slice(b"%0D"),
                 '\n' => out.put_slice(b"%0A"),
                 other => {
