@@ -143,9 +143,8 @@ async fn decode_request(request: web_sys::Request) -> Result<Request<axum::body:
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok());
 
-    let body = if matches!(method, Method::GET | Method::HEAD) || request.body().is_none() {
-        axum::body::Body::empty()
-    } else if content_length == Some(0) {
+    let body = if matches!(method, Method::GET | Method::HEAD) || request.body().is_none() || content_length == Some(0)
+    {
         axum::body::Body::empty()
     } else if content_length.is_some_and(|len| len <= SMALL_BODY_FAST_PATH_MAX) {
         // Read small fixed-length request bodies via a single `arrayBuffer()` call instead of
