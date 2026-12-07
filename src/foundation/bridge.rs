@@ -119,7 +119,9 @@ async fn verify<'a>(
         }),
         Ok(false) => Err(StatusCode::UNAUTHORIZED.into_response()),
         Err(error) => {
-            tracing::error!(target: "laravel::bridge", "couldn't record the request's nonce: {error:#}");
+            crate::foundation::telemetry::logging(&error, || {
+                tracing::error!(target: "laravel::bridge", "couldn't record the request's nonce: {error:#}");
+            });
             Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
         }
     }
@@ -165,7 +167,9 @@ async fn console(
     let (stdout, stderr) = console.into_output();
     // `migrate:fresh` and `db:wipe` drop the table the nonce was recorded in, so it is recorded again.
     if let Err(error) = record(&application, verified.nonce, verified.expires_at, verified.now).await {
-        tracing::error!(target: "laravel::bridge", "couldn't record the request's nonce again: {error:#}");
+        crate::foundation::telemetry::logging(&error, || {
+            tracing::error!(target: "laravel::bridge", "couldn't record the request's nonce again: {error:#}");
+        });
     }
 
     let mut frames = String::new();
@@ -226,12 +230,16 @@ async fn queue_work(
             )
                 .into_response(),
             Err(error) => {
-                tracing::error!(target: "laravel::bridge", "couldn't serialize queue tick report: {error:#}");
+                crate::foundation::telemetry::logging(&error, || {
+                    tracing::error!(target: "laravel::bridge", "couldn't serialize queue tick report: {error:#}");
+                });
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
             }
         },
         Err(error) => {
-            tracing::error!(target: "laravel::bridge", "queue work tick failed: {error:#}");
+            crate::foundation::telemetry::logging(&error, || {
+                tracing::error!(target: "laravel::bridge", "queue work tick failed: {error:#}");
+            });
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -285,12 +293,16 @@ async fn schedule_run(
             )
                 .into_response(),
             Err(error) => {
-                tracing::error!(target: "laravel::bridge", "couldn't serialize schedule tick report: {error:#}");
+                crate::foundation::telemetry::logging(&error, || {
+                    tracing::error!(target: "laravel::bridge", "couldn't serialize schedule tick report: {error:#}");
+                });
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
             }
         },
         Err(error) => {
-            tracing::error!(target: "laravel::bridge", "schedule run tick failed: {error:#}");
+            crate::foundation::telemetry::logging(&error, || {
+                tracing::error!(target: "laravel::bridge", "schedule run tick failed: {error:#}");
+            });
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
