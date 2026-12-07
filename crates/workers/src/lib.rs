@@ -137,18 +137,20 @@ async fn decode_request(request: web_sys::Request) -> Result<Request<axum::body:
         }
     }
 
-    let body = if matches!(method, Method::GET | Method::HEAD) || request.body().is_none() {
-        axum::body::Body::empty()
-    } else if headers
+    const SMALL_BODY_FAST_PATH_MAX: usize = 64 * 1024;
+    let content_length = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
-        == Some(0)
-    {
+        .and_then(|s| s.parse::<usize>().ok());
+
+    let body = if matches!(method, Method::GET | Method::HEAD) || request.body().is_none() {
         axum::body::Body::empty()
-    } else {
-        // Read the request body via a single `arrayBuffer()` call instead of constructing a
-        // JS ReadableStream reader bridge per request.
+    } else if content_length == Some(0) {
+        axum::body::Body::empty()
+    } else if content_length.is_some_and(|len| len <= SMALL_BODY_FAST_PATH_MAX) {
+        // Read small fixed-length request bodies via a single `arrayBuffer()` call instead of
+        // constructing a JS ReadableStream reader bridge; larger or unknown-length uploads stream
+        // directly so middleware like `LimitUploads` can reject them before buffering.
         match request.array_buffer() {
             Ok(promise) => {
                 let value = wasm_bindgen_futures::JsFuture::from(promise)
@@ -167,6 +169,10 @@ async fn decode_request(request: web_sys::Request) -> Result<Request<axum::body:
                 }
             }
         }
+    } else if let Some(stream) = request.body() {
+        axum::body::Body::new(worker::Body::new(stream))
+    } else {
+        axum::body::Body::empty()
     };
 
     let mut builder = Request::builder().method(method).uri(uri);

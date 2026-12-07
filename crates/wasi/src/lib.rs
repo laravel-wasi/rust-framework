@@ -24,7 +24,9 @@
 use std::convert::Infallible;
 use std::fmt::Display;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::OnceLock;
+use std::task::{Context, Poll, Waker};
 
 use axum::Router;
 use axum::extract::ConnectInfo;
@@ -35,7 +37,7 @@ use http_body_util::BodyExt as _;
 use tokio::runtime::Runtime;
 use tower::ServiceExt as _;
 use wstd::__internal::wasip2::http::types::{
-    ErrorCode, Fields, IncomingRequest, Method as WasiMethod, OutgoingBody, OutgoingResponse, ResponseOutparam,
+    ErrorCode, Fields, IncomingRequest, Method as WasiMethod, OutgoingBody, OutgoingResponse, ResponseOutparam, Scheme,
 };
 use wstd::__internal::wasip2::io::streams::StreamError;
 
@@ -120,7 +122,6 @@ fn read_incoming_body(request: &IncomingRequest) -> Result<Bytes, ErrorCode> {
 fn decode_request(incoming: IncomingRequest) -> Result<Request<axum::body::Body>, ErrorCode> {
     let method = convert_method(incoming.method());
     let path = incoming.path_with_query().unwrap_or_else(|| "/".to_owned());
-    let uri = Uri::try_from(path.as_str()).map_err(|_| ErrorCode::HttpRequestUriInvalid)?;
 
     let entries = incoming.headers().entries();
     let mut headers = HeaderMap::with_capacity(entries.len() + 1);
@@ -130,13 +131,38 @@ fn decode_request(incoming: IncomingRequest) -> Result<Request<axum::body::Body>
         }
     }
 
-    // `wasi:http` keeps authority out of headers on some hosts; only call `authority()` if needed.
+    let authority = incoming.authority();
     if !headers.contains_key(header::HOST)
-        && let Some(authority) = incoming.authority()
-        && let Ok(host) = HeaderValue::from_str(&authority)
+        && let Some(ref authority) = authority
+        && let Ok(host) = HeaderValue::from_str(authority)
     {
         headers.insert(header::HOST, host);
     }
+
+    // Preserve non-HTTP schemes (e.g. HTTPS) on the request URI so `lazy_origin` and signed URL
+    // verification see the real scheme when no trusted forwarded-proto header is present.
+    let scheme_str = match incoming.scheme() {
+        Some(Scheme::Https) => Some("https".to_owned()),
+        Some(Scheme::Other(other)) if !other.eq_ignore_ascii_case("http") => Some(other),
+        _ => None,
+    };
+    let uri = if let Some(scheme) = scheme_str {
+        let host = authority
+            .as_deref()
+            .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()));
+        if let Some(host) = host {
+            let full = if path.starts_with('/') {
+                format!("{scheme}://{host}{path}")
+            } else {
+                format!("{scheme}://{host}/{path}")
+            };
+            Uri::try_from(full).map_err(|_| ErrorCode::HttpRequestUriInvalid)?
+        } else {
+            Uri::try_from(path.as_str()).map_err(|_| ErrorCode::HttpRequestUriInvalid)?
+        }
+    } else {
+        Uri::try_from(path.as_str()).map_err(|_| ErrorCode::HttpRequestUriInvalid)?
+    };
 
     let has_body = !matches!(method, Method::GET | Method::HEAD)
         || headers.contains_key(header::CONTENT_LENGTH)
@@ -214,6 +240,7 @@ enum ResolvedBody {
     Empty,
     Single(Bytes),
     Streaming(Option<Bytes>, axum::body::Body),
+    Failed,
 }
 
 /// Handles one `wasi:http` request with the router `boot` makes.
@@ -264,9 +291,12 @@ where
         if body.is_end_stream() {
             return (parts, ResolvedBody::Empty);
         }
-        match body.frame().await {
-            None => (parts, ResolvedBody::Empty),
-            Some(Ok(frame)) => {
+        // Probe synchronously with a noop waker so ready responses take the single-frame fast path
+        // while async/streaming bodies flush response headers immediately without blocking on data.
+        let mut cx = Context::from_waker(Waker::noop());
+        match Pin::new(&mut body).poll_frame(&mut cx) {
+            Poll::Ready(None) => (parts, ResolvedBody::Empty),
+            Poll::Ready(Some(Ok(frame))) => {
                 let first = frame.into_data().ok();
                 if body.is_end_stream() {
                     match first {
@@ -277,9 +307,15 @@ where
                     (parts, ResolvedBody::Streaming(first, body))
                 }
             }
-            Some(Err(_)) => (parts, ResolvedBody::Empty),
+            Poll::Ready(Some(Err(_))) => (parts, ResolvedBody::Failed),
+            Poll::Pending => (parts, ResolvedBody::Streaming(None, body)),
         }
     });
+
+    if matches!(resolved_body, ResolvedBody::Failed) {
+        ResponseOutparam::set(response_out, Err(ErrorCode::InternalError(None)));
+        return;
+    }
 
     let fields_list: Vec<(String, Vec<u8>)> = parts
         .headers
@@ -335,6 +371,7 @@ where
                 }
             }
         }
+        ResolvedBody::Failed => unreachable!(),
     }
 
     drop(stream);
