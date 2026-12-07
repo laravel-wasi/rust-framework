@@ -36,10 +36,111 @@ use http_body::Body as _;
 use http_body_util::BodyExt as _;
 use tokio::runtime::Runtime;
 use tower::ServiceExt as _;
+use wstd::__internal::wasip2::clocks::monotonic_clock;
 use wstd::__internal::wasip2::http::types::{
-    ErrorCode, Fields, IncomingRequest, Method as WasiMethod, OutgoingBody, OutgoingResponse, ResponseOutparam, Scheme,
+    ErrorCode, Fields, IncomingBody, IncomingRequest, Method as WasiMethod, OutgoingBody, OutgoingResponse,
+    ResponseOutparam, Scheme,
 };
-use wstd::__internal::wasip2::io::streams::StreamError;
+use wstd::__internal::wasip2::io::poll as wasi_poll;
+use wstd::__internal::wasip2::io::streams::{InputStream, StreamError};
+
+/// Threshold below which fixed-length WASI request bodies are read eagerly into a single `Bytes`
+/// buffer; larger or unknown-length (chunked) bodies stream on demand through `WasiIncomingBody`.
+const SMALL_BODY_FAST_PATH_MAX: usize = 64 * 1024;
+
+/// Maximum time `WasiIncomingBody::poll_frame` waits for the next chunk before yielding back to
+/// the Tokio timer wheel so route timeouts (`EnforceFuture`) still fire during stalled uploads.
+const STREAM_POLL_SLICE_NS: u64 = 10_000_000;
+
+/// On-demand streaming wrapper around a WASI 0.2 `IncomingBody` + `InputStream`.
+///
+/// Drops `stream` strictly before `body` so WASI resource lifetimes remain valid.
+struct WasiIncomingBody {
+    stream: Option<InputStream>,
+    body: Option<IncomingBody>,
+    remaining_hint: Option<u64>,
+}
+
+// SAFETY: `wasm32-wasip2` without threads is single-threaded; the WASI handles never cross threads.
+unsafe impl Send for WasiIncomingBody {}
+
+impl Drop for WasiIncomingBody {
+    fn drop(&mut self) {
+        self.stream.take();
+        self.body.take();
+    }
+}
+
+impl http_body::Body for WasiIncomingBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let Some(stream) = self.stream.as_ref() else {
+            return Poll::Ready(None);
+        };
+        match stream.read(64 * 1024) {
+            Ok(chunk) if !chunk.is_empty() => {
+                if let Some(rem) = self.remaining_hint.as_mut() {
+                    *rem = rem.saturating_sub(chunk.len() as u64);
+                }
+                Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(chunk)))))
+            }
+            Ok(_) => {
+                // No bytes buffered yet: wait up to `STREAM_POLL_SLICE_NS` for either the stream
+                // or the slice timer, then yield `Poll::Pending` so Tokio's timer wheel can fire
+                // route deadlines (e.g. `EnforceFuture`) during slow/stalled uploads.
+                let stream_ready = stream.subscribe();
+                let slice_timer = monotonic_clock::subscribe_duration(STREAM_POLL_SLICE_NS);
+                let _ = wasi_poll::poll(&[&stream_ready, &slice_timer]);
+                drop(stream_ready);
+                drop(slice_timer);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Err(StreamError::Closed) => {
+                self.stream.take();
+                self.body.take();
+                self.remaining_hint = Some(0);
+                Poll::Ready(None)
+            }
+            Err(StreamError::LastOperationFailed(err)) => {
+                self.stream.take();
+                self.body.take();
+                Poll::Ready(Some(Err(std::io::Error::other(err.to_debug_string()))))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.stream.is_none()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        let mut hint = http_body::SizeHint::new();
+        if let Some(rem) = self.remaining_hint {
+            hint.set_exact(rem);
+        }
+        hint
+    }
+}
+
+fn stream_incoming_body(request: &IncomingRequest, declared_len: Option<usize>) -> Result<axum::body::Body, ErrorCode> {
+    let body = request
+        .consume()
+        .map_err(|()| ErrorCode::InternalError(Some("incoming body already consumed".into())))?;
+    let stream = body
+        .stream()
+        .map_err(|()| ErrorCode::InternalError(Some("incoming body stream unavailable".into())))?;
+    Ok(axum::body::Body::new(WasiIncomingBody {
+        stream: Some(stream),
+        body: Some(body),
+        remaining_hint: declared_len.map(|n| n as u64),
+    }))
+}
 
 #[doc(hidden)]
 pub use wstd as __wstd;
@@ -166,16 +267,23 @@ fn decode_request(incoming: IncomingRequest) -> Result<Request<axum::body::Body>
         Uri::try_from(path.as_str()).map_err(|_| ErrorCode::HttpRequestUriInvalid)?
     };
 
-    let has_body = !matches!(method, Method::GET | Method::HEAD)
-        || headers.contains_key(header::CONTENT_LENGTH)
+    let declared_len = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+
+    let has_body = (!matches!(method, Method::GET | Method::HEAD) && declared_len != Some(0))
+        || declared_len.is_some_and(|n| n > 0)
         || headers.contains_key(header::TRANSFER_ENCODING);
-    let body = if has_body {
-        read_incoming_body(&incoming)?
+    let body = if !has_body {
+        axum::body::Body::empty()
+    } else if declared_len.is_some_and(|len| len <= SMALL_BODY_FAST_PATH_MAX) {
+        axum::body::Body::from(read_incoming_body(&incoming)?)
     } else {
-        Bytes::new()
+        stream_incoming_body(&incoming, declared_len)?
     };
 
-    let mut request = Request::new(axum::body::Body::from(body));
+    let mut request = Request::new(body);
     *request.method_mut() = method;
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;

@@ -189,11 +189,13 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         socket.send(b"{\"first\":1}\n").unwrap();
         let (accepted, _) = listener.accept().unwrap();
-        let mut lines = BufReader::new(accepted).lines();
+        let mut lines = BufReader::new(&accepted).lines();
         assert_eq!(lines.next().unwrap().unwrap(), r#"{"first":1}"#);
 
         // The listener closing the connection triggers a reconnect on the next write without losing the line...
         drop(lines);
+        let _ = accepted.shutdown(std::net::Shutdown::Both);
+        drop(accepted);
         socket.send(b"{\"second\":2}\n").unwrap();
         let (accepted, _) = listener.accept().unwrap();
         let received: Vec<String> = BufReader::new(accepted).lines().take(1).map(Result::unwrap).collect();

@@ -21,6 +21,7 @@ jobs:
   lint-and-unit:
     name: Format, Clippy & Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -44,6 +45,7 @@ jobs:
   wasm-check:
     name: WASI Target Check (runtime-wasi + host-crypto)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
