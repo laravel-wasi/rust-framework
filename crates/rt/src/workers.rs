@@ -148,6 +148,12 @@ pub(crate) struct Scope {
     idle: Mutex<Vec<Waker>>,
 }
 
+impl Scope {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.running.load(Ordering::Acquire) == 0
+    }
+}
+
 /// Counts a spawned task as running in its scope until it is dropped, finished or not.
 struct Running(Option<Arc<Scope>>);
 

@@ -22,8 +22,10 @@
 //!
 //! Cloudflare writes the client's address in `CF-Connecting-IP` and replaces any value the client
 //! sent, so the entry turns it into `ConnectInfo<SocketAddr>` with port `0`. The request and
-//! response bodies are streamed. The bindings are in the request's extensions as a
-//! [`worker::Env`], behind a [`worker::send::SendWrapper`].
+//! response bodies are streamed when needed, and use direct Web API buffers (`Uint8Array::view` /
+//! `arrayBuffer`) for ready single-buffer payloads to avoid per-request `ReadableStream` overhead.
+//! The bindings are in the request's extensions as a [`worker::Env`], behind a
+//! [`worker::send::SendWrapper`].
 //!
 //! This crate is empty on every other target.
 
@@ -32,21 +34,43 @@
 use std::convert::Infallible;
 use std::fmt::Display;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Once;
+use std::task::{Context, Poll, Waker};
 
 use axum::Router;
-use http::{HeaderValue, Response, StatusCode, header};
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use http_body::Body as _;
 use tokio::sync::OnceCell;
 use tower::ServiceExt as _;
 use worker::send::SendWrapper;
 use worker::wasm_bindgen::{JsCast as _, JsValue};
-use worker::{Env, js_sys, web_sys, worker_sys};
+use worker::{Env, js_sys, wasm_bindgen_futures, web_sys, worker_sys};
 
 #[doc(hidden)]
 pub use worker as __worker;
 
 static PANICS: Once = Once::new();
 static ROUTER: OnceCell<Result<Router, String>> = OnceCell::const_new();
+
+mod js_headers_bridge {
+    use worker::wasm_bindgen::prelude::wasm_bindgen;
+
+    #[wasm_bindgen(
+        wasm_bindgen = worker::wasm_bindgen,
+        inline_js = "
+export function flatten_web_headers(h) {
+  let out = '';
+  for (const [k, v] of h) out += k + '\\0' + v + '\\0';
+  return out;
+}
+"
+    )]
+    extern "C" {
+        pub(crate) fn flatten_web_headers(h: &worker::web_sys::Headers) -> String;
+    }
+}
 
 /// The bindings that are plain text, which are the Worker's variables and secrets.
 #[must_use]
@@ -85,12 +109,190 @@ where
 {
     // A panic aborts the isolate's instance, and the console is the only place it can be read.
     PANICS.call_once(|| std::panic::set_hook(Box::new(|panic| worker::console_error!("{panic}"))));
-    let context = worker::Context::new(context);
     let tasks = laravel_rt::TaskScope::new();
     let response = tasks.run(respond(request, env, boot, connect)).await;
-    // A request may wait only for work of its own: for another request's, Workers calls it hung.
-    context.wait_until(tasks.idle());
+    // Skip registering a JS waitUntil promise on the common path where no detached task was spawned.
+    if !tasks.is_idle() {
+        let context = worker::Context::new(context);
+        context.wait_until(tasks.idle());
+    }
     response
+}
+
+async fn decode_request(request: web_sys::Request) -> Result<Request<axum::body::Body>, String> {
+    let method_str = request.method();
+    let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| e.to_string())?;
+    let url = request.url();
+    let uri: Uri = url.parse().map_err(|e: http::uri::InvalidUri| e.to_string())?;
+
+    let flat = js_headers_bridge::flatten_web_headers(&request.headers());
+    let mut headers = HeaderMap::new();
+    let mut parts = flat.split('\0');
+    while let (Some(key), Some(val)) = (parts.next(), parts.next()) {
+        if key.is_empty() {
+            break;
+        }
+        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(key.as_bytes()), HeaderValue::from_str(val)) {
+            headers.append(name, value);
+        }
+    }
+
+    const SMALL_BODY_FAST_PATH_MAX: usize = 64 * 1024;
+    let content_length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+
+    let body = if matches!(method, Method::GET | Method::HEAD) || request.body().is_none() {
+        axum::body::Body::empty()
+    } else if content_length == Some(0) {
+        axum::body::Body::empty()
+    } else if content_length.is_some_and(|len| len <= SMALL_BODY_FAST_PATH_MAX) {
+        // Read small fixed-length request bodies via a single `arrayBuffer()` call instead of
+        // constructing a JS ReadableStream reader bridge; larger or unknown-length uploads stream
+        // directly so middleware like `LimitUploads` can reject them before buffering.
+        match request.array_buffer() {
+            Ok(promise) => {
+                let value = wasm_bindgen_futures::JsFuture::from(promise)
+                    .await
+                    .map_err(|err| format!("{err:?}"))?;
+                let array = js_sys::Uint8Array::new(&value);
+                let mut buf = vec![0u8; array.byte_length() as usize];
+                array.copy_to(&mut buf);
+                axum::body::Body::from(Bytes::from(buf))
+            }
+            Err(_) => {
+                if let Some(stream) = request.body() {
+                    axum::body::Body::new(worker::Body::new(stream))
+                } else {
+                    axum::body::Body::empty()
+                }
+            }
+        }
+    } else if let Some(stream) = request.body() {
+        axum::body::Body::new(worker::Body::new(stream))
+    } else {
+        axum::body::Body::empty()
+    };
+
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(map) = builder.headers_mut() {
+        *map = headers;
+    }
+    builder.body(body).map_err(|e| e.to_string())
+}
+
+fn build_web_response_init(status: StatusCode, headers: &HeaderMap) -> Result<web_sys::ResponseInit, JsValue> {
+    let web_headers = web_sys::Headers::new()?;
+    for (name, value) in headers {
+        if let Ok(val) = std::str::from_utf8(value.as_bytes()) {
+            web_headers.append(name.as_str(), val)?;
+        }
+    }
+    let init = web_sys::ResponseInit::new();
+    init.set_status(status.as_u16());
+    init.set_headers(&web_headers);
+    Ok(init)
+}
+
+fn encode_response(response: Response<axum::body::Body>, is_head: bool) -> web_sys::Response {
+    let (parts, mut body) = response.into_parts();
+    let status = parts.status;
+
+    let allows_body =
+        !status.is_informational() && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED;
+
+    // Fast path: probe the body synchronously with a noop waker. Almost all Axum/Inertia/JSON/static
+    // responses are a single ready `Bytes` buffer and avoid creating a JS `ReadableStream`.
+    if is_head || !allows_body || body.is_end_stream() {
+        if let Ok(init) = build_web_response_init(status, &parts.headers)
+            && let Ok(resp) = web_sys::Response::new_with_opt_u8_array_and_init(None, &init)
+        {
+            return resp;
+        }
+    } else {
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Poll::Ready(first) = Pin::new(&mut body).poll_frame(&mut cx) {
+            match first {
+                None => {
+                    if let Ok(init) = build_web_response_init(status, &parts.headers)
+                        && let Ok(resp) = web_sys::Response::new_with_opt_u8_array_and_init(None, &init)
+                    {
+                        return resp;
+                    }
+                }
+                Some(Ok(frame)) if body.is_end_stream() => {
+                    if let Ok(bytes) = frame.into_data()
+                        && let Ok(init) = build_web_response_init(status, &parts.headers)
+                    {
+                        if bytes.is_empty() {
+                            if let Ok(resp) = web_sys::Response::new_with_opt_u8_array_and_init(None, &init) {
+                                return resp;
+                            }
+                        } else {
+                            // SAFETY: `Uint8Array::view` borrows `bytes` in Wasm linear memory
+                            // without reallocating; `new_with_opt_buffer_source_and_init`
+                            // synchronously copies the bytes into V8's Response buffer before
+                            // returning while `bytes` stays live and untouched.
+                            let view = unsafe { js_sys::Uint8Array::view(&bytes) };
+                            if let Ok(resp) = web_sys::Response::new_with_opt_buffer_source_and_init(Some(&view), &init)
+                            {
+                                return resp;
+                            }
+                        }
+                    }
+                }
+                Some(Ok(frame)) => {
+                    // Multi-frame body: reassemble into a streaming response via `worker`.
+                    let rebuilt = Response::from_parts(
+                        parts,
+                        axum::body::Body::new(PrependBody {
+                            first: Some(Ok(frame)),
+                            rest: body,
+                        }),
+                    );
+                    return worker::response_to_wasm(rebuilt).unwrap_or_else(|error| {
+                        worker::console_error!("the response couldn't be sent: {error}");
+                        plain(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+                    });
+                }
+                Some(Err(error)) => {
+                    worker::console_error!("the response body failed: {error}");
+                    return plain(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
+                }
+            }
+        }
+    }
+
+    let rebuilt = Response::from_parts(parts, body);
+    worker::response_to_wasm(rebuilt).unwrap_or_else(|error| {
+        worker::console_error!("the response couldn't be sent: {error}");
+        plain(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+    })
+}
+
+struct PrependBody {
+    first: Option<Result<http_body::Frame<Bytes>, axum::Error>>,
+    rest: axum::body::Body,
+}
+
+impl http_body::Body for PrependBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(first) = self.first.take() {
+            return Poll::Ready(Some(first));
+        }
+        Pin::new(&mut self.rest).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.first.is_none() && self.rest.is_end_stream()
+    }
 }
 
 async fn respond<Boot, Booting, Failure, Connect, Connected>(
@@ -119,13 +321,14 @@ where
         return plain(StatusCode::INTERNAL_SERVER_ERROR, "The application failed to start.");
     };
 
-    let mut request = match worker::request_from_wasm(request) {
-        Ok(request) => request.map(axum::body::Body::new),
+    let mut request = match decode_request(request).await {
+        Ok(request) => request,
         Err(error) => {
             worker::console_error!("the request couldn't be read: {error}");
             return plain(StatusCode::BAD_REQUEST, "Bad Request");
         }
     };
+    let is_head = *request.method() == Method::HEAD;
     let address = request
         .headers()
         .get("cf-connecting-ip")
@@ -141,13 +344,21 @@ where
         .oneshot(request)
         .await
         .unwrap_or_else(|never: Infallible| match never {});
-    worker::response_to_wasm(response).unwrap_or_else(|error| {
-        worker::console_error!("the response couldn't be sent: {error}");
-        plain(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
-    })
+    encode_response(response, is_head)
 }
 
 fn plain(status: StatusCode, body: &'static str) -> web_sys::Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Ok(init) = build_web_response_init(status, &headers) {
+        let view = unsafe { js_sys::Uint8Array::view(body.as_bytes()) };
+        if let Ok(resp) = web_sys::Response::new_with_opt_buffer_source_and_init(Some(&view), &init) {
+            return resp;
+        }
+    }
     let mut response = Response::new(axum::body::Body::from(body));
     *response.status_mut() = status;
     response.headers_mut().insert(
