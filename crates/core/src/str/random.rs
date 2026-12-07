@@ -24,6 +24,25 @@ pub fn random(length: usize) -> String {
     try_random(length).expect("the operating system couldn't provide random bytes")
 }
 
+#[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]
+#[link(wasm_import_module = "laravel:crypto")]
+unsafe extern "C" {
+    #[link_name = "random_bytes"]
+    fn random_bytes_host(out_ptr: u32, out_len: u32) -> i32;
+}
+
+#[inline]
+fn fill_random_bytes(buf: &mut [u8]) -> Result<(), getrandom::Error> {
+    #[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]
+    {
+        let rc = unsafe { random_bytes_host(buf.as_mut_ptr() as u32, buf.len() as u32) };
+        if rc == 0 {
+            return Ok(());
+        }
+    }
+    getrandom::fill(buf)
+}
+
 /// Generates a random string of letters and digits, as [`random`] does, and returns an error
 /// instead of panicking.
 ///
@@ -39,7 +58,7 @@ pub fn try_random(length: usize) -> Result<String, getrandom::Error> {
     let mut string = String::with_capacity(length);
     let mut bytes = [0; 64];
     while string.len() < length {
-        crate::crypt::fill_random(&mut bytes)?;
+        fill_random_bytes(&mut bytes)?;
         let missing = length - string.len();
         string.extend(
             bytes
