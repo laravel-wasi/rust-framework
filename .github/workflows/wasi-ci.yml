@@ -1,0 +1,85 @@
+name: WASI CI
+
+on:
+  push:
+    branches: [wasi]
+  pull_request:
+    branches: [wasi]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  lint-and-unit:
+    name: Format, Clippy & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (core & http)
+        run: cargo clippy -p laravel-rust-core -p laravel-rust-http --all-targets -- -D warnings
+
+      - name: Unit tests (core)
+        run: cargo test -p laravel-rust-core --lib
+
+  wasm-check:
+    name: WASI Target Check (runtime-wasi + host-crypto)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Cache wasi-sdk 25
+        id: wasi-sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: .wasi-sdk
+          key: linux-x86_64-wasi-sdk-25
+
+      - name: Install wasi-sdk 25
+        if: steps.wasi-sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          archive="$(mktemp)"
+          trap 'rm -f "${archive}"' EXIT
+          curl -fsSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-linux.tar.gz" -o "${archive}"
+          echo "52640dde13599bf127a95499e61d6d640256119456d1af8897ab6725bcf3d89c  ${archive}" | sha256sum -c -
+          mkdir -p .wasi-sdk
+          tar -xzf "${archive}" --strip-components=1 -C .wasi-sdk
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32-wasip2
+          cache-on-failure: true
+
+      - name: Check laravel-rust-core (wasm32-wasip2, runtime-wasi + host-crypto)
+        env:
+          CC_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/clang
+          AR_wasm32_wasip2: ${{ github.workspace }}/.wasi-sdk/bin/llvm-ar
+          CFLAGS_wasm32_wasip2: --sysroot=${{ github.workspace }}/.wasi-sdk/share/wasi-sysroot
+          RUSTFLAGS: --cfg tokio_unstable
+        run: |
+          cargo check --target wasm32-wasip2 -p laravel-rust-core \
+            --no-default-features --features runtime-wasi,host-crypto
