@@ -146,7 +146,9 @@ fn decode_request(incoming: IncomingRequest) -> Result<Request<axum::body::Body>
         Some(Scheme::Other(other)) if !other.eq_ignore_ascii_case("http") => Some(other),
         _ => None,
     };
-    let uri = if let Some(scheme) = scheme_str {
+    let uri = if path == "*" {
+        Uri::try_from("*").map_err(|_| ErrorCode::HttpRequestUriInvalid)?
+    } else if let Some(scheme) = scheme_str {
         let host = authority
             .as_deref()
             .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()));
