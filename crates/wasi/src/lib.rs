@@ -199,6 +199,7 @@ fn decode_request(incoming: IncomingRequest) -> Result<Request<axum::body::Body>
         }
     }
 
+    drop(incoming);
     Ok(request)
 }
 
