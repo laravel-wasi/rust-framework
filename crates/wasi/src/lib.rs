@@ -1,17 +1,14 @@
 //! The `wasi:http` entry of laravel-wasi. It turns an Axum router into a component that
 //! `wasmtime serve`, Spin and the laravel-wasi host can run.
 //!
-//! # One executor inside the application
+//! # Lean `wasi:http` fast path
 //!
-//! The host calls the component once per request, and [wstd](https://docs.rs/wstd) drives that call.
-//! Everything the application does runs on a Tokio runtime inside it instead: the router is built
-//! there, each request is handled there, and every frame of a response body is produced there, so
-//! timers, sockets and tasks behave as they do natively.
-//!
-//! The two never mix. A wstd future is never awaited on the Tokio runtime, where nothing would wake
-//! it, so the request body is read before the runtime is entered. A Tokio future is never left for
-//! wstd to poll, where it would find no reactor, so the response body is pulled frame by frame
-//! through the runtime.
+//! Requests are decoded directly from `wasi:http/types` without going through `wstd`'s async
+//! reactor: `scheme` is never read, `authority` is only read when the `Host` header is absent,
+//! and `GET`/`HEAD` requests without `Content-Length` or `Transfer-Encoding` never touch the
+//! incoming body stream. Responses are driven on a single persistent Tokio `current_thread`
+//! runtime; ready single-frame bodies are drained in the same `block_on` call and written via
+//! `Fields::from_list` + `blocking_write_and_flush` (skipping `set_status_code` on `200 OK`).
 //!
 //! # What the request carries
 //!
@@ -20,13 +17,6 @@
 //! environment variable, and the entry turns it into Axum's `ConnectInfo<SocketAddr>` and removes
 //! it, so the application reads the address as it does behind a native listener.
 //!
-//! Without the variable the request has no `ConnectInfo`. Set it only under a host that always
-//! writes the header itself: under any other, such as `wasmtime serve`, a client could send the
-//! header and choose its own address.
-//!
-//! The scheme and authority are the ones the host reports, in the request's URI. `wasi:http` keeps
-//! the authority out of the headers, so the entry also puts it in `Host` when that is missing.
-//!
 //! This crate is empty on every other target.
 
 #![cfg(all(target_arch = "wasm32", target_os = "wasi"))]
@@ -34,25 +24,29 @@
 use std::convert::Infallible;
 use std::fmt::Display;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::OnceLock;
-use std::task::{Context, Poll};
 
 use axum::Router;
 use axum::extract::ConnectInfo;
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Request, Response, StatusCode, header};
-use http_body::{Body, Frame};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use http_body::Body as _;
 use http_body_util::BodyExt as _;
 use tokio::runtime::Runtime;
 use tower::ServiceExt as _;
-use wstd::http::server::Responder;
+use wstd::__internal::wasip2::http::types::{
+    ErrorCode, Fields, IncomingRequest, Method as WasiMethod, OutgoingBody, OutgoingResponse, ResponseOutparam,
+};
+use wstd::__internal::wasip2::io::streams::StreamError;
 
 #[doc(hidden)]
 pub use wstd as __wstd;
 
 /// Names the header in which the host reports the client's address, as `ip:port`.
 const CLIENT_ADDR_HEADER: &str = "LARAVEL_CLIENT_ADDR_HEADER";
+
+/// Maximum chunk accepted by `wasi:io/streams.output-stream#blocking-write-and-flush`.
+const WASI_WRITE_CHUNK: usize = 4096;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static ROUTER: OnceLock<Result<Router, String>> = OnceLock::new();
@@ -69,72 +63,95 @@ fn runtime() -> &'static Runtime {
     })
 }
 
-/// Handles one `wasi:http` request with the router `boot` makes.
-///
-/// `boot` runs on the first request an instance receives, on the Tokio runtime, and the router is
-/// kept for the requests that follow. When it fails, the failure is written to standard error and
-/// every request is answered with a `500`.
-///
-/// [`export!`] calls this; call it yourself only to export the handler by hand.
-pub fn handle<Boot, Booting, Failure>(
-    request: wstd::__internal::wasip2::http::types::IncomingRequest,
-    response_out: wstd::__internal::wasip2::http::types::ResponseOutparam,
-    boot: Boot,
-) where
-    Boot: FnOnce() -> Booting,
-    Booting: Future<Output = Result<Router, Failure>>,
-    Failure: Display,
-{
-    let responder = Responder::new(response_out);
-    wstd::runtime::block_on(async move {
-        let request = match wstd::http::request::try_from_incoming(request) {
-            Ok(request) => request,
-            Err(error) => return responder.fail(error),
-        };
-        // Read by wstd, before the Tokio runtime is entered.
-        let (parts, mut body) = request.into_parts();
-        let body = match body.bytes_contents().await {
-            Ok(body) => body,
-            Err(error) => return responder.fail(error),
-        };
-
-        let response = respond(Request::from_parts(parts, body), boot);
-        // The host closed the connection; there is no one left to tell.
-        let _ = responder.respond(response).await;
-    });
+fn convert_method(method: WasiMethod) -> Method {
+    match method {
+        WasiMethod::Get => Method::GET,
+        WasiMethod::Head => Method::HEAD,
+        WasiMethod::Post => Method::POST,
+        WasiMethod::Put => Method::PUT,
+        WasiMethod::Delete => Method::DELETE,
+        WasiMethod::Connect => Method::CONNECT,
+        WasiMethod::Options => Method::OPTIONS,
+        WasiMethod::Trace => Method::TRACE,
+        WasiMethod::Patch => Method::PATCH,
+        WasiMethod::Other(name) => Method::from_bytes(name.as_bytes()).unwrap_or(Method::GET),
+    }
 }
 
-fn respond<Boot, Booting, Failure>(request: Request<Bytes>, boot: Boot) -> Response<wstd::http::Body>
-where
-    Boot: FnOnce() -> Booting,
-    Booting: Future<Output = Result<Router, Failure>>,
-    Failure: Display,
-{
-    let router = ROUTER.get_or_init(|| {
-        runtime().block_on(boot()).map_err(|failure| {
-            let failure = failure.to_string();
-            eprintln!("the application failed to start: {failure}");
-            failure
-        })
-    });
-    let Ok(router) = router else {
-        let mut response = Response::new(wstd::http::Body::from("The application failed to start."));
-        *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
-        return response;
+fn read_incoming_body(request: &IncomingRequest) -> Result<Bytes, ErrorCode> {
+    let body = request
+        .consume()
+        .map_err(|()| ErrorCode::InternalError(Some("incoming body already consumed".into())))?;
+    let stream = body
+        .stream()
+        .map_err(|()| ErrorCode::InternalError(Some("incoming body stream unavailable".into())))?;
+
+    let mut first: Option<Vec<u8>> = None;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match stream.blocking_read(64 * 1024) {
+            Ok(chunk) if chunk.is_empty() => continue,
+            Ok(chunk) => {
+                if let Some(prev) = first.take() {
+                    buf = prev;
+                    buf.extend_from_slice(&chunk);
+                } else if buf.is_empty() {
+                    first = Some(chunk);
+                } else {
+                    buf.extend_from_slice(&chunk);
+                }
+            }
+            Err(StreamError::Closed) => break,
+            Err(StreamError::LastOperationFailed(_)) => {
+                return Err(ErrorCode::HttpRequestBodySize(None));
+            }
+        }
+    }
+    drop(stream);
+    drop(body);
+
+    Ok(match first {
+        Some(single) => Bytes::from(single),
+        None if buf.is_empty() => Bytes::new(),
+        None => Bytes::from(buf),
+    })
+}
+
+fn decode_request(incoming: IncomingRequest) -> Result<Request<axum::body::Body>, ErrorCode> {
+    let method = convert_method(incoming.method());
+    let path = incoming.path_with_query().unwrap_or_else(|| "/".to_owned());
+    let uri = Uri::try_from(path.as_str()).map_err(|_| ErrorCode::HttpRequestUriInvalid)?;
+
+    let entries = incoming.headers().entries();
+    let mut headers = HeaderMap::with_capacity(entries.len() + 1);
+    for (name, value) in entries {
+        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_bytes(&value)) {
+            headers.append(name, value);
+        }
+    }
+
+    // `wasi:http` keeps authority out of headers on some hosts; only call `authority()` if needed.
+    if !headers.contains_key(header::HOST)
+        && let Some(authority) = incoming.authority()
+        && let Ok(host) = HeaderValue::from_str(&authority)
+    {
+        headers.insert(header::HOST, host);
+    }
+
+    let has_body = !matches!(method, Method::GET | Method::HEAD)
+        || headers.contains_key(header::CONTENT_LENGTH)
+        || headers.contains_key(header::TRANSFER_ENCODING);
+    let body = if has_body {
+        read_incoming_body(&incoming)?
+    } else {
+        Bytes::new()
     };
 
-    let mut request = request.map(axum::body::Body::from);
-    // `wasi:http` gives the authority apart from the headers, and hosts leave `Host` out of them.
-    if !request.headers().contains_key(header::HOST)
-        && let Some(authority) = request.uri().authority()
-        && let Ok(host) = HeaderValue::from_str(authority.as_str())
-    {
-        request.headers_mut().insert(header::HOST, host);
-    }
+    let mut request = Request::new(axum::body::Body::from(body));
+    *request.method_mut() = method;
+    *request.uri_mut() = uri;
+    *request.headers_mut() = headers;
+
     let client_addr = CLIENT_ADDR.get_or_init(|| {
         let name = std::env::var(CLIENT_ADDR_HEADER).ok()?;
         HeaderName::try_from(name).ok()
@@ -154,33 +171,175 @@ where
         }
     }
 
-    let response = runtime()
-        .block_on(router.clone().oneshot(request))
-        .unwrap_or_else(|never: Infallible| match never {});
-    response.map(|body| wstd::http::Body::from_http_body(OnRuntime(body)))
+    Ok(request)
 }
 
-/// A response body whose frames are produced on the Tokio runtime, whoever polls it.
-struct OnRuntime(axum::body::Body);
+fn write_chunked(stream: &wstd::__internal::wasip2::io::streams::OutputStream, bytes: &[u8]) -> bool {
+    for chunk in bytes.chunks(WASI_WRITE_CHUNK) {
+        if stream.blocking_write_and_flush(chunk).is_err() {
+            return false;
+        }
+    }
+    true
+}
 
-impl Body for OnRuntime {
-    type Data = Bytes;
-    type Error = wstd::http::Error;
+fn send_error_response(response_out: ResponseOutparam, status: StatusCode, body_text: &'static str) {
+    let fields = Fields::from_list(&[("content-type".to_owned(), b"text/plain; charset=utf-8".to_vec())]);
+    let Ok(fields) = fields else {
+        ResponseOutparam::set(response_out, Err(ErrorCode::InternalError(None)));
+        return;
+    };
+    let response = OutgoingResponse::new(fields);
+    if status != StatusCode::OK && response.set_status_code(status.as_u16()).is_err() {
+        ResponseOutparam::set(response_out, Err(ErrorCode::InternalError(None)));
+        return;
+    }
+    let Ok(out_body) = response.body() else {
+        ResponseOutparam::set(response_out, Err(ErrorCode::InternalError(None)));
+        return;
+    };
+    let Ok(stream) = out_body.write() else {
+        ResponseOutparam::set(response_out, Err(ErrorCode::InternalError(None)));
+        return;
+    };
+    ResponseOutparam::set(response_out, Ok(response));
+    let ok = write_chunked(&stream, body_text.as_bytes());
+    drop(stream);
+    if ok {
+        let _ = OutgoingBody::finish(out_body, None);
+    }
+}
 
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let frame = runtime().block_on(self.0.frame());
-        Poll::Ready(frame.map(|frame| frame.map_err(wstd::http::Error::from)))
+enum ResolvedBody {
+    Empty,
+    Single(Bytes),
+    Streaming(Option<Bytes>, axum::body::Body),
+}
+
+/// Handles one `wasi:http` request with the router `boot` makes.
+///
+/// `boot` runs on the first request an instance receives, on the Tokio runtime, and the router is
+/// kept for the requests that follow. When it fails, the failure is written to standard error and
+/// every request is answered with a `500`.
+///
+/// [`export!`] calls this; call it yourself only to export the handler by hand.
+pub fn handle<Boot, Booting, Failure>(request: IncomingRequest, response_out: ResponseOutparam, boot: Boot)
+where
+    Boot: FnOnce() -> Booting,
+    Booting: Future<Output = Result<Router, Failure>>,
+    Failure: Display,
+{
+    let request = match decode_request(request) {
+        Ok(request) => request,
+        Err(error) => {
+            ResponseOutparam::set(response_out, Err(error));
+            return;
+        }
+    };
+
+    let rt = runtime();
+    let router = ROUTER.get_or_init(|| {
+        rt.block_on(boot()).map_err(|failure| {
+            let failure = failure.to_string();
+            eprintln!("the application failed to start: {failure}");
+            failure
+        })
+    });
+    let Ok(router) = router else {
+        send_error_response(
+            response_out,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The application failed to start.",
+        );
+        return;
+    };
+
+    let (parts, resolved_body) = rt.block_on(async move {
+        let response: Response<axum::body::Body> = router
+            .clone()
+            .oneshot(request)
+            .await
+            .unwrap_or_else(|never: Infallible| match never {});
+        let (parts, mut body) = response.into_parts();
+        if body.is_end_stream() {
+            return (parts, ResolvedBody::Empty);
+        }
+        match body.frame().await {
+            None => (parts, ResolvedBody::Empty),
+            Some(Ok(frame)) => {
+                let first = frame.into_data().ok();
+                if body.is_end_stream() {
+                    match first {
+                        Some(bytes) if !bytes.is_empty() => (parts, ResolvedBody::Single(bytes)),
+                        _ => (parts, ResolvedBody::Empty),
+                    }
+                } else {
+                    (parts, ResolvedBody::Streaming(first, body))
+                }
+            }
+            Some(Err(_)) => (parts, ResolvedBody::Empty),
+        }
+    });
+
+    let fields_list: Vec<(String, Vec<u8>)> = parts
+        .headers
+        .iter()
+        .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+        .collect();
+    let Ok(fields) = Fields::from_list(&fields_list) else {
+        ResponseOutparam::set(response_out, Err(ErrorCode::InternalError(None)));
+        return;
+    };
+
+    let outgoing = OutgoingResponse::new(fields);
+    if parts.status != StatusCode::OK && outgoing.set_status_code(parts.status.as_u16()).is_err() {
+        ResponseOutparam::set(response_out, Err(ErrorCode::InternalError(None)));
+        return;
+    }
+    let Ok(out_body) = outgoing.body() else {
+        ResponseOutparam::set(response_out, Err(ErrorCode::InternalError(None)));
+        return;
+    };
+    let Ok(stream) = out_body.write() else {
+        ResponseOutparam::set(response_out, Err(ErrorCode::InternalError(None)));
+        return;
+    };
+    ResponseOutparam::set(response_out, Ok(outgoing));
+
+    let mut ok = true;
+    match resolved_body {
+        ResolvedBody::Empty => {}
+        ResolvedBody::Single(bytes) => {
+            ok = write_chunked(&stream, &bytes);
+        }
+        ResolvedBody::Streaming(first, mut body) => {
+            if let Some(bytes) = first
+                && !bytes.is_empty()
+            {
+                ok = write_chunked(&stream, &bytes);
+            }
+            while ok {
+                match rt.block_on(body.frame()) {
+                    Some(Ok(frame)) => {
+                        if let Ok(bytes) = frame.into_data()
+                            && !bytes.is_empty()
+                        {
+                            ok = write_chunked(&stream, &bytes);
+                        }
+                    }
+                    Some(Err(_)) => {
+                        ok = false;
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
     }
 
-    fn is_end_stream(&self) -> bool {
-        self.0.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.0.size_hint()
+    drop(stream);
+    if ok {
+        let _ = OutgoingBody::finish(out_body, None);
     }
 }
 

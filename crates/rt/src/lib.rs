@@ -449,6 +449,12 @@ impl TaskScope {
     pub fn idle(&self) -> impl Future<Output = ()> + 'static {
         workers::Idle(std::sync::Arc::clone(&self.0))
     }
+
+    /// Returns `true` when no task belonging to this scope is currently running.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.0.is_idle()
+    }
 }
 
 /// Spawns a new asynchronous task, returning a [`JoinHandle`] for it.

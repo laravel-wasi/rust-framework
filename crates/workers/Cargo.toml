@@ -15,7 +15,9 @@ name = "laravel_workers_entry"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 axum.workspace = true
+bytes.workspace = true
 http.workspace = true
+http-body.workspace = true
 laravel_rt.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tower.workspace = true

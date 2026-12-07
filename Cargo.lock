@@ -3222,7 +3222,9 @@ name = "laravel-workers-entry"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "bytes",
  "http",
+ "http-body",
  "laravel-wasi-rt",
  "tokio",
  "tower",
