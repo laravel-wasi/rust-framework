@@ -236,7 +236,11 @@ where
     wasm_bindgen_futures::future_to_promise(async move { Ok(fut.await.into()) }).into()
 }
 
-fn build_web_response(status: StatusCode, headers: &HeaderMap, body: JsValue) -> Result<web_sys::Response, JsValue> {
+fn build_web_response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: Option<&[u8]>,
+) -> Result<web_sys::Response, JsValue> {
     let mut flat = String::with_capacity(headers.len() * 32);
     for (name, value) in headers {
         if let Ok(val) = std::str::from_utf8(value.as_bytes()) {
@@ -246,7 +250,18 @@ fn build_web_response(status: StatusCode, headers: &HeaderMap, body: JsValue) ->
             flat.push('\0');
         }
     }
-    js_headers_bridge::build_web_response(status.as_u16(), &flat, body)
+    // Create the `Uint8Array::view` ONLY after all Wasm allocations (`flat`) have completed so
+    // linear memory cannot grow and detach the view before JS `new Response(...)` copies it.
+    let body_js = match body {
+        Some(bytes) if !bytes.is_empty() => {
+            // SAFETY: no Wasm heap allocation occurs between `view` creation and
+            // `js_headers_bridge::build_web_response`, which synchronously copies the bytes into
+            // V8's Response buffer before returning.
+            unsafe { js_sys::Uint8Array::view(bytes) }.into()
+        }
+        _ => JsValue::NULL,
+    };
+    js_headers_bridge::build_web_response(status.as_u16(), &flat, body_js)
 }
 
 fn encode_response(response: Response<axum::body::Body>, is_head: bool) -> web_sys::Response {
@@ -260,7 +275,7 @@ fn encode_response(response: Response<axum::body::Body>, is_head: bool) -> web_s
     // responses are a single ready `Bytes` buffer and avoid creating a JS `ReadableStream`, and
     // cross the Wasm->JS boundary once via `build_web_response`.
     if is_head || !allows_body || body.is_end_stream() {
-        if let Ok(resp) = build_web_response(status, &parts.headers, JsValue::NULL) {
+        if let Ok(resp) = build_web_response(status, &parts.headers, None) {
             return resp;
         }
     } else {
@@ -268,28 +283,35 @@ fn encode_response(response: Response<axum::body::Body>, is_head: bool) -> web_s
         if let Poll::Ready(first) = Pin::new(&mut body).poll_frame(&mut cx) {
             match first {
                 None => {
-                    if let Ok(resp) = build_web_response(status, &parts.headers, JsValue::NULL) {
+                    if let Ok(resp) = build_web_response(status, &parts.headers, None) {
                         return resp;
                     }
                 }
-                Some(Ok(frame)) if body.is_end_stream() => {
-                    if let Ok(bytes) = frame.into_data() {
-                        if bytes.is_empty() {
-                            if let Ok(resp) = build_web_response(status, &parts.headers, JsValue::NULL) {
-                                return resp;
-                            }
-                        } else {
-                            // SAFETY: `Uint8Array::view` borrows `bytes` in Wasm linear memory
-                            // without reallocating; `new Response(view, init)` synchronously
-                            // copies the bytes into V8's Response buffer before returning while
-                            // `bytes` stays live and untouched.
-                            let view = unsafe { js_sys::Uint8Array::view(&bytes) };
-                            if let Ok(resp) = build_web_response(status, &parts.headers, view.into()) {
-                                return resp;
-                            }
+                Some(Ok(frame)) if body.is_end_stream() => match frame.into_data() {
+                    Ok(bytes) => {
+                        if let Ok(resp) = build_web_response(status, &parts.headers, Some(&bytes)) {
+                            return resp;
                         }
+                        let rebuilt = Response::from_parts(parts, axum::body::Body::from(bytes));
+                        return worker::response_to_wasm(rebuilt).unwrap_or_else(|error| {
+                            worker::console_error!("the response couldn't be sent: {error}");
+                            plain(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+                        });
                     }
-                }
+                    Err(frame) => {
+                        let rebuilt = Response::from_parts(
+                            parts,
+                            axum::body::Body::new(PrependBody {
+                                first: Some(Ok(frame)),
+                                rest: body,
+                            }),
+                        );
+                        return worker::response_to_wasm(rebuilt).unwrap_or_else(|error| {
+                            worker::console_error!("the response couldn't be sent: {error}");
+                            plain(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+                        });
+                    }
+                },
                 Some(Ok(frame)) => {
                     // Multi-frame body: reassemble into a streaming response via `worker`.
                     let rebuilt = Response::from_parts(
@@ -401,8 +423,7 @@ fn plain(status: StatusCode, body: &'static str) -> web_sys::Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    let view = unsafe { js_sys::Uint8Array::view(body.as_bytes()) };
-    if let Ok(resp) = build_web_response(status, &headers, view.into()) {
+    if let Ok(resp) = build_web_response(status, &headers, Some(body.as_bytes())) {
         return resp;
     }
     let mut response = Response::new(axum::body::Body::from(body));

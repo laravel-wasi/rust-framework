@@ -36,15 +36,21 @@ use http_body::Body as _;
 use http_body_util::BodyExt as _;
 use tokio::runtime::Runtime;
 use tower::ServiceExt as _;
+use wstd::__internal::wasip2::clocks::monotonic_clock;
 use wstd::__internal::wasip2::http::types::{
     ErrorCode, Fields, IncomingBody, IncomingRequest, Method as WasiMethod, OutgoingBody, OutgoingResponse,
     ResponseOutparam, Scheme,
 };
+use wstd::__internal::wasip2::io::poll as wasi_poll;
 use wstd::__internal::wasip2::io::streams::{InputStream, StreamError};
 
 /// Threshold below which fixed-length WASI request bodies are read eagerly into a single `Bytes`
 /// buffer; larger or unknown-length (chunked) bodies stream on demand through `WasiIncomingBody`.
 const SMALL_BODY_FAST_PATH_MAX: usize = 64 * 1024;
+
+/// Maximum time `WasiIncomingBody::poll_frame` waits for the next chunk before yielding back to
+/// the Tokio timer wheel so route timeouts (`EnforceFuture`) still fire during stalled uploads.
+const STREAM_POLL_SLICE_NS: u64 = 10_000_000;
 
 /// On-demand streaming wrapper around a WASI 0.2 `IncomingBody` + `InputStream`.
 ///
@@ -71,31 +77,40 @@ impl http_body::Body for WasiIncomingBody {
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        loop {
-            let Some(stream) = self.stream.as_ref() else {
-                return Poll::Ready(None);
-            };
-            match stream.blocking_read(64 * 1024) {
-                Ok(chunk) if chunk.is_empty() => continue,
-                Ok(chunk) => {
-                    if let Some(rem) = self.remaining_hint.as_mut() {
-                        *rem = rem.saturating_sub(chunk.len() as u64);
-                    }
-                    return Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(chunk)))));
+        let Some(stream) = self.stream.as_ref() else {
+            return Poll::Ready(None);
+        };
+        match stream.read(64 * 1024) {
+            Ok(chunk) if !chunk.is_empty() => {
+                if let Some(rem) = self.remaining_hint.as_mut() {
+                    *rem = rem.saturating_sub(chunk.len() as u64);
                 }
-                Err(StreamError::Closed) => {
-                    self.stream.take();
-                    self.body.take();
-                    self.remaining_hint = Some(0);
-                    return Poll::Ready(None);
-                }
-                Err(StreamError::LastOperationFailed(err)) => {
-                    self.stream.take();
-                    self.body.take();
-                    return Poll::Ready(Some(Err(std::io::Error::other(err.to_debug_string()))));
-                }
+                Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(chunk)))))
+            }
+            Ok(_) => {
+                // No bytes buffered yet: wait up to `STREAM_POLL_SLICE_NS` for either the stream
+                // or the slice timer, then yield `Poll::Pending` so Tokio's timer wheel can fire
+                // route deadlines (e.g. `EnforceFuture`) during slow/stalled uploads.
+                let stream_ready = stream.subscribe();
+                let slice_timer = monotonic_clock::subscribe_duration(STREAM_POLL_SLICE_NS);
+                let _ = wasi_poll::poll(&[&stream_ready, &slice_timer]);
+                drop(stream_ready);
+                drop(slice_timer);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Err(StreamError::Closed) => {
+                self.stream.take();
+                self.body.take();
+                self.remaining_hint = Some(0);
+                Poll::Ready(None)
+            }
+            Err(StreamError::LastOperationFailed(err)) => {
+                self.stream.take();
+                self.body.take();
+                Poll::Ready(Some(Err(std::io::Error::other(err.to_debug_string()))))
             }
         }
     }
