@@ -55,6 +55,7 @@ static PANICS: Once = Once::new();
 static ROUTER: OnceCell<Result<Router, String>> = OnceCell::const_new();
 
 mod js_headers_bridge {
+    use worker::wasm_bindgen::JsValue;
     use worker::wasm_bindgen::prelude::wasm_bindgen;
 
     #[wasm_bindgen(
@@ -65,10 +66,28 @@ export function flatten_web_headers(h) {
   for (const [k, v] of h) out += k + '\\0' + v + '\\0';
   return out;
 }
+export function build_web_response(status, flat_headers, body) {
+  const h = new Headers();
+  if (flat_headers.length > 0) {
+    const parts = flat_headers.split('\\0');
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const k = parts[i];
+      if (k.length === 0) break;
+      h.append(k, parts[i + 1]);
+    }
+  }
+  return new Response(body, { status, headers: h });
+}
 "
     )]
     extern "C" {
         pub(crate) fn flatten_web_headers(h: &worker::web_sys::Headers) -> String;
+        #[wasm_bindgen(catch)]
+        pub(crate) fn build_web_response(
+            status: u16,
+            flat_headers: &str,
+            body: JsValue,
+        ) -> Result<worker::web_sys::Response, JsValue>;
     }
 }
 
@@ -181,17 +200,53 @@ async fn decode_request(request: web_sys::Request) -> Result<Request<axum::body:
     builder.body(body).map_err(|e| e.to_string())
 }
 
-fn build_web_response_init(status: StatusCode, headers: &HeaderMap) -> Result<web_sys::ResponseInit, JsValue> {
-    let web_headers = web_sys::Headers::new()?;
-    for (name, value) in headers {
-        if let Ok(val) = std::str::from_utf8(value.as_bytes()) {
-            web_headers.append(name.as_str(), val)?;
+/// Sync-first Cloudflare Workers `fetch` entrypoint.
+///
+/// When the router is already initialized and the request needs no async body read, this polls
+/// the handler once synchronously and returns a `web_sys::Response` directly as a [`JsValue`]
+/// (skipping JS `Promise` allocation and a microtask hop). Cold boot, async bodies, and async
+/// handlers transparently fall back to a `Promise<Response>`.
+pub fn handle_js<Boot, Booting, Failure, Connect, Connected>(
+    request: web_sys::Request,
+    env: Env,
+    context: worker_sys::Context,
+    boot: Boot,
+    connect: Connect,
+) -> JsValue
+where
+    Boot: FnOnce(Vec<(String, String)>) -> Booting + 'static,
+    Booting: Future<Output = Result<Router, Failure>> + 'static,
+    Failure: Display + 'static,
+    Connect: FnOnce(SocketAddr) -> Connected + 'static,
+    Connected: Clone + Send + Sync + 'static,
+{
+    PANICS.call_once(|| std::panic::set_hook(Box::new(|panic| worker::console_error!("{panic}"))));
+    let can_try_sync = ROUTER.initialized()
+        && (request.body().is_none() || {
+            let m = request.method();
+            m == "GET" || m == "HEAD"
+        });
+    let mut fut = Box::pin(handle(request, env, context, boot, connect));
+    if can_try_sync {
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Poll::Ready(response) = fut.as_mut().poll(&mut cx) {
+            return response.into();
         }
     }
-    let init = web_sys::ResponseInit::new();
-    init.set_status(status.as_u16());
-    init.set_headers(&web_headers);
-    Ok(init)
+    wasm_bindgen_futures::future_to_promise(async move { Ok(fut.await.into()) }).into()
+}
+
+fn build_web_response(status: StatusCode, headers: &HeaderMap, body: JsValue) -> Result<web_sys::Response, JsValue> {
+    let mut flat = String::with_capacity(headers.len() * 32);
+    for (name, value) in headers {
+        if let Ok(val) = std::str::from_utf8(value.as_bytes()) {
+            flat.push_str(name.as_str());
+            flat.push('\0');
+            flat.push_str(val);
+            flat.push('\0');
+        }
+    }
+    js_headers_bridge::build_web_response(status.as_u16(), &flat, body)
 }
 
 fn encode_response(response: Response<axum::body::Body>, is_head: bool) -> web_sys::Response {
@@ -202,11 +257,10 @@ fn encode_response(response: Response<axum::body::Body>, is_head: bool) -> web_s
         !status.is_informational() && status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED;
 
     // Fast path: probe the body synchronously with a noop waker. Almost all Axum/Inertia/JSON/static
-    // responses are a single ready `Bytes` buffer and avoid creating a JS `ReadableStream`.
+    // responses are a single ready `Bytes` buffer and avoid creating a JS `ReadableStream`, and
+    // cross the Wasm->JS boundary once via `build_web_response`.
     if is_head || !allows_body || body.is_end_stream() {
-        if let Ok(init) = build_web_response_init(status, &parts.headers)
-            && let Ok(resp) = web_sys::Response::new_with_opt_u8_array_and_init(None, &init)
-        {
+        if let Ok(resp) = build_web_response(status, &parts.headers, JsValue::NULL) {
             return resp;
         }
     } else {
@@ -214,28 +268,23 @@ fn encode_response(response: Response<axum::body::Body>, is_head: bool) -> web_s
         if let Poll::Ready(first) = Pin::new(&mut body).poll_frame(&mut cx) {
             match first {
                 None => {
-                    if let Ok(init) = build_web_response_init(status, &parts.headers)
-                        && let Ok(resp) = web_sys::Response::new_with_opt_u8_array_and_init(None, &init)
-                    {
+                    if let Ok(resp) = build_web_response(status, &parts.headers, JsValue::NULL) {
                         return resp;
                     }
                 }
                 Some(Ok(frame)) if body.is_end_stream() => {
-                    if let Ok(bytes) = frame.into_data()
-                        && let Ok(init) = build_web_response_init(status, &parts.headers)
-                    {
+                    if let Ok(bytes) = frame.into_data() {
                         if bytes.is_empty() {
-                            if let Ok(resp) = web_sys::Response::new_with_opt_u8_array_and_init(None, &init) {
+                            if let Ok(resp) = build_web_response(status, &parts.headers, JsValue::NULL) {
                                 return resp;
                             }
                         } else {
                             // SAFETY: `Uint8Array::view` borrows `bytes` in Wasm linear memory
-                            // without reallocating; `new_with_opt_buffer_source_and_init`
-                            // synchronously copies the bytes into V8's Response buffer before
-                            // returning while `bytes` stays live and untouched.
+                            // without reallocating; `new Response(view, init)` synchronously
+                            // copies the bytes into V8's Response buffer before returning while
+                            // `bytes` stays live and untouched.
                             let view = unsafe { js_sys::Uint8Array::view(&bytes) };
-                            if let Ok(resp) = web_sys::Response::new_with_opt_buffer_source_and_init(Some(&view), &init)
-                            {
+                            if let Ok(resp) = build_web_response(status, &parts.headers, view.into()) {
                                 return resp;
                             }
                         }
@@ -352,11 +401,9 @@ fn plain(status: StatusCode, body: &'static str) -> web_sys::Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    if let Ok(init) = build_web_response_init(status, &headers) {
-        let view = unsafe { js_sys::Uint8Array::view(body.as_bytes()) };
-        if let Ok(resp) = web_sys::Response::new_with_opt_buffer_source_and_init(Some(&view), &init) {
-            return resp;
-        }
+    let view = unsafe { js_sys::Uint8Array::view(body.as_bytes()) };
+    if let Ok(resp) = build_web_response(status, &headers, view.into()) {
+        return resp;
     }
     let mut response = Response::new(axum::body::Body::from(body));
     *response.status_mut() = status;
@@ -394,18 +441,13 @@ macro_rules! export {
                 wasm_bindgen_futures = $crate::__worker::wasm_bindgen_futures,
                 js_sys = $crate::__worker::js_sys
             )]
-            pub async fn fetch(
+            pub fn fetch(
                 request: $crate::__worker::web_sys::Request,
                 env: $crate::__worker::Env,
                 context: $crate::__worker::worker_sys::Context,
-            ) -> ::std::result::Result<$crate::__worker::wasm_bindgen::JsValue, $crate::__worker::wasm_bindgen::JsValue>
+            ) -> $crate::__worker::wasm_bindgen::JsValue
             {
-                ::std::panic::AssertUnwindSafe(async move {
-                    Ok($crate::into_js(
-                        $crate::handle(request, env, context, $boot, $connect).await,
-                    ))
-                })
-                .await
+                $crate::handle_js(request, env, context, $boot, $connect)
             }
         }
     };
