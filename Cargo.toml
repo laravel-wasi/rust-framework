@@ -118,6 +118,9 @@ database-wasi = ["database", "dep:sqlx-wasi", "laravel_core/database-wasi", "lar
 ## Storage disks on `wasm32-wasip2`, served by the laravel-wasi host through `laravel-wasi:blob`. A component built
 ## with it starts on that host only.
 host-blob = ["laravel_http/host-blob"]
+## Native hardware-accelerated AES-256-CBC and HMAC-SHA256 via `laravel:crypto` host imports on `wasm32`.
+## A module built with it runs on `laravel-wasi-ultra-host` (which registers `laravel:crypto`).
+host-crypto = ["laravel_core/host-crypto"]
 ## S3-compatible object storage, with the AWS default credential chain.
 s3 = ["dep:aws-sdk-s3", "dep:aws-smithy-http-client", "laravel_http/s3", "laravel_queue/s3", "laravel_notifications/s3"]
 ## First-party Inertia support: `laravel::inertia`.

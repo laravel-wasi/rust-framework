@@ -37,7 +37,7 @@ impl RequestId {
     fn generate() -> Self {
         let mut bytes = [0_u8; 16];
 
-        if getrandom::fill(&mut bytes).is_err() {
+        if crate::crypt::fill_random(&mut bytes).is_err() {
             let nanos = crate::rt::system_time()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()

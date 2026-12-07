@@ -20,6 +20,7 @@ doc = false
 runtime-native = ["laravel_rt/runtime-native"]
 runtime-wasi = ["laravel_rt/runtime-wasi"]
 runtime-workers = ["laravel_rt/runtime-workers"]
+host-crypto = []
 database = ["dep:sqlx"]
 database-mysql = ["database", "sqlx/mysql", "sqlx/runtime-tokio", "sqlx/tls-rustls-ring"]
 database-postgres = ["database", "sqlx/postgres", "sqlx/runtime-tokio", "sqlx/tls-rustls-ring"]
