@@ -325,11 +325,17 @@ impl Encrypter {
     }
 
     fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<String, EncryptError> {
+        #[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]
+        if matches!(self.cipher, Cipher::Aes256Cbc) {
+            if let Some(encoded) = encrypt_aes256_cbc_payload_fast(self.key(), plaintext) {
+                return Ok(encoded);
+            }
+        }
         let iv = random_bytes(self.cipher.iv_size())?;
 
         let (ciphertext, tag) = match self.cipher {
             Cipher::Aes128Cbc => (cbc_encrypt::<Aes128>(self.key(), &iv, plaintext), Vec::new()),
-            Cipher::Aes256Cbc => (cbc_encrypt::<Aes256>(self.key(), &iv, plaintext), Vec::new()),
+            Cipher::Aes256Cbc => (aes256_cbc_encrypt_fast(self.key(), &iv, plaintext), Vec::new()),
             Cipher::Aes128Gcm => gcm_encrypt::<Aes128Gcm>(self.key(), &iv, plaintext),
             Cipher::Aes256Gcm => gcm_encrypt::<Aes256Gcm>(self.key(), &iv, plaintext),
         };
@@ -368,10 +374,29 @@ impl Encrypter {
 
         match self.cipher {
             Cipher::Aes128Cbc => self.cbc_decrypt::<Aes128>(&payload, &iv, &ciphertext, &tag),
-            Cipher::Aes256Cbc => self.cbc_decrypt::<Aes256>(&payload, &iv, &ciphertext, &tag),
+            Cipher::Aes256Cbc => self.cbc_decrypt_256(&payload, &iv, &ciphertext, &tag),
             Cipher::Aes128Gcm => self.gcm_decrypt::<Aes128Gcm>(&iv, &ciphertext, &tag),
             Cipher::Aes256Gcm => self.gcm_decrypt::<Aes256Gcm>(&iv, &ciphertext, &tag),
         }
+    }
+
+    fn cbc_decrypt_256(
+        &self,
+        payload: &Payload,
+        iv: &[u8],
+        ciphertext: &[u8],
+        tag: &[u8],
+    ) -> Result<(Vec<u8>, usize), DecryptError> {
+        if !tag.is_empty() {
+            return Err(DecryptError::Failed);
+        }
+        let (position, key) = self
+            .keys()
+            .enumerate()
+            .find(|(_, key)| hmac::verify(key, [&payload.iv, &payload.value], &payload.mac))
+            .ok_or(DecryptError::InvalidMac)?;
+        let plaintext = aes256_cbc_decrypt_fast(key, iv, ciphertext).ok_or(DecryptError::Failed)?;
+        Ok((plaintext, position))
     }
 
     fn cbc_decrypt<C>(
@@ -465,11 +490,145 @@ impl Payload {
     }
 }
 
+/// Fill `buf` with cryptographically secure random bytes.
+///
+/// Uses `laravel:crypto::random_bytes` directly into guest memory when compiled with
+/// `host-crypto` on `wasm32` (avoiding WASI `cabi_realloc` roundtrips), falling back to
+/// `getrandom::fill` otherwise.
+///
+/// # Errors
+///
+/// Fails when the underlying CSPRNG cannot provide random bytes.
+#[inline]
+pub fn fill_random(buf: &mut [u8]) -> Result<(), getrandom::Error> {
+    #[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]
+    {
+        let rc = unsafe { random_bytes_host(buf.as_mut_ptr() as u32, buf.len() as u32) };
+        if rc == 0 {
+            return Ok(());
+        }
+    }
+    getrandom::fill(buf)
+}
+
 fn random_bytes(length: usize) -> Result<Vec<u8>, EncryptError> {
     let mut bytes = vec![0; length];
-    getrandom::fill(&mut bytes).map_err(EncryptError::Random)?;
+    fill_random(&mut bytes).map_err(EncryptError::Random)?;
 
     Ok(bytes)
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]
+#[link(wasm_import_module = "laravel:crypto")]
+unsafe extern "C" {
+    #[link_name = "random_bytes"]
+    fn random_bytes_host(out_ptr: u32, out_len: u32) -> i32;
+    fn encrypt_aes256_cbc_payload(
+        key_ptr: u32,
+        key_len: u32,
+        pt_ptr: u32,
+        pt_len: u32,
+        out_ptr: u32,
+        out_cap: u32,
+    ) -> i32;
+    fn aes256_cbc_encrypt(
+        key_ptr: u32,
+        key_len: u32,
+        iv_ptr: u32,
+        pt_ptr: u32,
+        pt_len: u32,
+        out_ptr: u32,
+        out_cap: u32,
+    ) -> i32;
+    fn aes256_cbc_decrypt(
+        key_ptr: u32,
+        key_len: u32,
+        iv_ptr: u32,
+        ct_ptr: u32,
+        ct_len: u32,
+        out_ptr: u32,
+        out_cap: u32,
+    ) -> i32;
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]
+fn encrypt_aes256_cbc_payload_fast(key: &[u8], plaintext: &[u8]) -> Option<String> {
+    let ct_len = (plaintext.len() / 16 + 1) * 16;
+    let val_b64_len = ct_len.div_ceil(3) * 4;
+    let json_len = 136 + val_b64_len;
+    let cap = json_len.div_ceil(3) * 4;
+    let mut out = vec![0u8; cap];
+    let n = unsafe {
+        encrypt_aes256_cbc_payload(
+            key.as_ptr() as u32,
+            key.len() as u32,
+            plaintext.as_ptr() as u32,
+            plaintext.len() as u32,
+            out.as_mut_ptr() as u32,
+            cap as u32,
+        )
+    };
+    if n >= 0 && (n as usize) <= cap {
+        out.truncate(n as usize);
+        // Base64 output is strictly ASCII / valid UTF-8.
+        return String::from_utf8(out).ok();
+    }
+    None
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]
+fn aes256_cbc_encrypt_fast(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    let cap = (plaintext.len() / 16 + 1) * 16;
+    let mut out = vec![0u8; cap];
+    let n = unsafe {
+        aes256_cbc_encrypt(
+            key.as_ptr() as u32,
+            key.len() as u32,
+            iv.as_ptr() as u32,
+            plaintext.as_ptr() as u32,
+            plaintext.len() as u32,
+            out.as_mut_ptr() as u32,
+            cap as u32,
+        )
+    };
+    if n >= 0 && (n as usize) <= cap {
+        out.truncate(n as usize);
+        return out;
+    }
+    cbc_encrypt::<Aes256>(key, iv, plaintext)
+}
+
+#[cfg(not(all(target_arch = "wasm32", feature = "host-crypto")))]
+#[inline]
+fn aes256_cbc_encrypt_fast(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    cbc_encrypt::<Aes256>(key, iv, plaintext)
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]
+fn aes256_cbc_decrypt_fast(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; ciphertext.len()];
+    let n = unsafe {
+        aes256_cbc_decrypt(
+            key.as_ptr() as u32,
+            key.len() as u32,
+            iv.as_ptr() as u32,
+            ciphertext.as_ptr() as u32,
+            ciphertext.len() as u32,
+            out.as_mut_ptr() as u32,
+            out.len() as u32,
+        )
+    };
+    if n >= 0 && (n as usize) <= out.len() {
+        out.truncate(n as usize);
+        return Some(out);
+    }
+    None
+}
+
+#[cfg(not(all(target_arch = "wasm32", feature = "host-crypto")))]
+#[inline]
+fn aes256_cbc_decrypt_fast(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
+    cbc_decrypt::<Aes256>(key, iv, ciphertext)
 }
 
 fn cbc_encrypt<C>(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8>

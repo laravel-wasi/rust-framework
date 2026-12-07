@@ -39,7 +39,7 @@ pub fn try_random(length: usize) -> Result<String, getrandom::Error> {
     let mut string = String::with_capacity(length);
     let mut bytes = [0; 64];
     while string.len() < length {
-        getrandom::fill(&mut bytes)?;
+        crate::crypt::fill_random(&mut bytes)?;
         let missing = length - string.len();
         string.extend(
             bytes
