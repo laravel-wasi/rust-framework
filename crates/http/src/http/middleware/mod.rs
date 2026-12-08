@@ -7,6 +7,7 @@ pub(crate) mod hosts;
 mod input;
 pub(crate) mod limits;
 pub(super) mod pipeline;
+pub(crate) use self::pipeline::{AfterHook, SyncStep};
 mod proxies;
 mod security;
 mod spoofing;

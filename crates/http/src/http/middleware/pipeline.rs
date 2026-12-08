@@ -22,11 +22,8 @@ use super::{
     ConvertEmptyStringsToNull, HandleCors, InvalidProxy, SecurityHeaders, SpoofMethods, TrimStrings, TrustHosts,
     TrustProxies,
 };
-use crate::cookie::{EncryptCookies, QueuedCookies};
-use crate::crypt::Encrypter;
 use crate::error::Result;
 use crate::http::{Request, Response};
-use crate::session::{PreventRequestForgery, XsrfAfter};
 
 /// Code that runs around a request's handler, written as a type.
 ///
@@ -197,7 +194,9 @@ trait Chained: Send + Sync {
     }
 }
 
-enum SyncStep {
+pub(crate) type SyncAfterFn = Box<dyn FnOnce(&mut axum::response::Response) + Send>;
+
+pub(crate) enum SyncStep {
     Continue {
         request: axum::extract::Request,
         after: Option<AfterHook>,
@@ -206,18 +205,13 @@ enum SyncStep {
     Async(axum::extract::Request),
 }
 
-enum AfterHook {
+pub(crate) enum AfterHook {
     SecurityHeaders,
     Cors {
         cors: Arc<HandleCors>,
         allow_origin: Option<http::HeaderValue>,
     },
-    EncryptCookies {
-        middleware: Arc<EncryptCookies>,
-        encrypter: Encrypter,
-        queued: QueuedCookies,
-    },
-    XsrfCookie(XsrfAfter),
+    Custom(SyncAfterFn),
 }
 
 impl AfterHook {
@@ -225,18 +219,7 @@ impl AfterHook {
         match self {
             Self::SecurityHeaders => SecurityHeaders::apply(response.headers_mut()),
             Self::Cors { cors, allow_origin } => cors.apply_after(allow_origin, response.headers_mut()),
-            Self::EncryptCookies {
-                middleware,
-                encrypter,
-                queued,
-            } => {
-                let mut wrapped = Response::from_http(std::mem::take(response));
-                match middleware.finish_http(&mut wrapped, &encrypter, &queued) {
-                    Ok(()) => *response = wrapped.into_http(),
-                    Err(error) => *response = error.into_response(),
-                }
-            }
-            Self::XsrfCookie(xsrf) => xsrf.apply(response.headers_mut()),
+            Self::Custom(hook) => hook(response),
         }
     }
 }
@@ -291,6 +274,25 @@ impl<M: Middleware> Chained for Erased<M> {
     }
 }
 
+struct ErasedSync<M, F> {
+    middleware: Arc<M>,
+    sync_fn: F,
+}
+
+impl<M, F> Chained for ErasedSync<M, F>
+where
+    M: Middleware,
+    F: Fn(&Arc<M>, axum::extract::Request) -> SyncStep + Send + Sync + 'static,
+{
+    fn call(&self, request: Request, next: Next) -> BoxFuture<'static, axum::response::Response> {
+        Erased(Arc::clone(&self.middleware)).call(request, next)
+    }
+
+    fn try_sync(&self, request: axum::extract::Request, _can_skip_empty: bool) -> SyncStep {
+        (self.sync_fn)(&self.middleware, request)
+    }
+}
+
 enum BuiltinSync {
     SecurityHeaders(Arc<SecurityHeaders>),
     TrustHosts(Arc<TrustHosts>),
@@ -298,8 +300,6 @@ enum BuiltinSync {
     SpoofMethods(Arc<SpoofMethods>),
     TrimStrings(Arc<TrimStrings>),
     ConvertEmptyStringsToNull(Arc<ConvertEmptyStringsToNull>),
-    EncryptCookies(Arc<EncryptCookies>),
-    PreventRequestForgery(Arc<PreventRequestForgery>),
 }
 
 impl Chained for BuiltinSync {
@@ -311,8 +311,6 @@ impl Chained for BuiltinSync {
             Self::SpoofMethods(m) => Erased(Arc::clone(m)).call(request, next),
             Self::TrimStrings(m) => Erased(Arc::clone(m)).call(request, next),
             Self::ConvertEmptyStringsToNull(m) => Erased(Arc::clone(m)).call(request, next),
-            Self::EncryptCookies(m) => Erased(Arc::clone(m)).call(request, next),
-            Self::PreventRequestForgery(m) => Erased(Arc::clone(m)).call(request, next),
         }
     }
 
@@ -360,33 +358,6 @@ impl Chained for BuiltinSync {
                 convert.apply_to_http(&mut request, can_skip_empty);
                 SyncStep::Continue { request, after: None }
             }
-            Self::EncryptCookies(cookies) => {
-                let (mut parts, body) = request.into_parts();
-                match cookies.begin_http(&mut parts) {
-                    Ok((encrypter, queued)) => SyncStep::Continue {
-                        request: axum::extract::Request::from_parts(parts, body),
-                        after: Some(AfterHook::EncryptCookies {
-                            middleware: Arc::clone(cookies),
-                            encrypter,
-                            queued,
-                        }),
-                    },
-                    Err(error) => SyncStep::Respond(error.into_response()),
-                }
-            }
-            Self::PreventRequestForgery(forgery) => {
-                let (parts, body) = request.into_parts();
-                let sync = forgery.try_sync_http(&parts);
-                let request = axum::extract::Request::from_parts(parts, body);
-                match sync {
-                    Some(Some(xsrf)) => SyncStep::Continue {
-                        request,
-                        after: Some(AfterHook::XsrfCookie(xsrf)),
-                    },
-                    Some(None) => SyncStep::Continue { request, after: None },
-                    None => SyncStep::Async(request),
-                }
-            }
         }
     }
 
@@ -415,12 +386,6 @@ fn try_downcast_builtin<M: Middleware>(middleware: M) -> std::result::Result<Bui
     }
     if let Some(m) = any.downcast_mut::<Option<ConvertEmptyStringsToNull>>() {
         return Ok(BuiltinSync::ConvertEmptyStringsToNull(Arc::new(m.take().unwrap())));
-    }
-    if let Some(m) = any.downcast_mut::<Option<EncryptCookies>>() {
-        return Ok(BuiltinSync::EncryptCookies(Arc::new(m.take().unwrap())));
-    }
-    if let Some(m) = any.downcast_mut::<Option<PreventRequestForgery>>() {
-        return Ok(BuiltinSync::PreventRequestForgery(Arc::new(m.take().unwrap())));
     }
     Err(slot.unwrap())
 }
@@ -738,6 +703,22 @@ impl MiddlewareGroup {
         self
     }
 
+    /// Add middleware with a synchronous hot-path handler to the end of the group.
+    #[must_use]
+    pub(crate) fn with_sync<M, F>(mut self, middleware: M, sync_fn: F) -> Self
+    where
+        M: Middleware,
+        F: Fn(&Arc<M>, axum::extract::Request) -> SyncStep + Send + Sync + 'static,
+    {
+        let chained: Arc<dyn Chained> = Arc::new(ErasedSync {
+            middleware: Arc::new(middleware),
+            sync_fn,
+        });
+        self.entries
+            .extend(Self::from_chained(chained, [TypeId::of::<M>(); 2], type_name::<M>()).entries);
+        self
+    }
+
     /// Add middleware to the end of the group, so it runs last.
     pub fn append(&mut self, middleware: impl IntoMiddleware) -> &mut Self {
         self.entries.extend(middleware.into_group().entries);
@@ -948,6 +929,10 @@ impl MiddlewareGroup {
             Err(middleware) => Arc::new(Erased(Arc::new(middleware))),
         };
 
+        Self::from_chained(middleware, ids, name)
+    }
+
+    fn from_chained(middleware: Arc<dyn Chained>, ids: [TypeId; 2], name: &'static str) -> Self {
         let for_route: Arc<[Arc<dyn Chained>]> = Arc::new([Arc::clone(&middleware)]);
 
         Self {

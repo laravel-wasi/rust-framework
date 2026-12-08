@@ -24,7 +24,6 @@ use serde_json::{Map, Value};
 
 pub use self::drivers::Drivers;
 pub use self::forgery::PreventRequestForgery;
-pub(crate) use self::forgery::XsrfAfter;
 pub use self::middleware::StartSession;
 use self::store::FileStore;
 pub use self::store::{Identity, MemoryStore, SessionStore, Write};
