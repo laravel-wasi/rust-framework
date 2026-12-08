@@ -27,7 +27,7 @@ macro_rules! main {
             $crate::foundation::ApplicationBuilder::run($application)
         }
 
-        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p2"))]
         $crate::__wasi::export!($crate::__wasi::router($application));
 
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -44,13 +44,13 @@ macro_rules! main {
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)]
 pub mod guest {
-    #[cfg(target_os = "wasi")]
+    #[cfg(all(target_os = "wasi", target_env = "p2"))]
     pub use laravel_wasi_entry::export;
     #[cfg(target_os = "unknown")]
     pub use laravel_workers_entry::export;
 
     /// The request extension the application reads the client's address from.
-    #[cfg(target_os = "unknown")]
+    #[cfg(any(target_os = "unknown", all(target_os = "wasi", target_env = "p1")))]
     #[must_use]
     pub fn connect(address: std::net::SocketAddr) -> crate::http::connect_info::ConnectInfo<std::net::SocketAddr> {
         crate::http::connect_info::ConnectInfo(address)

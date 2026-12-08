@@ -91,8 +91,8 @@ laravel-vite-rust.workspace = true
 
 # Local disks, the Laravel Cloud disk, and serving over a socket exist only where there is a filesystem and a network
 # stack of the process's own. On WebAssembly the host provides storage and the server.
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-# Server-side rendering asks a Node process over HTTP, which a Worker can't run.
+[target.'cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))'.dependencies]
+# Server-side rendering asks a Node process over HTTP, which Workers and WASIp1 WCGI can't run.
 inertia-laravel-rust = { workspace = true, optional = true, features = ["ssr"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -101,8 +101,8 @@ tower-http = { workspace = true, features = ["fs"] }
 cap-std.workspace = true
 reqwest.workspace = true
 
-# WASI has Tokio's timers and sockets, so server-sent events keep their keep-alive there. Workers has neither.
-[target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
+# WASI Preview 2 has Tokio's timers and sockets, so server-sent events keep their keep-alive there. Workers and WASIp1 have neither.
+[target.'cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p2"))'.dependencies]
 axum = { workspace = true, features = ["tokio"] }
 wit-bindgen = { version = "0.57", optional = true }
 

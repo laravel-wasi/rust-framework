@@ -1,5 +1,7 @@
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use super::transport as reqwest;
+#[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
+use super::transport_wasip1 as reqwest;
 use std::fmt;
 use std::future::{self, Future};
 use std::time::Duration;

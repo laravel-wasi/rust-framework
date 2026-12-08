@@ -1,21 +1,21 @@
 use crate::console::ConsoleInternals as _;
 use std::ffi::OsString;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
 use super::connections::LimitedListener;
 use super::{Application, LoggingError, shutdown_signal};
 use crate::config::dotenv;
 use crate::console::markup::clean;
 use crate::console::{CommandsInternals as _, Console};
 use crate::context::{App, Context, Internals};
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
 use crate::error::ErrorInternals as _;
 use crate::errors::panic;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
 use axum::serve::ListenerExt as _;
 use futures_util::{FutureExt, future::FusedFuture};
 
@@ -45,7 +45,7 @@ impl Application {
     /// work off at that deadline, or on Ctrl+C or `SIGTERM`, and keeps the command's exit code
     /// either way. A second after that, the process exits without waiting for blocking work that's
     /// still running.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
     pub fn run(self) -> ExitCode {
         let mut arguments = std::env::args_os();
         let program = arguments.next().unwrap_or_else(|| OsString::from("app"));
@@ -53,7 +53,7 @@ impl Application {
         self.run_with(program, arguments.collect())
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
     fn run_with(self, program: OsString, arguments: Vec<OsString>) -> ExitCode {
         // Fail before exporting `.env`, which is only safe before any runtime thread starts...
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -195,12 +195,12 @@ impl Application {
     /// # Errors
     ///
     /// Returns an error when the application fails to boot, or when the server can't bind its address.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
     pub async fn serve(self, address: impl tokio::net::ToSocketAddrs) -> std::io::Result<()> {
         self.serve_with_output(address, &mut Console::terminal()).await
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
     pub(super) async fn serve_with_output(
         self,
         address: impl tokio::net::ToSocketAddrs,
@@ -221,7 +221,7 @@ impl Application {
         result
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
     async fn serve_on(
         self,
         listener: tokio::net::TcpListener,

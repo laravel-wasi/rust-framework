@@ -26,7 +26,7 @@ pub fn stream(context: &Context) -> Response {
         .take_until(context.shutdown());
 
     let events = Sse::new(events);
-    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+    #[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
     let events = events.keep_alive(axum::response::sse::KeepAlive::new().interval(std::time::Duration::from_secs(15)));
     events.into_response()
 }

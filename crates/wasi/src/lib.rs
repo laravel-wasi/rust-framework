@@ -19,7 +19,7 @@
 //!
 //! This crate is empty on every other target.
 
-#![cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#![cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p2"))]
 
 use std::convert::Infallible;
 use std::fmt::Display;

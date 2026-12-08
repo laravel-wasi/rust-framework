@@ -40,7 +40,7 @@ mod error;
 mod fake;
 mod pending;
 mod request;
-#[cfg(target_os = "wasi")]
+#[cfg(all(target_os = "wasi", target_env = "p2"))]
 mod resolve;
 mod response;
 mod retry;
@@ -51,6 +51,9 @@ mod template;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[doc(hidden)]
 pub mod transport;
+#[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
+#[doc(hidden)]
+pub mod transport_wasip1;
 
 use http::Method;
 
@@ -76,11 +79,14 @@ pub use self::stream::{ServerSentEvent, StreamedResponse};
 /// `rustls-no-provider`, as in `reqwest = { version = "0.13", default-features = false, features
 /// = ["rustls-no-provider", "socks"] }`. Avoid reqwest's `rustls` feature, which adds the
 /// `aws-lc-rs` provider and its C library.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
 pub use reqwest;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[doc(hidden)]
 pub use transport as reqwest;
+#[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
+#[doc(hidden)]
+pub use transport_wasip1 as reqwest;
 
 /// Start a `GET` request.
 ///

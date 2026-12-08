@@ -12,7 +12,7 @@ use http::request::Parts;
 
 use ::inertia::PropError;
 use ::inertia::axum::{InertiaLayer, MissingInertiaLayer};
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
 use ::inertia::ssr::HttpGateway;
 pub use ::inertia::testing::AssertablePage;
 pub use ::inertia::{
@@ -979,11 +979,11 @@ fn config<T: Middleware>(middleware: &Arc<T>, failure: &Arc<Mutex<Option<Error>>
         None => config.version_with(move || vite.manifest_hash().unwrap_or_default()),
     };
 
-    // Workers can't run the Node process that renders pages: there, pages render in the browser only.
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    // Workers and WASIp1 WCGI can't run the Node process that renders pages: there, pages render in the browser only.
+    #[cfg(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2"))))]
     return config;
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
     if settings.inertia.ssr {
         config.ssr(
             HttpGateway::new()

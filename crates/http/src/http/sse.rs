@@ -215,12 +215,12 @@ impl IntoResponse for EventStream {
             None => events.boxed(),
         };
 
-        // Axum's keep-alive waits on a Tokio timer, which Workers lacks.
-        #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+        // Axum's keep-alive waits on a Tokio timer via `axum/tokio`, which Workers and WASIp1 lack.
+        #[cfg(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2"))))]
         let events = keep_alive(events, self.keep_alive);
 
         let events = Sse::new(events);
-        #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+        #[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
         let events = events.keep_alive(axum::response::sse::KeepAlive::new().interval(self.keep_alive));
         let mut response = events.into_response();
         response
@@ -232,7 +232,7 @@ impl IntoResponse for EventStream {
 
 /// The events, with an empty comment whenever `every` passes without one, as Axum's keep-alive
 /// sends: the wait is on the runtime's timer.
-#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+#[cfg(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2"))))]
 fn keep_alive(
     events: BoxStream<'static, std::result::Result<sse::Event, Infallible>>,
     every: Duration,
