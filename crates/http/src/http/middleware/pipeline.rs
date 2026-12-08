@@ -278,13 +278,10 @@ impl Chained for BuiltinSync {
                     CorsSync::Preflight => SyncStep::Async(request),
                 }
             }
-            Self::SpoofMethods(_) => {
-                if request.method() != http::Method::POST {
-                    SyncStep::Continue { request, after: None }
-                } else {
-                    SyncStep::Async(request)
-                }
-            }
+            Self::SpoofMethods(_) => match SpoofMethods::try_sync_http(request) {
+                super::spoofing::SpoofSync::Handled(request) => SyncStep::Continue { request, after: None },
+                super::spoofing::SpoofSync::Async(request) => SyncStep::Async(request),
+            },
             Self::TrimStrings(trim) => {
                 trim.apply_to_http(&mut request, can_skip_empty);
                 SyncStep::Continue { request, after: None }

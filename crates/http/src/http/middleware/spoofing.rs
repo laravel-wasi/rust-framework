@@ -1,6 +1,11 @@
 //! Method spoofing, which lets HTML forms send `PUT`, `PATCH`, and `DELETE` requests.
 
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+use bytes::Bytes;
 use http::Method;
+use http_body::{Body as _, Frame};
 
 use crate::error::Result;
 use crate::http::request::BodyKind;
@@ -80,4 +85,225 @@ fn spoofable(method: &str) -> Option<Method> {
     Method::from_bytes(method.to_ascii_uppercase().as_bytes())
         .ok()
         .filter(|method| matches!(*method, Method::PUT | Method::PATCH | Method::DELETE))
+}
+
+fn query_spoofed(uri: &http::Uri) -> Option<Method> {
+    let query = uri.query()?;
+    if !query.contains("_method") && !query.contains('%') {
+        return None;
+    }
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "_method")
+        .and_then(|(_, value)| spoofable(&value))
+}
+
+struct PrependBody {
+    first: Option<Frame<Bytes>>,
+    rest: axum::body::Body,
+}
+
+impl http_body::Body for PrependBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(frame) = self.first.take() {
+            return Poll::Ready(Some(Ok(frame)));
+        }
+        Pin::new(&mut self.rest).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.first.is_none() && self.rest.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        let mut hint = self.rest.size_hint();
+        if let Some(first) = self.first.as_ref().and_then(Frame::data_ref) {
+            let add = first.len() as u64;
+            hint.set_lower(hint.lower().saturating_add(add));
+            if let Some(upper) = hint.upper() {
+                hint.set_upper(upper.saturating_add(add));
+            }
+        }
+        hint
+    }
+}
+
+pub(crate) enum SpoofSync {
+    Handled(axum::extract::Request),
+    Async(axum::extract::Request),
+}
+
+impl SpoofMethods {
+    /// Fast synchronous path for `ChainService` avoiding `BoxFuture` allocation and full
+    /// `serde_json::Map` form parsing on `POST` requests that carry no `_method` field.
+    pub(crate) fn try_sync_http(mut request: axum::extract::Request) -> SpoofSync {
+        if request.method() != Method::POST {
+            return SpoofSync::Handled(request);
+        }
+
+        if let Some(value) = request.headers().get("x-http-method-override") {
+            if let Ok(s) = value.to_str()
+                && let Some(method) = spoofable(s)
+            {
+                *request.method_mut() = method;
+            }
+            return SpoofSync::Handled(request);
+        }
+
+        match BodyKind::of(request.headers()) {
+            BodyKind::Multipart => return SpoofSync::Async(request),
+            BodyKind::Form => {
+                let max_body = super::limits::max_body(request.extensions(), request.headers());
+                let content_length = request
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<usize>().ok());
+                let within_limit = match (max_body, content_length) {
+                    (None, _) => true,
+                    (Some(max), Some(len)) => len <= max,
+                    (Some(_), None) => false,
+                };
+                if within_limit && !request.body().is_end_stream() {
+                    if request.body().size_hint().exact().is_none() {
+                        return SpoofSync::Async(request);
+                    }
+                    let (mut parts, mut body) = request.into_parts();
+                    let mut cx = Context::from_waker(Waker::noop());
+                    match Pin::new(&mut body).poll_frame(&mut cx) {
+                        Poll::Ready(None) => {
+                            if let Some(method) = query_spoofed(&parts.uri) {
+                                parts.method = method;
+                            }
+                            return SpoofSync::Handled(axum::extract::Request::from_parts(
+                                parts,
+                                axum::body::Body::empty(),
+                            ));
+                        }
+                        Poll::Ready(Some(Ok(frame))) if body.is_end_stream() => {
+                            let Ok(bytes) = frame.into_data() else {
+                                return SpoofSync::Async(axum::extract::Request::from_parts(
+                                    parts,
+                                    axum::body::Body::empty(),
+                                ));
+                            };
+                            if max_body.is_some_and(|max| bytes.len() > max)
+                                || bytes.windows(7).any(|w| w == b"_method")
+                                || bytes.contains(&b'%')
+                            {
+                                return SpoofSync::Async(axum::extract::Request::from_parts(
+                                    parts,
+                                    axum::body::Body::from(bytes),
+                                ));
+                            }
+                            if let Some(method) = query_spoofed(&parts.uri) {
+                                parts.method = method;
+                            }
+                            return SpoofSync::Handled(axum::extract::Request::from_parts(
+                                parts,
+                                axum::body::Body::from(bytes),
+                            ));
+                        }
+                        Poll::Ready(Some(Ok(frame))) => {
+                            let body = axum::body::Body::new(PrependBody {
+                                first: Some(frame),
+                                rest: body,
+                            });
+                            return SpoofSync::Async(axum::extract::Request::from_parts(parts, body));
+                        }
+                        Poll::Ready(Some(Err(_))) | Poll::Pending => {
+                            return SpoofSync::Async(axum::extract::Request::from_parts(parts, body));
+                        }
+                    }
+                }
+            }
+            BodyKind::Json | BodyKind::Other => {}
+        }
+
+        if let Some(method) = query_spoofed(request.uri()) {
+            *request.method_mut() = method;
+        }
+        SpoofSync::Handled(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt as _;
+
+    use super::*;
+
+    fn form_post(uri: &str, body: &'static str) -> axum::extract::Request {
+        axum::extract::Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::CONTENT_LENGTH, body.len().to_string())
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sync_path_handles_plain_form_post_and_preserves_body() {
+        let req = form_post("/api/increment_count", "current=1");
+        let SpoofSync::Handled(req) = SpoofMethods::try_sync_http(req) else {
+            panic!("plain form POST should take sync path");
+        };
+        assert_eq!(req.method(), Method::POST);
+        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"current=1");
+    }
+
+    #[tokio::test]
+    async fn sync_path_falls_back_when_method_or_percent_present() {
+        let with_method = form_post("/posts/1", "_method=DELETE&id=1");
+        let SpoofSync::Async(req) = SpoofMethods::try_sync_http(with_method) else {
+            panic!("_method must fall back to async");
+        };
+        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"_method=DELETE&id=1");
+
+        let with_pct = form_post("/posts/1", "%5Fmethod=PATCH");
+        let SpoofSync::Async(req) = SpoofMethods::try_sync_http(with_pct) else {
+            panic!("percent-encoded body must fall back");
+        };
+        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"%5Fmethod=PATCH");
+    }
+
+    #[test]
+    fn sync_path_spoofs_header_and_query_string() {
+        let req = axum::extract::Request::builder()
+            .method(Method::POST)
+            .uri("/posts/1")
+            .header("x-http-method-override", "delete")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let SpoofSync::Handled(req) = SpoofMethods::try_sync_http(req) else {
+            panic!("header override should be sync");
+        };
+        assert_eq!(req.method(), Method::DELETE);
+
+        let req = form_post("/posts/1?_method=put", "current=1");
+        let SpoofSync::Handled(req) = SpoofMethods::try_sync_http(req) else {
+            panic!("query override without body _method should be sync");
+        };
+        assert_eq!(req.method(), Method::PUT);
+
+        let req = axum::extract::Request::builder()
+            .method(Method::POST)
+            .uri("/api/items?_method=patch")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"a":1}"#))
+            .unwrap();
+        let SpoofSync::Handled(req) = SpoofMethods::try_sync_http(req) else {
+            panic!("JSON POST should be sync");
+        };
+        assert_eq!(req.method(), Method::PATCH);
+    }
 }

@@ -141,10 +141,9 @@ impl Middleware for PreventRequestForgery {
         })?;
 
         let is_reading = matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-        let is_excepted = self.except.iter().any(|pattern| request.resembles(pattern));
 
         let allowed = is_reading
-            || is_excepted
+            || self.except.iter().any(|pattern| request.resembles(pattern))
             || self.has_valid_origin(&request)?
             || Self::tokens_match(&mut request, &session).await?;
 

@@ -194,7 +194,12 @@ impl Middleware for EncryptCookies {
 /// Encrypt a cookie's value, prefixed with a MAC of the cookie's name so the value can't be moved
 /// to another cookie.
 pub(crate) fn encrypt_value(name: &str, value: &str, encrypter: &Encrypter) -> Result<String> {
-    Ok(encrypter.encrypt_string(&format!("{}{value}", prefix(name, encrypter.key())))?)
+    let tag = prefix_bytes(name, encrypter.key());
+    let tag_str = std::str::from_utf8(&tag).expect("hex prefix is ASCII");
+    let mut payload = String::with_capacity(tag_str.len() + value.len());
+    payload.push_str(tag_str);
+    payload.push_str(value);
+    Ok(encrypter.encrypt_string(&payload)?)
 }
 
 /// Decrypt a cookie's value. Returns `None` when the value fails to decrypt or was encrypted for
@@ -204,16 +209,22 @@ pub fn decrypt_value(name: &str, value: &str, encrypter: &Encrypter) -> Option<S
 
     encrypter
         .keys()
-        .find_map(|key| decrypted.strip_prefix(prefix(name, key).as_str()))
+        .find_map(|key| {
+            let tag = prefix_bytes(name, key);
+            let tag_str = std::str::from_utf8(&tag).ok()?;
+            decrypted.strip_prefix(tag_str)
+        })
         .map(str::to_owned)
 }
 
-fn prefix(name: &str, key: &[u8]) -> String {
+fn prefix_bytes(name: &str, key: &[u8]) -> [u8; 41] {
     let mut mac = <Hmac<Sha1> as KeyInit>::new_from_slice(key).expect("HMAC accepts keys of any size");
     mac.update(name.as_bytes());
     mac.update(b"v2");
-
-    format!("{}|", hex::encode(mac.finalize().into_bytes()))
+    let mut out = [0u8; 41];
+    hex::encode_to_slice(mac.finalize().into_bytes(), &mut out[..40]).expect("SHA-1 hex is 40 bytes");
+    out[40] = b'|';
+    out
 }
 
 #[cfg(test)]
