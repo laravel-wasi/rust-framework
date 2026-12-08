@@ -83,6 +83,7 @@ impl Middleware for StartSession {
             && !request.prefetch();
         let current_url = remember.then(|| request.full_url());
         let identity = Identity::from_request(&request);
+        let queued = request.extension::<crate::cookie::QueuedCookies>().cloned();
 
         let mut response = next.run(request).await;
 
@@ -105,7 +106,9 @@ impl Middleware for StartSession {
         }
 
         let cookie = session_cookie(&shared, &config.cookie, value).build();
-        if let Some(value) = crate::cookie::to_header(&cookie) {
+        if let Some(queued) = queued {
+            queued.queue_raw(cookie.into_owned());
+        } else if let Some(value) = crate::cookie::to_header(&cookie) {
             response.headers_mut().append(header::SET_COOKIE, value);
         } else {
             tracing::error!(cookie = cookie.name(), "the session cookie isn't a valid header")

@@ -331,31 +331,62 @@ impl Encrypter {
                 return Ok(encoded);
             }
         }
-        let iv = random_bytes(self.cipher.iv_size())?;
+        let iv_len = self.cipher.iv_size();
+        let mut iv_buf = [0u8; 16];
+        let iv = &mut iv_buf[..iv_len];
+        fill_random(iv).map_err(EncryptError::Random)?;
 
         let (ciphertext, tag) = match self.cipher {
-            Cipher::Aes128Cbc => (cbc_encrypt::<Aes128>(self.key(), &iv, plaintext), Vec::new()),
-            Cipher::Aes256Cbc => (aes256_cbc_encrypt_fast(self.key(), &iv, plaintext), Vec::new()),
-            Cipher::Aes128Gcm => gcm_encrypt::<Aes128Gcm>(self.key(), &iv, plaintext),
-            Cipher::Aes256Gcm => gcm_encrypt::<Aes256Gcm>(self.key(), &iv, plaintext),
+            Cipher::Aes128Cbc => (cbc_encrypt::<Aes128>(self.key(), iv, plaintext), Vec::new()),
+            Cipher::Aes256Cbc => (aes256_cbc_encrypt_fast(self.key(), iv, plaintext), Vec::new()),
+            Cipher::Aes128Gcm => gcm_encrypt::<Aes128Gcm>(self.key(), iv, plaintext),
+            Cipher::Aes256Gcm => gcm_encrypt::<Aes256Gcm>(self.key(), iv, plaintext),
         };
 
-        let iv = BASE64.encode(iv);
-        let value = BASE64.encode(ciphertext);
+        let mut iv_b64_buf = [0u8; 24];
+        let iv_b64_len = BASE64
+            .encode_slice(&*iv, &mut iv_b64_buf)
+            .expect("16-byte IV fits in 24 base64 bytes");
+        let iv_b64 = &iv_b64_buf[..iv_b64_len];
 
-        let mac = if self.cipher.is_aead() {
-            String::new()
+        let val_b64_len = ciphertext.len().div_ceil(3) * 4;
+        let mut tag_b64_buf = [0u8; 24];
+        let tag_b64_len = if tag.is_empty() {
+            0
         } else {
-            hmac::sign(self.key(), [&iv, &value])
+            BASE64
+                .encode_slice(&tag, &mut tag_b64_buf)
+                .expect("16-byte GCM tag fits in 24 base64 bytes")
         };
+        let tag_b64 = &tag_b64_buf[..tag_b64_len];
 
-        Ok(Payload {
-            iv,
-            value,
-            mac,
-            tag: BASE64.encode(tag),
+        let mac_len = if self.cipher.is_aead() { 0 } else { 64 };
+        // `{"iv":"` (7) + iv + `","value":"` (11) + val + `","mac":"` (9) + mac + `","tag":"` (9) + tag + `"}` (2) = 38 fixed bytes
+        let mut json = Vec::with_capacity(38 + iv_b64_len + val_b64_len + mac_len + tag_b64_len);
+        json.extend_from_slice(br#"{"iv":""#);
+        json.extend_from_slice(iv_b64);
+        json.extend_from_slice(br#"","value":""#);
+        let val_start = json.len();
+        json.resize(val_start + val_b64_len, 0);
+        let written = BASE64
+            .encode_slice(&ciphertext, &mut json[val_start..])
+            .expect("precomputed base64 capacity");
+        json.truncate(val_start + written);
+
+        let mac_buf = if self.cipher.is_aead() {
+            None
+        } else {
+            Some(hmac::sign_hex_2(self.key(), iv_b64, &json[val_start..]))
+        };
+        json.extend_from_slice(br#"","mac":""#);
+        if let Some(mac) = &mac_buf {
+            json.extend_from_slice(mac);
         }
-        .encode())
+        json.extend_from_slice(br#"","tag":""#);
+        json.extend_from_slice(tag_b64);
+        json.extend_from_slice(br#""}"#);
+
+        Ok(BASE64.encode(&json))
     }
 
     /// The plaintext, with the position of the key that decrypted it.
@@ -475,12 +506,6 @@ struct Payload {
 }
 
 impl Payload {
-    fn encode(&self) -> String {
-        let json = serde_json::to_vec(self).expect("a payload of strings serializes");
-
-        BASE64.encode(json)
-    }
-
     fn decode(payload: &str) -> Result<Self, DecryptError> {
         let json = BASE64
             .decode(payload.trim())
@@ -508,14 +533,40 @@ pub fn fill_random(buf: &mut [u8]) -> Result<(), getrandom::Error> {
             return Ok(());
         }
     }
+    #[cfg(all(target_arch = "wasm32", not(feature = "host-crypto")))]
+    {
+        use std::cell::RefCell;
+
+        const POOL_SIZE: usize = 4096;
+        struct EntropyPool {
+            buf: [u8; POOL_SIZE],
+            pos: usize,
+        }
+        thread_local! {
+            static ENTROPY_POOL: RefCell<EntropyPool> = const {
+                RefCell::new(EntropyPool {
+                    buf: [0u8; POOL_SIZE],
+                    pos: POOL_SIZE,
+                })
+            };
+        }
+        if buf.len() <= POOL_SIZE / 2 {
+            return ENTROPY_POOL.with(|cell| {
+                let mut pool = cell.borrow_mut();
+                if POOL_SIZE - pool.pos < buf.len() {
+                    getrandom::fill(&mut pool.buf)?;
+                    pool.pos = 0;
+                }
+                let start = pool.pos;
+                let end = start + buf.len();
+                buf.copy_from_slice(&pool.buf[start..end]);
+                pool.buf[start..end].fill(0);
+                pool.pos = end;
+                Ok(())
+            });
+        }
+    }
     getrandom::fill(buf)
-}
-
-fn random_bytes(length: usize) -> Result<Vec<u8>, EncryptError> {
-    let mut bytes = vec![0; length];
-    fill_random(&mut bytes).map_err(EncryptError::Random)?;
-
-    Ok(bytes)
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]

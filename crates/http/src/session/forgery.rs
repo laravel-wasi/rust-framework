@@ -152,6 +152,7 @@ impl Middleware for PreventRequestForgery {
         }
 
         let config = request.shared_config();
+        let queued = request.extension::<crate::cookie::QueuedCookies>().cloned();
         let mut response = next.run(request).await;
 
         // JavaScript reads this non-HttpOnly cookie and sends its token back in X-XSRF-TOKEN...
@@ -160,7 +161,9 @@ impl Middleware for PreventRequestForgery {
                 .http_only(false)
                 .build();
 
-            if let Some(value) = to_header(&cookie) {
+            if let Some(queued) = queued {
+                queued.queue_raw(cookie.into_owned());
+            } else if let Some(value) = to_header(&cookie) {
                 response.headers_mut().append(header::SET_COOKIE, value);
             }
         }
