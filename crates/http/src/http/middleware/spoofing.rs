@@ -100,7 +100,7 @@ fn query_spoofed(uri: &http::Uri) -> Option<Method> {
 }
 
 struct PrependBody {
-    first: Option<Frame<Bytes>>,
+    first: Option<std::result::Result<Frame<Bytes>, axum::Error>>,
     rest: axum::body::Body,
 }
 
@@ -113,7 +113,7 @@ impl http_body::Body for PrependBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
         if let Some(frame) = self.first.take() {
-            return Poll::Ready(Some(Ok(frame)));
+            return Poll::Ready(Some(frame));
         }
         Pin::new(&mut self.rest).poll_frame(cx)
     }
@@ -123,8 +123,16 @@ impl http_body::Body for PrependBody {
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
+        if matches!(self.first, Some(Err(_))) {
+            return http_body::SizeHint::default();
+        }
         let mut hint = self.rest.size_hint();
-        if let Some(first) = self.first.as_ref().and_then(Frame::data_ref) {
+        if let Some(first) = self
+            .first
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .and_then(Frame::data_ref)
+        {
             let add = first.len() as u64;
             if let Some(upper) = hint.upper() {
                 hint.set_upper(upper.saturating_add(add));
@@ -221,12 +229,19 @@ impl SpoofMethods {
                         }
                         Poll::Ready(Some(Ok(frame))) => {
                             let body = axum::body::Body::new(PrependBody {
-                                first: Some(frame),
+                                first: Some(Ok(frame)),
                                 rest: body,
                             });
                             return SpoofSync::Async(axum::extract::Request::from_parts(parts, body));
                         }
-                        Poll::Ready(Some(Err(_))) | Poll::Pending => {
+                        Poll::Ready(Some(Err(err))) => {
+                            let body = axum::body::Body::new(PrependBody {
+                                first: Some(Err(err)),
+                                rest: body,
+                            });
+                            return SpoofSync::Async(axum::extract::Request::from_parts(parts, body));
+                        }
+                        Poll::Pending => {
                             return SpoofSync::Async(axum::extract::Request::from_parts(parts, body));
                         }
                     }
@@ -326,7 +341,7 @@ mod tests {
     #[test]
     fn prepend_body_size_hint_adds_first_frame_without_panicking() {
         let body = PrependBody {
-            first: Some(Frame::data(Bytes::from_static(b"hello"))),
+            first: Some(Ok(Frame::data(Bytes::from_static(b"hello")))),
             rest: axum::body::Body::from(" world"),
         };
         let hint = body.size_hint();
@@ -346,5 +361,72 @@ mod tests {
         };
         let bytes = req.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..], b"a=1&b=2&c=3");
+    }
+
+    struct OneShotErrorBody {
+        failed: bool,
+        len: u64,
+    }
+
+    impl http_body::Body for OneShotErrorBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+            if !self.failed {
+                self.failed = true;
+                return Poll::Ready(Some(Err(std::io::Error::other("stream read failed"))));
+            }
+            Poll::Ready(None)
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.failed
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            if self.failed {
+                http_body::SizeHint::with_exact(0)
+            } else {
+                http_body::SizeHint::with_exact(self.len)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_path_replays_first_frame_error_and_rejects_before_handler() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tower::ServiceExt as _;
+
+        let handler_ran = Arc::new(AtomicBool::new(false));
+        let ran = handler_ran.clone();
+        let router = crate::http::MiddlewareGroup::new()
+            .with(SpoofMethods)
+            .apply_to_router(axum::Router::new().route(
+                "/echo",
+                axum::routing::post(move || {
+                    let ran = ran.clone();
+                    async move {
+                        ran.store(true, Ordering::SeqCst);
+                        "ok"
+                    }
+                }),
+            ));
+
+        let req = axum::extract::Request::builder()
+            .method(Method::POST)
+            .uri("/echo")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::CONTENT_LENGTH, "16")
+            .body(axum::body::Body::new(OneShotErrorBody { failed: false, len: 16 }))
+            .unwrap();
+
+        let response = router.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(!handler_ran.load(Ordering::SeqCst));
     }
 }
