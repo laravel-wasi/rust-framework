@@ -3,9 +3,12 @@ use std::sync::LazyLock;
 
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
+#[cfg(not(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1")))]
 use futures_util::StreamExt;
 
-use crate::context::{Context, Internals};
+use crate::context::Context;
+#[cfg(not(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1")))]
+use crate::context::Internals;
 
 pub const PATH: &str = "/_laravel/reload";
 
@@ -19,6 +22,13 @@ static BOOT: LazyLock<String> = LazyLock::new(|| {
     hex::encode(bytes)
 });
 
+#[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
+pub fn stream(_context: &Context) -> Response {
+    let boot = Event::default().event("boot").data(BOOT.as_str());
+    Sse::new(futures_util::stream::once(async { Ok::<_, Infallible>(boot) })).into_response()
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1")))]
 pub fn stream(context: &Context) -> Response {
     let boot = Event::default().event("boot").data(BOOT.as_str());
     let events = futures_util::stream::once(async { Ok::<_, Infallible>(boot) })
