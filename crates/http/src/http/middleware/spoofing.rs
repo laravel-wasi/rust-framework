@@ -7,6 +7,7 @@ use bytes::Bytes;
 use http::Method;
 use http_body::{Body as _, Frame};
 
+use crate::config::config_of;
 use crate::error::Result;
 use crate::http::request::BodyKind;
 use crate::http::{Middleware, Next};
@@ -93,7 +94,8 @@ fn query_spoofed(uri: &http::Uri) -> Option<Method> {
         return None;
     }
     url::form_urlencoded::parse(query.as_bytes())
-        .find(|(key, _)| key == "_method")
+        .filter(|(key, _)| key == "_method")
+        .last()
         .and_then(|(_, value)| spoofable(&value))
 }
 
@@ -124,10 +126,10 @@ impl http_body::Body for PrependBody {
         let mut hint = self.rest.size_hint();
         if let Some(first) = self.first.as_ref().and_then(Frame::data_ref) {
             let add = first.len() as u64;
-            hint.set_lower(hint.lower().saturating_add(add));
             if let Some(upper) = hint.upper() {
                 hint.set_upper(upper.saturating_add(add));
             }
+            hint.set_lower(hint.lower().saturating_add(add));
         }
         hint
     }
@@ -192,7 +194,15 @@ impl SpoofMethods {
                                     axum::body::Body::empty(),
                                 ));
                             };
+                            let max_fields = config_of(&parts.extensions).server.max_input_vars;
+                            let exceeds_fields = bytes
+                                .split(|&b| b == b'&')
+                                .filter(|seg| !seg.is_empty())
+                                .take(max_fields.saturating_add(1))
+                                .count()
+                                > max_fields;
                             if max_body.is_some_and(|max| bytes.len() > max)
+                                || exceeds_fields
                                 || bytes.windows(7).any(|w| w == b"_method")
                                 || bytes.contains(&b'%')
                             {
@@ -305,5 +315,36 @@ mod tests {
             panic!("JSON POST should be sync");
         };
         assert_eq!(req.method(), Method::PATCH);
+
+        let repeated = form_post("/posts/1?_method=put&_method=delete", "current=1");
+        let SpoofSync::Handled(req) = SpoofMethods::try_sync_http(repeated) else {
+            panic!("repeated query override should be sync");
+        };
+        assert_eq!(req.method(), Method::DELETE);
+    }
+
+    #[test]
+    fn prepend_body_size_hint_adds_first_frame_without_panicking() {
+        let body = PrependBody {
+            first: Some(Frame::data(Bytes::from_static(b"hello"))),
+            rest: axum::body::Body::from(" world"),
+        };
+        let hint = body.size_hint();
+        assert_eq!(hint.lower(), 11);
+        assert_eq!(hint.upper(), Some(11));
+    }
+
+    #[tokio::test]
+    async fn sync_path_falls_back_when_form_exceeds_max_input_vars() {
+        let mut config = crate::config::Config::default();
+        config.server.max_input_vars = 2;
+        let mut req = form_post("/posts", "a=1&b=2&c=3");
+        req.extensions_mut().insert(std::sync::Arc::new(config));
+
+        let SpoofSync::Async(req) = SpoofMethods::try_sync_http(req) else {
+            panic!("form exceeding SERVER_MAX_INPUT_VARS must fall back to async");
+        };
+        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"a=1&b=2&c=3");
     }
 }

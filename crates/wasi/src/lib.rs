@@ -413,8 +413,9 @@ where
     let resolved_body = if body.is_end_stream() {
         ResolvedBody::Empty
     } else {
-        // Probe synchronously with a noop waker so ready responses take the single-frame fast path
-        // while async/streaming bodies flush response headers immediately without blocking on data.
+        // Probe synchronously with a noop waker inside the Tokio runtime context so ready responses
+        // take the single-frame fast path while lazy streams that register timers don't panic.
+        let _guard = rt.enter();
         let mut cx = Context::from_waker(Waker::noop());
         match Pin::new(&mut body).poll_frame(&mut cx) {
             Poll::Ready(None) => ResolvedBody::Empty,
