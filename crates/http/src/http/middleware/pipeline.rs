@@ -22,8 +22,11 @@ use super::{
     ConvertEmptyStringsToNull, HandleCors, InvalidProxy, SecurityHeaders, SpoofMethods, TrimStrings, TrustHosts,
     TrustProxies,
 };
+use crate::cookie::{EncryptCookies, QueuedCookies};
+use crate::crypt::Encrypter;
 use crate::error::Result;
 use crate::http::{Request, Response};
+use crate::session::{PreventRequestForgery, XsrfAfter};
 
 /// Code that runs around a request's handler, written as a type.
 ///
@@ -121,17 +124,58 @@ impl Next {
     }
 
     fn call(self, request: Request) -> BoxFuture<'static, axum::response::Response> {
-        let Self { chain, index, layer } = self;
-        match chain.get(index).map(Arc::clone) {
-            Some(middleware) => middleware.call(
-                request,
-                Self {
-                    chain,
-                    index: index + 1,
-                    layer,
-                },
-            ),
-            None => Box::pin(call_next(layer, request.into_http())),
+        let Self {
+            chain,
+            mut index,
+            layer,
+        } = self;
+        let mut raw = request.into_http();
+        let mut after = AfterHooks::default();
+        while let Some(step) = chain.get(index) {
+            match step.try_sync(raw, false) {
+                SyncStep::Continue {
+                    request: next_req,
+                    after: hook,
+                } => {
+                    raw = next_req;
+                    if let Some(hook) = hook {
+                        after.push(hook);
+                    }
+                    index += 1;
+                }
+                SyncStep::Respond(mut response) => {
+                    after.apply_reverse(&mut response);
+                    return Box::pin(std::future::ready(response));
+                }
+                SyncStep::Async(req) => {
+                    let middleware = Arc::clone(step);
+                    let fut = middleware.call(
+                        Request::from_http(req),
+                        Self {
+                            chain,
+                            index: index + 1,
+                            layer,
+                        },
+                    );
+                    if after.is_empty() {
+                        return fut;
+                    }
+                    return Box::pin(async move {
+                        let mut response = fut.await;
+                        after.apply_reverse(&mut response);
+                        response
+                    });
+                }
+            }
+        }
+        if after.is_empty() {
+            Box::pin(call_next(layer, raw))
+        } else {
+            Box::pin(async move {
+                let mut response = call_next(layer, raw).await;
+                after.apply_reverse(&mut response);
+                response
+            })
         }
     }
 }
@@ -168,13 +212,31 @@ enum AfterHook {
         cors: Arc<HandleCors>,
         allow_origin: Option<http::HeaderValue>,
     },
+    EncryptCookies {
+        middleware: Arc<EncryptCookies>,
+        encrypter: Encrypter,
+        queued: QueuedCookies,
+    },
+    XsrfCookie(XsrfAfter),
 }
 
 impl AfterHook {
-    fn apply(self, headers: &mut http::HeaderMap) {
+    fn apply(self, response: &mut axum::response::Response) {
         match self {
-            Self::SecurityHeaders => SecurityHeaders::apply(headers),
-            Self::Cors { cors, allow_origin } => cors.apply_after(allow_origin, headers),
+            Self::SecurityHeaders => SecurityHeaders::apply(response.headers_mut()),
+            Self::Cors { cors, allow_origin } => cors.apply_after(allow_origin, response.headers_mut()),
+            Self::EncryptCookies {
+                middleware,
+                encrypter,
+                queued,
+            } => {
+                let mut wrapped = Response::from_http(std::mem::take(response));
+                match middleware.finish_http(&mut wrapped, &encrypter, &queued) {
+                    Ok(()) => *response = wrapped.into_http(),
+                    Err(error) => *response = error.into_response(),
+                }
+            }
+            Self::XsrfCookie(xsrf) => xsrf.apply(response.headers_mut()),
         }
     }
 }
@@ -189,6 +251,10 @@ struct AfterHooks {
 }
 
 impl AfterHooks {
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.extra.is_empty()
+    }
+
     fn push(&mut self, hook: AfterHook) {
         if self.inline_len < self.inline.len() {
             self.inline[self.inline_len] = Some(hook);
@@ -198,14 +264,14 @@ impl AfterHooks {
         }
     }
 
-    fn apply_reverse(&mut self, headers: &mut http::HeaderMap) {
+    fn apply_reverse(&mut self, response: &mut axum::response::Response) {
         for hook in self.extra.drain(..).rev() {
-            hook.apply(headers);
+            hook.apply(response);
         }
         while self.inline_len > 0 {
             self.inline_len -= 1;
             if let Some(hook) = self.inline[self.inline_len].take() {
-                hook.apply(headers);
+                hook.apply(response);
             }
         }
     }
@@ -232,6 +298,8 @@ enum BuiltinSync {
     SpoofMethods(Arc<SpoofMethods>),
     TrimStrings(Arc<TrimStrings>),
     ConvertEmptyStringsToNull(Arc<ConvertEmptyStringsToNull>),
+    EncryptCookies(Arc<EncryptCookies>),
+    PreventRequestForgery(Arc<PreventRequestForgery>),
 }
 
 impl Chained for BuiltinSync {
@@ -243,6 +311,8 @@ impl Chained for BuiltinSync {
             Self::SpoofMethods(m) => Erased(Arc::clone(m)).call(request, next),
             Self::TrimStrings(m) => Erased(Arc::clone(m)).call(request, next),
             Self::ConvertEmptyStringsToNull(m) => Erased(Arc::clone(m)).call(request, next),
+            Self::EncryptCookies(m) => Erased(Arc::clone(m)).call(request, next),
+            Self::PreventRequestForgery(m) => Erased(Arc::clone(m)).call(request, next),
         }
     }
 
@@ -290,6 +360,33 @@ impl Chained for BuiltinSync {
                 convert.apply_to_http(&mut request, can_skip_empty);
                 SyncStep::Continue { request, after: None }
             }
+            Self::EncryptCookies(cookies) => {
+                let (mut parts, body) = request.into_parts();
+                match cookies.begin_http(&mut parts) {
+                    Ok((encrypter, queued)) => SyncStep::Continue {
+                        request: axum::extract::Request::from_parts(parts, body),
+                        after: Some(AfterHook::EncryptCookies {
+                            middleware: Arc::clone(cookies),
+                            encrypter,
+                            queued,
+                        }),
+                    },
+                    Err(error) => SyncStep::Respond(error.into_response()),
+                }
+            }
+            Self::PreventRequestForgery(forgery) => {
+                let (parts, body) = request.into_parts();
+                let sync = forgery.try_sync_http(&parts);
+                let request = axum::extract::Request::from_parts(parts, body);
+                match sync {
+                    Some(Some(xsrf)) => SyncStep::Continue {
+                        request,
+                        after: Some(AfterHook::XsrfCookie(xsrf)),
+                    },
+                    Some(None) => SyncStep::Continue { request, after: None },
+                    None => SyncStep::Async(request),
+                }
+            }
         }
     }
 
@@ -318,6 +415,12 @@ fn try_downcast_builtin<M: Middleware>(middleware: M) -> std::result::Result<Bui
     }
     if let Some(m) = any.downcast_mut::<Option<ConvertEmptyStringsToNull>>() {
         return Ok(BuiltinSync::ConvertEmptyStringsToNull(Arc::new(m.take().unwrap())));
+    }
+    if let Some(m) = any.downcast_mut::<Option<EncryptCookies>>() {
+        return Ok(BuiltinSync::EncryptCookies(Arc::new(m.take().unwrap())));
+    }
+    if let Some(m) = any.downcast_mut::<Option<PreventRequestForgery>>() {
+        return Ok(BuiltinSync::PreventRequestForgery(Arc::new(m.take().unwrap())));
     }
     Err(slot.unwrap())
 }
@@ -412,7 +515,7 @@ impl Future for ChainFuture {
             ChainFutureInner::Direct { fut, after } => match unsafe { Pin::new_unchecked(fut) }.poll(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Ok(mut response)) => {
-                    after.apply_reverse(response.headers_mut());
+                    after.apply_reverse(&mut response);
                     Poll::Ready(Ok(response))
                 }
                 Poll::Ready(Err(never)) => match never {},
@@ -420,7 +523,7 @@ impl Future for ChainFuture {
             ChainFutureInner::Async { fut, after } => match fut.as_mut().poll(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(mut response) => {
-                    after.apply_reverse(response.headers_mut());
+                    after.apply_reverse(&mut response);
                     Poll::Ready(Ok(response))
                 }
             },
@@ -452,7 +555,7 @@ impl Service<axum::extract::Request> for ChainService {
                     }
                 }
                 SyncStep::Respond(mut response) => {
-                    after.apply_reverse(response.headers_mut());
+                    after.apply_reverse(&mut response);
                     return ChainFuture(ChainFutureInner::Immediate(Some(response)));
                 }
                 SyncStep::Async(req) => {

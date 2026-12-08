@@ -70,7 +70,7 @@ impl QueuedCookies {
             .push(QueuedEntry::Raw(cookie));
     }
 
-    fn attach_to(&self, response: &mut Response) -> Vec<::cookie::Cookie<'static>> {
+    fn attach_to_response(&self, response: &mut Response) -> Vec<::cookie::Cookie<'static>> {
         let entries = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
         let mut raw = Vec::new();
         for entry in entries {
@@ -111,13 +111,13 @@ impl EncryptCookies {
         !self.except.iter().any(|except| except == name)
     }
 
-    fn decrypt(&self, request: &mut Request, encrypter: &Encrypter) {
-        if !request.headers().contains_key(header::COOKIE) {
+    fn decrypt_parts(&self, headers: &mut HeaderMap, extensions: &http::Extensions, encrypter: &Encrypter) {
+        if !headers.contains_key(header::COOKIE) {
             return;
         }
-        let plaintext = request.extension::<PlaintextCookies>();
+        let plaintext = extensions.get::<PlaintextCookies>();
         // Encode again so a decrypted `;` can't split a value in two...
-        let cookies: Vec<String> = parse(request.headers())
+        let cookies: Vec<String> = parse(headers)
             .filter_map(|cookie| {
                 let (name, value) = cookie.name_value();
                 let value =
@@ -131,7 +131,6 @@ impl EncryptCookies {
             })
             .collect();
 
-        let headers = request.headers_mut();
         headers.remove(header::COOKIE);
 
         if !cookies.is_empty()
@@ -139,6 +138,40 @@ impl EncryptCookies {
         {
             headers.insert(header::COOKIE, value);
         }
+    }
+
+    pub(crate) fn begin_http(&self, parts: &mut http::request::Parts) -> Result<(Encrypter, QueuedCookies)> {
+        let encrypter = crate::crypt::of_request(&parts.extensions)?;
+        self.decrypt_parts(&mut parts.headers, &parts.extensions, &encrypter);
+        parts.extensions.insert(self.clone());
+        let queued = QueuedCookies::default();
+        parts.extensions.insert(queued.clone());
+        Ok((encrypter, queued))
+    }
+
+    pub(crate) fn finish_http(
+        &self,
+        response: &mut Response,
+        encrypter: &Encrypter,
+        queued: &QueuedCookies,
+    ) -> Result<()> {
+        let raw_queued = queued.attach_to_response(response);
+        let mut encrypted = response.extensions_mut().remove::<Encrypted>();
+        self.encrypt(response.headers_mut(), encrypter, &mut encrypted)?;
+        for mut cookie in raw_queued {
+            if self.encrypts(cookie.name()) {
+                let ciphertext = match encrypted.take_if(|e| e.name == cookie.name() && e.plaintext == cookie.value()) {
+                    Some(e) => e.ciphertext,
+                    None => encrypt_value(cookie.name(), cookie.value(), encrypter)?,
+                };
+                cookie.set_value(ciphertext);
+            }
+            let header = to_header(&cookie).ok_or_else(|| {
+                crate::error::fail(format!("the encrypted `{}` cookie isn't a valid header", cookie.name()))
+            })?;
+            response.headers_mut().append(header::SET_COOKIE, header);
+        }
+        Ok(())
     }
 
     fn encrypt(&self, headers: &mut HeaderMap, encrypter: &Encrypter, encrypted: &mut Option<Encrypted>) -> Result<()> {
@@ -202,30 +235,9 @@ impl Encrypted {
 
 impl Middleware for EncryptCookies {
     async fn handle(&self, mut request: Request, next: Next) -> Result<Response> {
-        let encrypter = request.encrypter()?.clone();
-
-        self.decrypt(&mut request, &encrypter);
-        request.extensions_mut().insert(self.clone());
-
-        let queued = QueuedCookies::default();
-        request.extensions_mut().insert(queued.clone());
-
+        let (encrypter, queued) = self.begin_http(request.parts_mut())?;
         let mut response = next.run(request).await;
-        let raw_queued = queued.attach_to(&mut response);
-        let mut encrypted = response.extensions_mut().remove::<Encrypted>();
-        self.encrypt(response.headers_mut(), &encrypter, &mut encrypted)?;
-        for mut cookie in raw_queued {
-            if self.encrypts(cookie.name()) {
-                let ciphertext = match encrypted.take_if(|e| e.name == cookie.name() && e.plaintext == cookie.value()) {
-                    Some(e) => e.ciphertext,
-                    None => encrypt_value(cookie.name(), cookie.value(), &encrypter)?,
-                };
-                cookie.set_value(ciphertext);
-            }
-            let header = to_header(&cookie)
-                .ok_or_else(|| crate::error::fail(format!("the encrypted `{}` cookie isn't a valid header", cookie.name())))?;
-            response.headers_mut().append(header::SET_COOKIE, header);
-        }
+        self.finish_http(&mut response, &encrypter, &queued)?;
 
         Ok(response)
     }

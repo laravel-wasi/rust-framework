@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use aes::cipher::block_padding::Pkcs7;
-use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt, InnerIvInit, KeyIvInit};
 use aes::{Aes128, Aes256};
 use aes_gcm::aead::{AeadInOut, KeyInit, Nonce, Tag};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
@@ -181,6 +181,34 @@ impl fmt::Display for Cipher {
     }
 }
 
+enum PrimaryCipher {
+    Aes128Cbc(Aes128),
+    Aes256Cbc(Aes256),
+    Aes128Gcm(Aes128Gcm),
+    Aes256Gcm(Aes256Gcm),
+}
+
+struct PrimaryState {
+    cipher: PrimaryCipher,
+    hmac: Option<hmac::KeyedHmac>,
+}
+
+impl PrimaryState {
+    fn new(key: &[u8], cipher: Cipher) -> Self {
+        let primary = match cipher {
+            Cipher::Aes128Cbc => PrimaryCipher::Aes128Cbc(Aes128::new_from_slice(key).expect("validated key size")),
+            Cipher::Aes256Cbc => PrimaryCipher::Aes256Cbc(Aes256::new_from_slice(key).expect("validated key size")),
+            Cipher::Aes128Gcm => PrimaryCipher::Aes128Gcm(Aes128Gcm::new_from_slice(key).expect("validated key size")),
+            Cipher::Aes256Gcm => PrimaryCipher::Aes256Gcm(Aes256Gcm::new_from_slice(key).expect("validated key size")),
+        };
+        let keyed_hmac = (!cipher.is_aead()).then(|| hmac::keyed(key));
+        Self {
+            cipher: primary,
+            hmac: keyed_hmac,
+        }
+    }
+}
+
 /// Encrypts values with a current key, and decrypts them with the current key or a previous one.
 ///
 /// Clones share the keys. The debug output shows the cipher and never the keys.
@@ -189,6 +217,8 @@ pub struct Encrypter {
     /// The current key, then the previous keys, zeroized when the last clone drops.
     keys: Arc<[Zeroizing<Vec<u8>>]>,
     cipher: Cipher,
+    /// Pre-expanded primary cipher + pre-keyed HMAC state so every encrypt avoids key setup.
+    primary: Arc<PrimaryState>,
 }
 
 impl Encrypter {
@@ -209,9 +239,12 @@ impl Encrypter {
     ///
     /// Fails when a `base64:` key isn't valid base64, or when the key isn't the cipher's key size.
     pub fn new(key: impl AsRef<[u8]>, cipher: Cipher) -> Result<Self, KeyError> {
+        let parsed = cipher.parse_key(key.as_ref())?;
+        let primary = Arc::new(PrimaryState::new(parsed.as_slice(), cipher));
         Ok(Self {
-            keys: Arc::from([cipher.parse_key(key.as_ref())?]),
+            keys: Arc::from([parsed]),
             cipher,
+            primary,
         })
     }
 
@@ -232,10 +265,9 @@ impl Encrypter {
                 })
         });
 
-        Ok(Self {
-            keys: std::iter::once(key).chain(previous).collect::<Result<_, _>>()?,
-            cipher,
-        })
+        let keys: Arc<[Zeroizing<Vec<u8>>]> = std::iter::once(key).chain(previous).collect::<Result<_, _>>()?;
+        let primary = Arc::new(PrimaryState::new(keys[0].as_slice(), cipher));
+        Ok(Self { keys, cipher, primary })
     }
 
     /// Generates a random key for the cipher, written as `base64:...` for `APP_KEY`.
@@ -336,11 +368,11 @@ impl Encrypter {
         let iv = &mut iv_buf[..iv_len];
         fill_random(iv).map_err(EncryptError::Random)?;
 
-        let (ciphertext, tag) = match self.cipher {
-            Cipher::Aes128Cbc => (cbc_encrypt::<Aes128>(self.key(), iv, plaintext), Vec::new()),
-            Cipher::Aes256Cbc => (aes256_cbc_encrypt_fast(self.key(), iv, plaintext), Vec::new()),
-            Cipher::Aes128Gcm => gcm_encrypt::<Aes128Gcm>(self.key(), iv, plaintext),
-            Cipher::Aes256Gcm => gcm_encrypt::<Aes256Gcm>(self.key(), iv, plaintext),
+        let (ciphertext, tag) = match &self.primary.cipher {
+            PrimaryCipher::Aes128Cbc(c) => (cbc_encrypt_with(c, iv, plaintext), Vec::new()),
+            PrimaryCipher::Aes256Cbc(c) => (aes256_cbc_encrypt_with(c, self.key(), iv, plaintext), Vec::new()),
+            PrimaryCipher::Aes128Gcm(c) => gcm_encrypt_with(c, iv, plaintext),
+            PrimaryCipher::Aes256Gcm(c) => gcm_encrypt_with(c, iv, plaintext),
         };
 
         let mut iv_b64_buf = [0u8; 24];
@@ -373,11 +405,11 @@ impl Encrypter {
             .expect("precomputed base64 capacity");
         json.truncate(val_start + written);
 
-        let mac_buf = if self.cipher.is_aead() {
-            None
-        } else {
-            Some(hmac::sign_hex_2(self.key(), iv_b64, &json[val_start..]))
-        };
+        let mac_buf = self
+            .primary
+            .hmac
+            .as_ref()
+            .map(|keyed| hmac::sign_hex_2_keyed(keyed, self.key(), iv_b64, &json[val_start..]));
         json.extend_from_slice(br#"","mac":""#);
         if let Some(mac) = &mac_buf {
             json.extend_from_slice(mac);
@@ -628,7 +660,7 @@ fn encrypt_aes256_cbc_payload_fast(key: &[u8], plaintext: &[u8]) -> Option<Strin
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]
-fn aes256_cbc_encrypt_fast(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8> {
+fn aes256_cbc_encrypt_with(cipher: &Aes256, key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let cap = (plaintext.len() / 16 + 1) * 16;
     let mut out = vec![0u8; cap];
     let n = unsafe {
@@ -646,13 +678,13 @@ fn aes256_cbc_encrypt_fast(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8> {
         out.truncate(n as usize);
         return out;
     }
-    cbc_encrypt::<Aes256>(key, iv, plaintext)
+    cbc_encrypt_with(cipher, iv, plaintext)
 }
 
 #[cfg(not(all(target_arch = "wasm32", feature = "host-crypto")))]
 #[inline]
-fn aes256_cbc_encrypt_fast(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8> {
-    cbc_encrypt::<Aes256>(key, iv, plaintext)
+fn aes256_cbc_encrypt_with(cipher: &Aes256, _key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    cbc_encrypt_with(cipher, iv, plaintext)
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]
@@ -682,13 +714,13 @@ fn aes256_cbc_decrypt_fast(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Option<V
     cbc_decrypt::<Aes256>(key, iv, ciphertext)
 }
 
-fn cbc_encrypt<C>(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8>
+fn cbc_encrypt_with<C>(cipher: &C, iv: &[u8], plaintext: &[u8]) -> Vec<u8>
 where
-    C: BlockCipherEncrypt,
-    cbc::Encryptor<C>: KeyIvInit + BlockModeEncrypt,
+    C: BlockCipherEncrypt + Clone,
+    cbc::Encryptor<C>: InnerIvInit<Inner = C> + BlockModeEncrypt,
 {
-    cbc::Encryptor::<C>::new_from_slices(key, iv)
-        .expect("the key and IV fit the cipher")
+    cbc::Encryptor::<C>::inner_iv_slice_init(cipher.clone(), iv)
+        .expect("the IV fits the cipher")
         .encrypt_padded_vec::<Pkcs7>(plaintext)
 }
 
@@ -703,8 +735,7 @@ where
         .ok()
 }
 
-fn gcm_encrypt<C: KeyInit + AeadInOut>(key: &[u8], iv: &[u8], plaintext: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let cipher = C::new_from_slice(key).expect("the key fits the cipher");
+fn gcm_encrypt_with<C: AeadInOut>(cipher: &C, iv: &[u8], plaintext: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let nonce = Nonce::<C>::try_from(iv).expect("the IV fits the cipher");
 
     let mut buffer = plaintext.to_vec();
