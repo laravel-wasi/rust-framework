@@ -1,5 +1,7 @@
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use super::transport::{self as reqwest, tokio};
+#[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
+use super::transport_wasip1 as reqwest;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;

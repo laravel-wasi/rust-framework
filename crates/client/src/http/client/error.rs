@@ -1,5 +1,7 @@
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use super::transport as reqwest;
+#[cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p1"))]
+use super::transport_wasip1 as reqwest;
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
@@ -167,7 +169,7 @@ fn connection_kind(error: &reqwest::Error) -> &'static str {
     }
     let mut source: Option<&(dyn StdError + 'static)> = Some(error);
     while let Some(cause) = source {
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
         if cause.is::<rustls::Error>() {
             return "tls";
         }

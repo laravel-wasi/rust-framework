@@ -109,13 +109,13 @@ pub mod errors;
 pub mod event;
 pub mod feature;
 #[cfg_attr(
-    all(target_arch = "wasm32", target_os = "unknown"),
+    all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2"))),
     allow(dead_code, unused_imports, reason = "only `run` and `serve` use it")
 )]
 pub mod foundation;
 pub mod hash;
 #[cfg_attr(
-    all(target_arch = "wasm32", target_os = "unknown"),
+    all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2"))),
     allow(dead_code, unused_imports, reason = "only `run` and `serve` use it")
 )]
 pub mod head;

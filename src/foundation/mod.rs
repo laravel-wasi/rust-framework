@@ -16,7 +16,7 @@ mod boot;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod bridge;
 mod commands;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
 mod connections;
 mod console;
 mod inspiring;
@@ -949,7 +949,7 @@ impl ApplicationBuilder {
     /// When the application can't be built, `run` prints the [`StartupError`], and the process
     /// exits with status `1`.
     #[must_use = "return the exit code from `main`, or the process exits with status 0 when startup fails"]
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
     pub fn run(self) -> ExitCode {
         match self.try_create() {
             Ok(application) => application.run(),

@@ -223,9 +223,9 @@ ulid.workspace = true
 url.workspace = true
 uuid.workspace = true
 
-# `ring` has no build for Workers, where TLS belongs to `fetch`.
-[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-# Server-side rendering asks a Node process over HTTP, which a Worker can't run.
+# `ring` has no build for Workers, where TLS belongs to `fetch`; Inertia SSR requires outbound HTTP via `reqwest`.
+[target.'cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))'.dependencies]
+# Server-side rendering asks a Node process over HTTP, which Workers and WASIp1 WCGI can't run.
 inertia-laravel-rust = { workspace = true, features = ["ssr"], optional = true }
 rustls.workspace = true
 
@@ -233,7 +233,7 @@ rustls.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "process", "rt-multi-thread", "signal"] }
 tracing-appender.workspace = true
 
-[target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
+[target.'cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p2"))'.dependencies]
 tokio = { workspace = true, features = ["net"] }
 axum = { workspace = true, features = ["http1", "tokio"] }
 laravel_wasi_entry.workspace = true
