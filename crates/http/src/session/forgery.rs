@@ -134,6 +134,46 @@ impl PreventRequestForgery {
     }
 }
 
+pub(crate) struct XsrfAfter {
+    config: std::sync::Arc<crate::config::Config>,
+    session: Session,
+    queued: Option<crate::cookie::QueuedCookies>,
+}
+
+impl XsrfAfter {
+    pub(crate) fn apply(self, headers: &mut http::HeaderMap) {
+        let cookie = session_cookie(&self.config, XSRF_COOKIE, self.session.token())
+            .http_only(false)
+            .build();
+        if let Some(queued) = self.queued {
+            queued.queue_raw(cookie.into_owned());
+        } else if let Some(value) = to_header(&cookie) {
+            headers.append(header::SET_COOKIE, value);
+        }
+    }
+}
+
+impl PreventRequestForgery {
+    /// Synchronous fast path for read-only (`GET`/`HEAD`/`OPTIONS`) requests when a session is
+    /// already present in request extensions. Returns `None` to fall back to async handling.
+    pub(crate) fn try_sync_http(&self, parts: &http::request::Parts) -> Option<Option<XsrfAfter>> {
+        if !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS) {
+            return None;
+        }
+        let session = parts.extensions.get::<Session>()?.clone();
+        if self.origin_only {
+            return Some(None);
+        }
+        let config = parts.extensions.get::<std::sync::Arc<crate::config::Config>>()?.clone();
+        let queued = parts.extensions.get::<crate::cookie::QueuedCookies>().cloned();
+        Some(Some(XsrfAfter {
+            config,
+            session,
+            queued,
+        }))
+    }
+}
+
 impl Middleware for PreventRequestForgery {
     async fn handle(&self, mut request: Request, next: Next) -> Result<Response> {
         let session = request.extension::<Session>().cloned().ok_or_else(|| {
@@ -141,10 +181,9 @@ impl Middleware for PreventRequestForgery {
         })?;
 
         let is_reading = matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-        let is_excepted = self.except.iter().any(|pattern| request.resembles(pattern));
 
         let allowed = is_reading
-            || is_excepted
+            || self.except.iter().any(|pattern| request.resembles(pattern))
             || self.has_valid_origin(&request)?
             || Self::tokens_match(&mut request, &session).await?;
 
@@ -153,6 +192,7 @@ impl Middleware for PreventRequestForgery {
         }
 
         let config = request.shared_config();
+        let queued = request.extension::<crate::cookie::QueuedCookies>().cloned();
         let mut response = next.run(request).await;
 
         // JavaScript reads this non-HttpOnly cookie and sends its token back in X-XSRF-TOKEN...
@@ -161,7 +201,9 @@ impl Middleware for PreventRequestForgery {
                 .http_only(false)
                 .build();
 
-            if let Some(value) = to_header(&cookie) {
+            if let Some(queued) = queued {
+                queued.queue_raw(cookie.into_owned());
+            } else if let Some(value) = to_header(&cookie) {
                 response.headers_mut().append(header::SET_COOKIE, value);
             }
         }

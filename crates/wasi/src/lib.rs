@@ -232,13 +232,17 @@ fn decode_request(incoming: IncomingRequest) -> Result<Request<axum::body::Body>
         }
     }
 
-    let authority = incoming.authority();
-    if !headers.contains_key(header::HOST)
-        && let Some(ref authority) = authority
-        && let Ok(host) = HeaderValue::from_str(authority)
-    {
-        headers.insert(header::HOST, host);
-    }
+    let authority = if !headers.contains_key(header::HOST) {
+        let auth = incoming.authority();
+        if let Some(ref authority) = auth
+            && let Ok(host) = HeaderValue::from_str(authority)
+        {
+            headers.insert(header::HOST, host);
+        }
+        auth
+    } else {
+        None
+    };
 
     // Preserve non-HTTP schemes (e.g. HTTPS) on the request URI so `lazy_origin` and signed URL
     // verification see the real scheme when no trusted forwarded-proto header is present.
@@ -392,47 +396,54 @@ where
         return;
     };
 
-    let (parts, resolved_body) = rt.block_on(async move {
-        let response: Response<axum::body::Body> = router
-            .clone()
-            .oneshot(request)
-            .await
-            .unwrap_or_else(|never: Infallible| match never {});
-        let (parts, mut body) = response.into_parts();
-        if body.is_end_stream() {
-            return (parts, ResolvedBody::Empty);
+    let response: Response<axum::body::Body> = {
+        let mut fut = std::pin::pin!(router.clone().oneshot(request));
+        let mut cx = Context::from_waker(Waker::noop());
+        let first = {
+            let _guard = rt.enter();
+            fut.as_mut().poll(&mut cx)
+        };
+        match first {
+            Poll::Ready(res) => res,
+            Poll::Pending => rt.block_on(fut),
         }
-        // Probe synchronously with a noop waker so ready responses take the single-frame fast path
-        // while async/streaming bodies flush response headers immediately without blocking on data.
+        .unwrap_or_else(|never: Infallible| match never {})
+    };
+    let (parts, mut body) = response.into_parts();
+    let resolved_body = if body.is_end_stream() {
+        ResolvedBody::Empty
+    } else {
+        // Probe synchronously with a noop waker inside the Tokio runtime context so ready responses
+        // take the single-frame fast path while lazy streams that register timers don't panic.
+        let _guard = rt.enter();
         let mut cx = Context::from_waker(Waker::noop());
         match Pin::new(&mut body).poll_frame(&mut cx) {
-            Poll::Ready(None) => (parts, ResolvedBody::Empty),
+            Poll::Ready(None) => ResolvedBody::Empty,
             Poll::Ready(Some(Ok(frame))) => {
                 let first = frame.into_data().ok();
                 if body.is_end_stream() {
                     match first {
-                        Some(bytes) if !bytes.is_empty() => (parts, ResolvedBody::Single(bytes)),
-                        _ => (parts, ResolvedBody::Empty),
+                        Some(bytes) if !bytes.is_empty() => ResolvedBody::Single(bytes),
+                        _ => ResolvedBody::Empty,
                     }
                 } else {
-                    (parts, ResolvedBody::Streaming(first, body))
+                    ResolvedBody::Streaming(first, body)
                 }
             }
-            Poll::Ready(Some(Err(_))) => (parts, ResolvedBody::Failed),
-            Poll::Pending => (parts, ResolvedBody::Streaming(None, body)),
+            Poll::Ready(Some(Err(_))) => ResolvedBody::Failed,
+            Poll::Pending => ResolvedBody::Streaming(None, body),
         }
-    });
+    };
 
     if matches!(resolved_body, ResolvedBody::Failed) {
         ResponseOutparam::set(response_out, Err(ErrorCode::InternalError(None)));
         return;
     }
 
-    let fields_list: Vec<(String, Vec<u8>)> = parts
-        .headers
-        .iter()
-        .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
-        .collect();
+    let mut fields_list = Vec::with_capacity(parts.headers.len());
+    for (name, value) in &parts.headers {
+        fields_list.push((name.as_str().to_owned(), value.as_bytes().to_vec()));
+    }
     let Ok(fields) = Fields::from_list(&fields_list) else {
         ResponseOutparam::set(response_out, Err(ErrorCode::InternalError(None)));
         return;

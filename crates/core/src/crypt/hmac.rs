@@ -9,6 +9,47 @@ unsafe extern "C" {
     fn hmac_sha256_2(key_ptr: u32, key_len: u32, a_ptr: u32, a_len: u32, b_ptr: u32, b_len: u32, out_ptr: u32) -> i32;
 }
 
+/// Pre-keyed HMAC-SHA256 state for zero-setup signing with a fixed key.
+pub(crate) type KeyedHmac = Hmac<Sha256>;
+
+/// Creates a pre-keyed HMAC-SHA256 state (hashing ipad/opad once).
+pub(crate) fn keyed(key: &[u8]) -> KeyedHmac {
+    Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts keys of any length")
+}
+
+/// Signs two byte slices in order using a pre-keyed HMAC state and writes the 64-byte lowercase
+/// hex digest to a stack buffer.
+pub(crate) fn sign_hex_2_keyed(keyed: &KeyedHmac, key: &[u8], a: &[u8], b: &[u8]) -> [u8; 64] {
+    #[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]
+    {
+        let _ = keyed;
+        let mut raw = [0u8; 32];
+        let rc = unsafe {
+            hmac_sha256_2(
+                key.as_ptr() as u32,
+                key.len() as u32,
+                a.as_ptr() as u32,
+                a.len() as u32,
+                b.as_ptr() as u32,
+                b.len() as u32,
+                raw.as_mut_ptr() as u32,
+            )
+        };
+        if rc == 0 {
+            let mut out = [0u8; 64];
+            hex::encode_to_slice(raw, &mut out).expect("SHA-256 hex is 64 bytes");
+            return out;
+        }
+    }
+    let _ = key;
+    let mut m = keyed.clone();
+    m.update(a);
+    m.update(b);
+    let mut out = [0u8; 64];
+    hex::encode_to_slice(m.finalize().into_bytes(), &mut out).expect("SHA-256 hex is 64 bytes");
+    out
+}
+
 /// The signature of `message` under `key`. The message's parts are signed as one value, in order.
 pub fn sign(key: &[u8], message: impl IntoIterator<Item = impl AsRef<[u8]>>) -> String {
     #[cfg(all(target_arch = "wasm32", feature = "host-crypto"))]

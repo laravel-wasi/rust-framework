@@ -38,23 +38,48 @@ pub struct EncryptCookies {
     except: Arc<[String]>,
 }
 
+enum QueuedEntry {
+    Laravel(Cookie),
+    Raw(::cookie::Cookie<'static>),
+}
+
 /// Cookies to attach to the response from code that doesn't return the response, such as
 /// [`Auth`](crate::auth::Auth)'s remember cookie. `EncryptCookies` attaches them before it
 /// encrypts the response's cookies.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct QueuedCookies(Arc<Mutex<Vec<Cookie>>>);
+#[derive(Clone, Default)]
+pub(crate) struct QueuedCookies(Arc<Mutex<Vec<QueuedEntry>>>);
+
+impl std::fmt::Debug for QueuedCookies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueuedCookies").finish_non_exhaustive()
+    }
+}
 
 impl QueuedCookies {
     pub(crate) fn queue(&self, cookie: Cookie) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).push(cookie);
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(QueuedEntry::Laravel(cookie));
     }
 
-    fn attach_to(&self, response: &mut Response) {
-        let cookies = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+    pub(crate) fn queue_raw(&self, cookie: ::cookie::Cookie<'static>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(QueuedEntry::Raw(cookie));
+    }
 
-        for cookie in cookies {
-            crate::http::response_headers::attach(response, cookie);
+    fn attach_to_response(&self, response: &mut Response) -> Vec<::cookie::Cookie<'static>> {
+        let entries = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut raw = Vec::new();
+        for entry in entries {
+            match entry {
+                QueuedEntry::Laravel(cookie) => crate::http::response_headers::attach(response, cookie),
+                QueuedEntry::Raw(cookie) => raw.push(cookie),
+            }
         }
+        raw
     }
 }
 
@@ -86,10 +111,13 @@ impl EncryptCookies {
         !self.except.iter().any(|except| except == name)
     }
 
-    fn decrypt(&self, request: &mut Request, encrypter: &Encrypter) {
-        let plaintext = request.extension::<PlaintextCookies>();
+    fn decrypt_parts(&self, headers: &mut HeaderMap, extensions: &http::Extensions, encrypter: &Encrypter) {
+        if !headers.contains_key(header::COOKIE) {
+            return;
+        }
+        let plaintext = extensions.get::<PlaintextCookies>();
         // Encode again so a decrypted `;` can't split a value in two...
-        let cookies: Vec<String> = parse(request.headers())
+        let cookies: Vec<String> = parse(headers)
             .filter_map(|cookie| {
                 let (name, value) = cookie.name_value();
                 let value =
@@ -103,7 +131,6 @@ impl EncryptCookies {
             })
             .collect();
 
-        let headers = request.headers_mut();
         headers.remove(header::COOKIE);
 
         if !cookies.is_empty()
@@ -113,7 +140,41 @@ impl EncryptCookies {
         }
     }
 
-    fn encrypt(&self, headers: &mut HeaderMap, encrypter: &Encrypter, mut encrypted: Option<Encrypted>) -> Result<()> {
+    pub(crate) fn begin_http(&self, parts: &mut http::request::Parts) -> Result<(Encrypter, QueuedCookies)> {
+        let encrypter = crate::crypt::of_request(&parts.extensions)?;
+        self.decrypt_parts(&mut parts.headers, &parts.extensions, &encrypter);
+        parts.extensions.insert(self.clone());
+        let queued = QueuedCookies::default();
+        parts.extensions.insert(queued.clone());
+        Ok((encrypter, queued))
+    }
+
+    pub(crate) fn finish_http(
+        &self,
+        response: &mut Response,
+        encrypter: &Encrypter,
+        queued: &QueuedCookies,
+    ) -> Result<()> {
+        let raw_queued = queued.attach_to_response(response);
+        let mut encrypted = response.extensions_mut().remove::<Encrypted>();
+        self.encrypt(response.headers_mut(), encrypter, &mut encrypted)?;
+        for mut cookie in raw_queued {
+            if self.encrypts(cookie.name()) {
+                let ciphertext = match encrypted.take_if(|e| e.name == cookie.name() && e.plaintext == cookie.value()) {
+                    Some(e) => e.ciphertext,
+                    None => encrypt_value(cookie.name(), cookie.value(), encrypter)?,
+                };
+                cookie.set_value(ciphertext);
+            }
+            let header = to_header(&cookie).ok_or_else(|| {
+                crate::error::fail(format!("the encrypted `{}` cookie isn't a valid header", cookie.name()))
+            })?;
+            response.headers_mut().append(header::SET_COOKIE, header);
+        }
+        Ok(())
+    }
+
+    fn encrypt(&self, headers: &mut HeaderMap, encrypter: &Encrypter, encrypted: &mut Option<Encrypted>) -> Result<()> {
         let header::Entry::Occupied(entry) = headers.entry(header::SET_COOKIE) else {
             return Ok(());
         };
@@ -174,18 +235,9 @@ impl Encrypted {
 
 impl Middleware for EncryptCookies {
     async fn handle(&self, mut request: Request, next: Next) -> Result<Response> {
-        let encrypter = request.encrypter()?.clone();
-
-        self.decrypt(&mut request, &encrypter);
-        request.extensions_mut().insert(self.clone());
-
-        let queued = QueuedCookies::default();
-        request.extensions_mut().insert(queued.clone());
-
+        let (encrypter, queued) = self.begin_http(request.parts_mut())?;
         let mut response = next.run(request).await;
-        queued.attach_to(&mut response);
-        let encrypted = response.extensions_mut().remove::<Encrypted>();
-        self.encrypt(response.headers_mut(), &encrypter, encrypted)?;
+        self.finish_http(&mut response, &encrypter, &queued)?;
 
         Ok(response)
     }
@@ -194,7 +246,12 @@ impl Middleware for EncryptCookies {
 /// Encrypt a cookie's value, prefixed with a MAC of the cookie's name so the value can't be moved
 /// to another cookie.
 pub(crate) fn encrypt_value(name: &str, value: &str, encrypter: &Encrypter) -> Result<String> {
-    Ok(encrypter.encrypt_string(&format!("{}{value}", prefix(name, encrypter.key())))?)
+    let tag = prefix_bytes(name, encrypter.key());
+    let tag_str = std::str::from_utf8(&tag).expect("hex prefix is ASCII");
+    let mut payload = String::with_capacity(tag_str.len() + value.len());
+    payload.push_str(tag_str);
+    payload.push_str(value);
+    Ok(encrypter.encrypt_string(&payload)?)
 }
 
 /// Decrypt a cookie's value. Returns `None` when the value fails to decrypt or was encrypted for
@@ -204,16 +261,22 @@ pub fn decrypt_value(name: &str, value: &str, encrypter: &Encrypter) -> Option<S
 
     encrypter
         .keys()
-        .find_map(|key| decrypted.strip_prefix(prefix(name, key).as_str()))
+        .find_map(|key| {
+            let tag = prefix_bytes(name, key);
+            let tag_str = std::str::from_utf8(&tag).ok()?;
+            decrypted.strip_prefix(tag_str)
+        })
         .map(str::to_owned)
 }
 
-fn prefix(name: &str, key: &[u8]) -> String {
+fn prefix_bytes(name: &str, key: &[u8]) -> [u8; 41] {
     let mut mac = <Hmac<Sha1> as KeyInit>::new_from_slice(key).expect("HMAC accepts keys of any size");
     mac.update(name.as_bytes());
     mac.update(b"v2");
-
-    format!("{}|", hex::encode(mac.finalize().into_bytes()))
+    let mut out = [0u8; 41];
+    hex::encode_to_slice(mac.finalize().into_bytes(), &mut out[..40]).expect("SHA-1 hex is 40 bytes");
+    out[40] = b'|';
+    out
 }
 
 #[cfg(test)]
@@ -232,7 +295,7 @@ mod tests {
         headers.append(header::SET_COOKIE, HeaderValue::from_bytes(b"name=caf\xc3").unwrap());
 
         EncryptCookies::default()
-            .encrypt(&mut headers, &encrypter(), None)
+            .encrypt(&mut headers, &encrypter(), &mut None)
             .unwrap();
 
         assert!(headers.get(header::SET_COOKIE).is_none());
@@ -248,7 +311,7 @@ mod tests {
         );
 
         EncryptCookies::default()
-            .encrypt(&mut headers, &encrypter, None)
+            .encrypt(&mut headers, &encrypter, &mut None)
             .unwrap();
 
         let header = headers.get(header::SET_COOKIE).expect("the cookie is sent");

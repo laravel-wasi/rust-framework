@@ -121,17 +121,58 @@ impl Next {
     }
 
     fn call(self, request: Request) -> BoxFuture<'static, axum::response::Response> {
-        let Self { chain, index, layer } = self;
-        match chain.get(index).map(Arc::clone) {
-            Some(middleware) => middleware.call(
-                request,
-                Self {
-                    chain,
-                    index: index + 1,
-                    layer,
-                },
-            ),
-            None => Box::pin(call_next(layer, request.into_http())),
+        let Self {
+            chain,
+            mut index,
+            layer,
+        } = self;
+        let mut raw = request.into_http();
+        let mut after = AfterHooks::default();
+        while let Some(step) = chain.get(index) {
+            match step.try_sync(raw, false) {
+                SyncStep::Continue {
+                    request: next_req,
+                    after: hook,
+                } => {
+                    raw = next_req;
+                    if let Some(hook) = hook {
+                        after.push(hook);
+                    }
+                    index += 1;
+                }
+                SyncStep::Respond(mut response) => {
+                    after.apply_reverse(&mut response);
+                    return Box::pin(std::future::ready(response));
+                }
+                SyncStep::Async(req) => {
+                    let middleware = Arc::clone(step);
+                    let fut = middleware.call(
+                        Request::from_http(req),
+                        Self {
+                            chain,
+                            index: index + 1,
+                            layer,
+                        },
+                    );
+                    if after.is_empty() {
+                        return fut;
+                    }
+                    return Box::pin(async move {
+                        let mut response = fut.await;
+                        after.apply_reverse(&mut response);
+                        response
+                    });
+                }
+            }
+        }
+        if after.is_empty() {
+            Box::pin(call_next(layer, raw))
+        } else {
+            Box::pin(async move {
+                let mut response = call_next(layer, raw).await;
+                after.apply_reverse(&mut response);
+                response
+            })
         }
     }
 }
@@ -153,7 +194,9 @@ trait Chained: Send + Sync {
     }
 }
 
-enum SyncStep {
+pub(crate) type SyncAfterFn = Box<dyn FnOnce(&mut axum::response::Response) + Send>;
+
+pub(crate) enum SyncStep {
     Continue {
         request: axum::extract::Request,
         after: Option<AfterHook>,
@@ -162,19 +205,21 @@ enum SyncStep {
     Async(axum::extract::Request),
 }
 
-enum AfterHook {
+pub(crate) enum AfterHook {
     SecurityHeaders,
     Cors {
         cors: Arc<HandleCors>,
         allow_origin: Option<http::HeaderValue>,
     },
+    Custom(SyncAfterFn),
 }
 
 impl AfterHook {
-    fn apply(self, headers: &mut http::HeaderMap) {
+    fn apply(self, response: &mut axum::response::Response) {
         match self {
-            Self::SecurityHeaders => SecurityHeaders::apply(headers),
-            Self::Cors { cors, allow_origin } => cors.apply_after(allow_origin, headers),
+            Self::SecurityHeaders => SecurityHeaders::apply(response.headers_mut()),
+            Self::Cors { cors, allow_origin } => cors.apply_after(allow_origin, response.headers_mut()),
+            Self::Custom(hook) => hook(response),
         }
     }
 }
@@ -189,6 +234,10 @@ struct AfterHooks {
 }
 
 impl AfterHooks {
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.extra.is_empty()
+    }
+
     fn push(&mut self, hook: AfterHook) {
         if self.inline_len < self.inline.len() {
             self.inline[self.inline_len] = Some(hook);
@@ -198,14 +247,14 @@ impl AfterHooks {
         }
     }
 
-    fn apply_reverse(&mut self, headers: &mut http::HeaderMap) {
+    fn apply_reverse(&mut self, response: &mut axum::response::Response) {
         for hook in self.extra.drain(..).rev() {
-            hook.apply(headers);
+            hook.apply(response);
         }
         while self.inline_len > 0 {
             self.inline_len -= 1;
             if let Some(hook) = self.inline[self.inline_len].take() {
-                hook.apply(headers);
+                hook.apply(response);
             }
         }
     }
@@ -222,6 +271,25 @@ impl<M: Middleware> Chained for Erased<M> {
                 Err(error) => error.into_response(),
             }
         })
+    }
+}
+
+struct ErasedSync<M, F> {
+    middleware: Arc<M>,
+    sync_fn: F,
+}
+
+impl<M, F> Chained for ErasedSync<M, F>
+where
+    M: Middleware,
+    F: Fn(&Arc<M>, axum::extract::Request) -> SyncStep + Send + Sync + 'static,
+{
+    fn call(&self, request: Request, next: Next) -> BoxFuture<'static, axum::response::Response> {
+        Erased(Arc::clone(&self.middleware)).call(request, next)
+    }
+
+    fn try_sync(&self, request: axum::extract::Request, _can_skip_empty: bool) -> SyncStep {
+        (self.sync_fn)(&self.middleware, request)
     }
 }
 
@@ -278,20 +346,23 @@ impl Chained for BuiltinSync {
                     CorsSync::Preflight => SyncStep::Async(request),
                 }
             }
-            Self::SpoofMethods(_) => {
-                if request.method() != http::Method::POST {
+            Self::SpoofMethods(_) => match SpoofMethods::try_sync_http(request) {
+                super::spoofing::SpoofSync::Handled(request) => SyncStep::Continue { request, after: None },
+                super::spoofing::SpoofSync::Async(request) => SyncStep::Async(request),
+            },
+            Self::TrimStrings(trim) => {
+                if trim.apply_to_http(&mut request, can_skip_empty) {
                     SyncStep::Continue { request, after: None }
                 } else {
                     SyncStep::Async(request)
                 }
             }
-            Self::TrimStrings(trim) => {
-                trim.apply_to_http(&mut request, can_skip_empty);
-                SyncStep::Continue { request, after: None }
-            }
             Self::ConvertEmptyStringsToNull(convert) => {
-                convert.apply_to_http(&mut request, can_skip_empty);
-                SyncStep::Continue { request, after: None }
+                if convert.apply_to_http(&mut request, can_skip_empty) {
+                    SyncStep::Continue { request, after: None }
+                } else {
+                    SyncStep::Async(request)
+                }
             }
         }
     }
@@ -415,7 +486,7 @@ impl Future for ChainFuture {
             ChainFutureInner::Direct { fut, after } => match unsafe { Pin::new_unchecked(fut) }.poll(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Ok(mut response)) => {
-                    after.apply_reverse(response.headers_mut());
+                    after.apply_reverse(&mut response);
                     Poll::Ready(Ok(response))
                 }
                 Poll::Ready(Err(never)) => match never {},
@@ -423,7 +494,7 @@ impl Future for ChainFuture {
             ChainFutureInner::Async { fut, after } => match fut.as_mut().poll(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(mut response) => {
-                    after.apply_reverse(response.headers_mut());
+                    after.apply_reverse(&mut response);
                     Poll::Ready(Ok(response))
                 }
             },
@@ -455,7 +526,7 @@ impl Service<axum::extract::Request> for ChainService {
                     }
                 }
                 SyncStep::Respond(mut response) => {
-                    after.apply_reverse(response.headers_mut());
+                    after.apply_reverse(&mut response);
                     return ChainFuture(ChainFutureInner::Immediate(Some(response)));
                 }
                 SyncStep::Async(req) => {
@@ -635,6 +706,22 @@ impl MiddlewareGroup {
     #[must_use]
     pub fn with(mut self, middleware: impl IntoMiddleware) -> Self {
         self.append(middleware);
+        self
+    }
+
+    /// Add middleware with a synchronous hot-path handler to the end of the group.
+    #[must_use]
+    pub(crate) fn with_sync<M, F>(mut self, middleware: M, sync_fn: F) -> Self
+    where
+        M: Middleware,
+        F: Fn(&Arc<M>, axum::extract::Request) -> SyncStep + Send + Sync + 'static,
+    {
+        let chained: Arc<dyn Chained> = Arc::new(ErasedSync {
+            middleware: Arc::new(middleware),
+            sync_fn,
+        });
+        self.entries
+            .extend(Self::from_chained(chained, [TypeId::of::<M>(); 2], type_name::<M>()).entries);
         self
     }
 
@@ -848,6 +935,10 @@ impl MiddlewareGroup {
             Err(middleware) => Arc::new(Erased(Arc::new(middleware))),
         };
 
+        Self::from_chained(middleware, ids, name)
+    }
+
+    fn from_chained(middleware: Arc<dyn Chained>, ids: [TypeId; 2], name: &'static str) -> Self {
         let for_route: Arc<[Arc<dyn Chained>]> = Arc::new([Arc::clone(&middleware)]);
 
         Self {

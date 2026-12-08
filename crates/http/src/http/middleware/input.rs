@@ -63,8 +63,8 @@ impl TrimStrings {
         request.transform_input_arc(Arc::clone(&self.transform));
     }
 
-    pub(crate) fn apply_to_http(&self, request: &mut axum::extract::Request, can_skip_empty: bool) {
-        apply_transform_to_http(&self.transform, request, can_skip_empty);
+    pub(crate) fn apply_to_http(&self, request: &mut axum::extract::Request, can_skip_empty: bool) -> bool {
+        apply_transform_to_http(&self.transform, request, can_skip_empty)
     }
 
     #[cfg(test)]
@@ -73,18 +73,22 @@ impl TrimStrings {
     }
 }
 
-fn apply_transform_to_http(transform: &InputTransform, request: &mut axum::extract::Request, can_skip_empty: bool) {
-    if can_skip_empty
-        && request.uri().query().is_none()
-        && http_body::Body::is_end_stream(request.body())
-        && !crate::http::request::has_loaded_input(request.extensions())
-    {
-        return;
+fn apply_transform_to_http(
+    transform: &InputTransform,
+    request: &mut axum::extract::Request,
+    can_skip_empty: bool,
+) -> bool {
+    if crate::http::request::has_loaded_input(request.extensions()) {
+        return false;
+    }
+    if can_skip_empty && request.uri().query().is_none() && http_body::Body::is_end_stream(request.body()) {
+        return true;
     }
     request
         .extensions_mut()
         .get_or_insert_default::<crate::http::input::Transforms>()
         .push(Arc::clone(transform));
+    true
 }
 
 fn build_trim_transform(except: Arc<[String]>) -> InputTransform {
@@ -151,8 +155,8 @@ impl ConvertEmptyStringsToNull {
         request.transform_input_arc(Arc::clone(&self.transform));
     }
 
-    pub(crate) fn apply_to_http(&self, request: &mut axum::extract::Request, can_skip_empty: bool) {
-        apply_transform_to_http(&self.transform, request, can_skip_empty);
+    pub(crate) fn apply_to_http(&self, request: &mut axum::extract::Request, can_skip_empty: bool) -> bool {
+        apply_transform_to_http(&self.transform, request, can_skip_empty)
     }
 
     #[cfg(test)]
