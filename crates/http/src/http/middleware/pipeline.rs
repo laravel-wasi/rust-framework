@@ -351,12 +351,18 @@ impl Chained for BuiltinSync {
                 super::spoofing::SpoofSync::Async(request) => SyncStep::Async(request),
             },
             Self::TrimStrings(trim) => {
-                trim.apply_to_http(&mut request, can_skip_empty);
-                SyncStep::Continue { request, after: None }
+                if trim.apply_to_http(&mut request, can_skip_empty) {
+                    SyncStep::Continue { request, after: None }
+                } else {
+                    SyncStep::Async(request)
+                }
             }
             Self::ConvertEmptyStringsToNull(convert) => {
-                convert.apply_to_http(&mut request, can_skip_empty);
-                SyncStep::Continue { request, after: None }
+                if convert.apply_to_http(&mut request, can_skip_empty) {
+                    SyncStep::Continue { request, after: None }
+                } else {
+                    SyncStep::Async(request)
+                }
             }
         }
     }
