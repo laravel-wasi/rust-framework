@@ -2607,6 +2607,7 @@ dependencies = [
  "hex",
  "hmac",
  "http",
+ "hyper-util",
  "inventory",
  "jiff 1.0.0",
  "js-sys",
