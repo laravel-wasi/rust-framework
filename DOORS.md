@@ -97,7 +97,10 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `src/entry.rs` | `laravel::main!`: `fn main` natively, the `wasi:http` export on WASI, the `fetch` export on Workers |
 | `crates/workers` | `laravel-workers-entry`, the Workers entry: it serves an Axum router as a `fetch` handler, and has each request wait for the tasks it spawned |
 | `crates/client/src/http/client/resolve.rs` | reqwest's resolver on WASI: it looks a name up on the calling task, where reqwest's default needs a thread from Tokio's blocking pool |
-| `crates/client/src/http/client/transport.rs` | Stands in for `reqwest` on Workers until the client sends through `fetch`: the same names, and every request fails to connect |
+| `crates/client/src/http/client/transport.rs`, `crates/client/src/http/client/transport_wasip1.rs` | Stands in for `reqwest` on Workers and WASI Preview 1 (WCGI) until those targets support outbound HTTP |
+| `crates/http/src/inertia/devtools.rs` | Uses `crate::http::connect_info::ConnectInfo` and `crate::rt::Instant` so `inertia` compiles and runs on WASI Preview 1 and Cloudflare Workers |
+| `crates/core/src/crypt/{mod,hmac}.rs`, `crates/database/src/db/driver/{mysql,sqlite}.rs`, `crates/http/src/broadcast/mod.rs`, `crates/http/src/cookie/mod.rs`, `crates/http/src/defaults.rs`, `crates/http/src/http/middleware/{mod,input,spoofing}.rs`, `crates/http/src/session/{forgery,middleware}.rs` | Wasm portability (`laravel_rt` timers, `host-crypto` HMAC/AES fast paths, sync middleware fast paths for `laravel-wasi`) |
+| `.github/workflows/wasi-ci.yml` | Fork CI workflow testing native, WASI, and Workers builds |
 | `vendor/vite` | `laravel-vite-rust` 0.1.1 as published, plus `Vite::embed_manifest` and its test: a build manifest compiled into the binary, used when none is on disk. To send upstream, to `laravel/vite-rust` |
 | `src/foundation/appender.rs` | `tracing-appender` for WebAssembly: lines are written as they are logged, and rotating files are refused |
 | `crates/console/src/console/plain.rs` | The table styling calls for WebAssembly, where there is no terminal to style for |
