@@ -145,10 +145,11 @@ async fn post_message(channel: String, token: Option<String>, message: &Message)
 }
 
 /// Post to a webhook, whose URL is its secret, so no error holds the HTTP client's error, which
-/// names the URL...
+/// names the URL.
 async fn post_webhook(url: &str, message: &Message) -> Result<()> {
     let response = CLIENT
         .post(url)
+        .redact_url()
         .json(message.to_json())
         .timeout(crate::config().slack.timeout)
         .send()
@@ -171,7 +172,7 @@ async fn post_webhook(url: &str, message: &Message) -> Result<()> {
 }
 
 /// The error, with the HTTP client's error as its source so a queued delivery can tell a
-/// refusal from an outage...
+/// refusal from an outage.
 #[track_caller]
 pub(super) fn failed(error: client::Error, reason: impl fmt::Display + Send + Sync + 'static) -> Error {
     use crate::error::ErrorInternals as _;
@@ -179,7 +180,7 @@ pub(super) fn failed(error: client::Error, reason: impl fmt::Display + Send + Sy
     Error::wrap(error, reason)
 }
 
-/// Whether Slack's `ok: false` error can go away on its own, so a queued delivery retries it...
+/// Whether Slack's `ok: false` error can go away on its own, so a queued delivery retries it.
 fn transient(error: &str) -> bool {
     matches!(
         error,

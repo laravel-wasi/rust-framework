@@ -1,4 +1,3 @@
-use crate::cache::CacheManagerInternals as _;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -7,7 +6,7 @@ use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
 
 use super::provider::Providers;
-use crate::cache::CacheManager;
+use crate::cache::{CacheManager, CacheManagerInternals as _};
 use crate::container::Container;
 use crate::context::{self, Context, Internals};
 use crate::error::{ErrorInternals as _, Result};
@@ -90,7 +89,7 @@ async fn run_hook<'a>(hook: impl FnOnce() -> BoxFuture<'a, Result<()>>) -> Resul
 impl fmt::Debug for Boot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Boot")
-            .field("booted", &matches!(self.boot.peek(), Some(Ok(()))))
+            .field("booted", &self.is_ready())
             .finish_non_exhaustive()
     }
 }

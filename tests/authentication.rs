@@ -111,6 +111,7 @@ impl UserProvider for Users {
 }
 
 #[derive(Deserialize, Validate)]
+#[validate(anyone)]
 struct Login {
     #[validate(required, email)]
     email: String,
@@ -120,13 +121,8 @@ struct Login {
     remember: bool,
 }
 
-impl ValidatesRequest for Login {
-    async fn authorize(_: &laravel::http::Request) -> laravel::Result<bool> {
-        Ok(true)
-    }
-}
-
 #[derive(Deserialize, Validate)]
+#[validate(anyone)]
 struct UpdatePassword {
     #[validate(required, current_password)]
     current_password: Password,
@@ -134,25 +130,15 @@ struct UpdatePassword {
     password: Password,
 }
 
-impl ValidatesRequest for UpdatePassword {
-    async fn authorize(_: &laravel::http::Request) -> laravel::Result<bool> {
-        Ok(true)
-    }
-}
-
 #[derive(Deserialize, Validate)]
+#[validate(anyone)]
 struct ForgotPassword {
     #[validate(required, email)]
     email: String,
 }
 
-impl ValidatesRequest for ForgotPassword {
-    async fn authorize(_: &laravel::http::Request) -> laravel::Result<bool> {
-        Ok(true)
-    }
-}
-
 #[derive(Deserialize, Validate)]
+#[validate(anyone)]
 struct ResetPassword {
     #[validate(required)]
     token: String,
@@ -160,12 +146,6 @@ struct ResetPassword {
     email: String,
     #[validate(required, min_length(8))]
     password: Password,
-}
-
-impl ValidatesRequest for ResetPassword {
-    async fn authorize(_: &laravel::http::Request) -> laravel::Result<bool> {
-        Ok(true)
-    }
 }
 
 async fn send_reset_link(passwords: Passwords<User>, Valid(form): Valid<ForgotPassword>) -> laravel::Result<Redirect> {
@@ -284,11 +264,11 @@ async fn me(user: Authenticated<User>) -> String {
     format!("Hello, {}", user.email)
 }
 
-/// Asks for the user three ways, which share one lookup.
 async fn logged_in(request: Request) -> laravel::Result<String> {
     Ok(request.authenticated().await?.to_string())
 }
 
+/// Asks for the user three ways, which share one lookup.
 async fn whoami(
     auth: Auth<User>,
     Authenticated(user): Authenticated<User>,

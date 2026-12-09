@@ -173,11 +173,11 @@ impl __Flag for AnyFlag {
     type Value = Json;
 
     fn __is_active(value: &Json) -> bool {
-        *value != Json::Bool(false)
+        <&Self as __Flag>::__is_active(value)
     }
 
     fn __inactive() -> Json {
-        Json::Bool(false)
+        <&Self as __Flag>::__inactive()
     }
 
     async fn __write_everyone(self, value: Option<Json>) -> Result<()> {

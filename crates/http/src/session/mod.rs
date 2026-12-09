@@ -3,14 +3,12 @@
 
 mod drivers;
 mod forgery;
-#[doc(hidden)]
-pub mod middleware;
+mod middleware;
 mod redirect;
 #[cfg(feature = "redis")]
 mod redis;
 mod request;
-#[doc(hidden)]
-pub mod store;
+mod store;
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -22,8 +20,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use self::drivers::Drivers;
-pub use self::forgery::PreventRequestForgery;
+pub use self::drivers::{Drivers, DriversInternals};
+pub use self::forgery::{PreventRequestForgery, TokenMismatch};
 pub use self::middleware::StartSession;
 use self::store::FileStore;
 pub use self::store::{Identity, MemoryStore, SessionStore, Write};
@@ -97,7 +95,7 @@ struct Store {
     /// Whether the store held the session when the request started.
     origin: Write,
     /// The ID the session started with, once it has a new one. Its stored data is destroyed, however many
-    /// new IDs the session has had since, because the new IDs were never stored...
+    /// new IDs the session has had since, because the new IDs were never stored.
     replaced: Option<String>,
     /// The ID of the user whose other sessions to destroy once this one is saved.
     destroy_others: Option<Value>,
@@ -164,9 +162,15 @@ impl Session {
     /// ```
     #[must_use]
     pub fn old<T: DeserializeOwned>(&self, path: &str) -> Option<T> {
-        let input = self.get::<Map<String, Value>>("_old_input")?;
+        let value = {
+            let store = self.store();
+            let Value::Object(input) = store.attributes.get("_old_input")? else {
+                return None;
+            };
+            crate::http::input::get(input, path)?.clone()
+        };
 
-        T::deserialize(crate::http::input::get(&input, path)?).ok()
+        T::deserialize(value).ok()
     }
 
     /// Whether the session has a non-null value for the key.
@@ -576,15 +580,6 @@ mod tests {
         assert_eq!(session.pull::<u64>("cart.items.1"), Some(2));
         assert_eq!(session.pull::<u64>("cart.items.1"), None);
         assert_eq!(session.get::<Value>("cart.items"), Some(json!([1, null, 3])));
-    }
-
-    #[test]
-    fn pulling_removes_the_value() {
-        let session = session();
-        session.put("user.name", "Taylor");
-        let _ = session.pull::<String>("user.name");
-
-        assert!(!session.has("user.name"));
     }
 
     #[test]

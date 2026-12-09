@@ -345,7 +345,7 @@ pub async fn read(
 
         // Check the file count before writing so many tiny files can't fill the temporary directory first...
         if files.len() >= server.max_file_uploads {
-            return Err(crate::http::middleware::limits::post_too_large(format!(
+            return Err(limits::post_too_large(format!(
                 "the form uploads more than {} files (`SERVER_MAX_FILE_UPLOADS`)",
                 server.max_file_uploads
             )));
@@ -446,7 +446,6 @@ pub async fn peek_field(body: Body, content_type: &str, name: &str) -> (Option<S
     let peeking = Arc::new(Mutex::new(Peeking {
         body,
         read: BytesMut::new(),
-        length: 0,
         failed: None,
     }));
 
@@ -487,21 +486,19 @@ pub async fn peek_field(body: Body, content_type: &str, name: &str) -> (Option<S
 struct Peeking {
     body: Body,
     read: BytesMut,
-    length: usize,
     failed: Option<axum::Error>,
 }
 
 impl Peeking {
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Infallible>>> {
         loop {
-            if self.length >= PEEKED || self.failed.is_some() {
+            if self.read.len() >= PEEKED || self.failed.is_some() {
                 return Poll::Ready(None);
             }
 
             match Pin::new(&mut self.body).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => {
                     if let Ok(data) = frame.into_data() {
-                        self.length += data.len();
                         self.read.extend_from_slice(&data);
                         return Poll::Ready(Some(Ok(data)));
                     }

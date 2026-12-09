@@ -56,9 +56,9 @@ If you'd like to customize the table (using a different table name or adding a c
 
 ```rust
 // database/migrations/2026_01_01_000000_create_features_table.rs
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("features", |table| {
             table.id();

@@ -487,7 +487,7 @@ pub async fn deploy() -> Streamed {
 }
 ```
 
-`sender.send` fails once the client disconnects, so `?` stops the closure cleanly. If the closure returns any other error, Laravel [reports](errors.md#reporting-errors) it and closes the response abruptly, so the client can tell the stream was cut short.
+When the client disconnects, Laravel drops the closure at its current `.await` and `sender.send` fails without reporting an error, so `?` stops the closure cleanly. If you need async cleanup to run after a client leaves, move `sender` into `laravel::task::background` and wait on `sender.closed()`. If the closure returns any other error, Laravel [reports](errors.md#reporting-errors) it and closes the response abruptly, so the client can tell the stream was cut short.
 
 Streamed responses use `text/plain` by default. To send another content type, chain `content_type` onto the response:
 
@@ -624,7 +624,7 @@ pub async fn progress(mut export: Export) -> EventStream {
 }
 ```
 
-`sender.send` fails once the client disconnects, so `?` stops the closure cleanly. If the closure returns any other error, Laravel [reports](errors.md#reporting-errors) it and ends the stream without sending the final `</stream>` event.
+When the client disconnects, Laravel drops the closure at its current `.await` and `sender.send` fails without reporting an error, so `?` stops the closure cleanly. If you need async cleanup to run after a client leaves, move `sender` into `laravel::task::background` and wait on `sender.closed()`. If the closure returns any other error, Laravel [reports](errors.md#reporting-errors) it and ends the stream without sending the final `</stream>` event.
 
 If you'd like to give an event a custom name that the browser can listen for separately, wrap its data in an `Event`:
 

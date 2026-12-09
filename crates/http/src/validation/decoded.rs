@@ -752,7 +752,6 @@ impl<'a> Decoded<'a> {
         }
     }
 
-    /// Compares this decoded value against a submitted confirmation `InputValue`.
     pub(crate) fn matches_confirmation(&self, confirmation: &InputValue) -> bool {
         match self {
             Self::Raw(raw) => raw_strict_eq(raw, confirmation),
@@ -1341,29 +1340,21 @@ impl<T: Project> Project for Sometimes<T> {
     }
 }
 
-macro_rules! impl_deref_wrapper_project {
-    ($($wrapper:ident),+ $(,)?) => {
-        $(
-            impl<T: Project + ?Sized> Project for $wrapper<T> {
-                const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
+impl<T: Project + ?Sized> Project for Box<T> {
+    const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
 
-                fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
-                    (**self).project(raw, ctx)
-                }
+    fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
+        (**self).project(raw, ctx)
+    }
 
-                fn transform(&mut self) {
-                    if T::HAS_TRANSFORM {
-                        (**self).transform();
-                    }
-                }
-            }
-        )+
-    };
+    fn transform(&mut self) {
+        if T::HAS_TRANSFORM {
+            (**self).transform();
+        }
+    }
 }
 
-impl_deref_wrapper_project!(Box);
-
-pub(crate) fn project_seq<'a, T: 'a>(
+fn project_seq<'a, T: 'a>(
     items: impl Iterator<Item = &'a T>,
     raw: Option<&'a InputValue>,
     mut project_item: impl FnMut(&'a T, Option<&'a InputValue>) -> Decoded<'a>,
@@ -1401,7 +1392,7 @@ impl<T: Project> Project for Vec<T> {
 /// see the stored item it decoded into. Decoding the entry again and looking it up with `get` keeps
 /// this linear in the number of entries. Without input, such as for a default, the items are the
 /// stored ones.
-pub(crate) fn project_set<'a, T: Project + DeserializeOwned + 'a>(
+fn project_set<'a, T: Project + DeserializeOwned + 'a>(
     len: usize,
     stored: impl Iterator<Item = &'a T>,
     get: impl Fn(&T) -> Option<&'a T>,
@@ -1560,49 +1551,17 @@ fn project_map<'a, K: Project + DeserializeOwned + 'a, V: 'a>(
     })
 }
 
-pub(crate) fn project_hash_map<'a, K, V, S>(
-    map: &'a HashMap<K, V, S>,
-    raw: Option<&'a InputValue>,
-    project_val: impl FnMut(&'a V, Option<&'a InputValue>) -> Decoded<'a>,
-) -> Decoded<'a>
-where
-    K: Project + DeserializeOwned + Eq + Hash,
-    S: BuildHasher,
-{
-    let get = |k: &K| map.get_key_value(k);
-    project_map(map.len(), map.iter(), get, raw, project_val)
-}
-
-pub(crate) fn project_btree_map<'a, K, V>(
-    map: &'a BTreeMap<K, V>,
-    raw: Option<&'a InputValue>,
-    project_val: impl FnMut(&'a V, Option<&'a InputValue>) -> Decoded<'a>,
-) -> Decoded<'a>
-where
-    K: Project + DeserializeOwned + Ord,
-{
-    let get = |k: &K| map.get_key_value(k);
-    project_map(map.len(), map.iter(), get, raw, project_val)
-}
-
-pub(crate) fn project_index_map<'a, K, V, S>(
-    map: &'a IndexMap<K, V, S>,
-    raw: Option<&'a InputValue>,
-    project_val: impl FnMut(&'a V, Option<&'a InputValue>) -> Decoded<'a>,
-) -> Decoded<'a>
-where
-    K: Project + DeserializeOwned + Eq + Hash,
-    S: BuildHasher,
-{
-    let get = |k: &K| map.get_key_value(k);
-    project_map(map.len(), map.iter(), get, raw, project_val)
-}
-
 impl<K: Project + DeserializeOwned + Eq + Hash, V: Project, S: BuildHasher> Project for HashMap<K, V, S> {
     const HAS_TRANSFORM: bool = V::HAS_TRANSFORM;
 
     fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
-        project_hash_map(self, raw, |v, r| v.project(r, ctx))
+        project_map(
+            self.len(),
+            self.iter(),
+            |k| self.get_key_value(k),
+            raw,
+            |v, r| v.project(r, ctx),
+        )
     }
 
     fn transform(&mut self) {
@@ -1619,7 +1578,13 @@ impl<K: Project + DeserializeOwned + Ord, V: Project> Project for BTreeMap<K, V>
     const HAS_TRANSFORM: bool = V::HAS_TRANSFORM;
 
     fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
-        project_btree_map(self, raw, |v, r| v.project(r, ctx))
+        project_map(
+            self.len(),
+            self.iter(),
+            |k| self.get_key_value(k),
+            raw,
+            |v, r| v.project(r, ctx),
+        )
     }
 
     fn transform(&mut self) {
@@ -1636,7 +1601,13 @@ impl<K: Project + DeserializeOwned + Eq + Hash, V: Project, S: BuildHasher> Proj
     const HAS_TRANSFORM: bool = V::HAS_TRANSFORM;
 
     fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
-        project_index_map(self, raw, |v, r| v.project(r, ctx))
+        project_map(
+            self.len(),
+            self.iter(),
+            |k| self.get_key_value(k),
+            raw,
+            |v, r| v.project(r, ctx),
+        )
     }
 
     fn transform(&mut self) {

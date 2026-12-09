@@ -591,7 +591,11 @@ async fn routes_are_listed_and_filtered_through_the_command_client() {
     assert_eq!(result.output().lines().count(), 1);
     assert!(result.error_output().is_empty());
     let routes: Vec<serde_json::Value> = serde_json::from_str(result.output()).unwrap();
-    assert_eq!(routes.len(), 3, "the app's two routes and the workflow resume route");
+    assert_eq!(
+        routes.len(),
+        4,
+        "the app's two routes, the API fallback, and the workflow resume route"
+    );
     let result = app.command("route:list --json --path=users --handler=users").await;
     result.assert_successful();
     let routes: Vec<serde_json::Value> = serde_json::from_str(result.output()).unwrap();
@@ -619,7 +623,7 @@ async fn routes_are_listed_and_filtered_through_the_command_client() {
     assert!(!plain.output().contains("⇂"));
     assert!(!plain.output().contains('\x1b'));
     assert!(plain.error_output().is_empty());
-    assert_eq!(plain.output().lines().count(), 4, "{}", plain.output());
+    assert_eq!(plain.output().lines().count(), 5, "{}", plain.output());
     let verbose = app.command("route:list -v --path=posts").await;
     verbose.assert_successful();
     verbose
@@ -793,7 +797,7 @@ fn validate_raw_parser_probe(_: &str) -> Result<String, clap::Error> {
 
 #[laravel::console::command]
 impl ParserProbe {
-    // `inline` is rejected on impl blocks, so this fails to compile if the attribute leaks onto `impl Command`.
+    // `inline` is rejected on impl blocks, so this fails to compile if the attribute leaks onto `impl Command`...
     #[cfg_attr(all(), inline(never))]
     async fn handle(self) -> laravel::Result<()> {
         Ok(())

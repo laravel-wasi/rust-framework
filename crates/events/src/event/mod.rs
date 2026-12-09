@@ -9,14 +9,16 @@ pub use fake::{EventFake, fake};
 pub use queued::__Queued;
 pub use queued::{Queued, QueuedListener};
 
-use std::any::{Any, TypeId, type_name};
+use std::any::{TypeId, type_name};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
+use std::panic::Location;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use laravel_core::event::Payload;
 
 use crate::Result;
 use crate::container::{__Injectable, CallbackResult, Inject, Services};
@@ -204,8 +206,6 @@ impl<T: fmt::Debug> fmt::Debug for Event<T> {
     }
 }
 
-type Payload = Arc<dyn Any + Send + Sync>;
-
 /// An event's type, so dispatch compiles once instead of once per event type.
 #[derive(Clone, Copy)]
 struct Kind {
@@ -221,6 +221,7 @@ impl Kind {
         }
     }
 }
+
 type Call = Box<dyn Fn(Payload) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
 struct Registered {
@@ -453,7 +454,7 @@ pub fn dispatch_erased_event(
     id: TypeId,
     name: &'static str,
     event: Payload,
-    caller: &'static std::panic::Location<'static>,
+    caller: &'static Location<'static>,
 ) -> BoxFuture<'static, Result<()>> {
     Box::pin(dispatch_erased(
         Kind { id, name },
@@ -468,12 +469,7 @@ fn dispatch_with<E: Send + Sync + 'static>(
     event: E,
     options: crate::broadcast::Options,
 ) -> impl Future<Output = Result<()>> + Send {
-    dispatch_erased(
-        Kind::of::<E>(),
-        Arc::new(event),
-        options,
-        std::panic::Location::caller(),
-    )
+    dispatch_erased(Kind::of::<E>(), Arc::new(event), options, Location::caller())
 }
 
 // Resolves on first poll so `event::dispatch(...)` created outside a scope works when awaited in one...
@@ -481,7 +477,7 @@ async fn dispatch_erased(
     kind: Kind,
     event: Payload,
     options: crate::broadcast::Options,
-    caller: &'static std::panic::Location<'static>,
+    caller: &'static Location<'static>,
 ) -> Result<()> {
     let context = Context::expect_for("laravel::event::dispatch()", caller);
     let dispatcher = Dispatcher::of(context.services());

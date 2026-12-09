@@ -8,9 +8,9 @@
 //! column types and modifiers.
 //!
 //! ```no_run
-//! use laravel::db::AnyTransaction;
+//! use laravel::db::Transaction;
 //!
-//! pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+//! pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 //!     tx.schema()
 //!         .create("flights", |table| {
 //!             table.id();
@@ -35,9 +35,8 @@ use futures_util::future::BoxFuture;
 use self::compile::Step;
 use crate::Result;
 use crate::db::identifier::TableName;
-use crate::db::sqlx::AssertSqlSafe;
-use crate::db::transaction::ManagedTransaction;
-use crate::db::{AnyConnection, AnyQuery, AnyTransaction, Driver};
+use crate::db::{AssertSqlSafe, Connection, Driver, Query, Transaction};
+use crate::error::ErrorInternals as _;
 
 pub use self::blueprint::{
     Blueprint, ColumnDefinition, DropColumns, ForeignColumns, ForeignKeyDefinition, IndexDefinition, IntoColumns,
@@ -45,12 +44,12 @@ pub use self::blueprint::{
 };
 pub use self::inspect::{Column, ForeignKey, Index, Table, TypeKind, UserType, View};
 
-impl AnyConnection {
+impl Connection {
     /// Return a [`Schema`] that creates, changes, and inspects this connection's tables. Each
     /// change commits when it runs.
     ///
     /// ```no_run
-    /// # async fn example(db: &laravel::db::AnyConnection) -> laravel::Result<()> {
+    /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {
     /// if !db.schema().has_table("flights").await? {
     ///     db.schema().create("flights", |table| {
     ///         table.id();
@@ -66,12 +65,12 @@ impl AnyConnection {
     }
 }
 
-impl AnyTransaction<'_> {
+impl Transaction<'_> {
     /// Return a [`Schema`] that creates, changes, and inspects tables in this transaction. On MySQL
     /// and MariaDB, a schema change commits the transaction.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().alter("users", |table| {
     ///     table.string("nickname").nullable();
     /// }).await?;
@@ -118,7 +117,7 @@ impl<'a> Schema<'a> {
     /// schema, or in another MySQL or MariaDB database.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// use laravel::db::col;
     ///
     /// tx.schema().create("posts", |table| {
@@ -158,7 +157,7 @@ impl<'a> Schema<'a> {
     /// names the referencing table.
     ///
     /// ```no_run
-    /// # async fn example(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     /// tx.schema().alter("users", |table| {
     ///     table.string("nickname").nullable().after("name");
     ///     table.string("name").length(100).change();
@@ -220,7 +219,7 @@ impl<'a> Schema<'a> {
     /// on, and PostgreSQL checks the deferred references.
     ///
     /// ```no_run
-    /// # async fn example(db: &laravel::db::AnyConnection) -> laravel::Result<()> {
+    /// # async fn example(db: &laravel::db::Connection) -> laravel::Result<()> {
     /// use laravel::db;
     ///
     /// db.schema()
@@ -241,54 +240,51 @@ impl<'a> Schema<'a> {
     /// it on the connection's schema instead.
     pub async fn without_foreign_key_constraints<T>(
         self,
-        callback: impl AsyncFnOnce(&mut AnyTransaction<'_>) -> Result<T>,
+        callback: impl AsyncFnOnce(&mut Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let On::Connection(any) = self.on else {
+        let On::Connection(connection) = self.on else {
             return Err(crate::error::fail(
                 "foreign key checks can't change on a transaction's schema; call \
                  `without_foreign_key_constraints` on the connection's schema, such as \
                  `db::default_connection()?.schema()`",
             ));
         };
-        match any {
+        let joined = connection.joined(None)?.is_some();
+        match connection.driver() {
             #[cfg(feature = "database-postgres")]
-            AnyConnection::Postgres(connection) if connection.joined(None)?.is_none() => {
-                let mut tx = AnyTransaction::from(connection.begin().await?);
+            Driver::Postgres if !joined => {
+                let mut tx = connection.begin().await?;
                 tx.query("set constraints all deferred").statement().await?;
                 finish(tx, Verify::Nothing, callback).await
             }
             #[cfg(feature = "database-postgres")]
-            AnyConnection::Postgres(_) => {
+            Driver::Postgres => {
                 let checks = ("SET CONSTRAINTS ALL DEFERRED", "SET CONSTRAINTS ALL IMMEDIATE");
-                in_transaction(any, checks, Verify::Nothing, callback).await
+                in_transaction(connection, checks, Verify::Nothing, callback).await
             }
             #[cfg(feature = "database-mysql")]
-            AnyConnection::MySql(connection) if connection.joined(None)?.is_none() => {
-                without_checks(connection, Verify::Nothing, callback).await
-            }
+            Driver::MySql | Driver::MariaDb if !joined => without_checks(connection, Verify::Nothing, callback).await,
             #[cfg(feature = "database-mysql")]
-            AnyConnection::MySql(_) => {
+            Driver::MySql | Driver::MariaDb => {
                 let checks = ("SET FOREIGN_KEY_CHECKS = 0", "SET FOREIGN_KEY_CHECKS = 1");
-                in_transaction(any, checks, Verify::Nothing, callback).await
+                in_transaction(connection, checks, Verify::Nothing, callback).await
             }
-            #[cfg(feature = "database-sqlite")]
-            AnyConnection::Sqlite(connection) if connection.joined(None)?.is_none() => {
-                without_checks(connection, Verify::References, callback).await
-            }
-            #[cfg(feature = "database-sqlite")]
-            AnyConnection::Sqlite(_) => {
+            #[cfg(any(feature = "database-sqlite", feature = "database-wasi"))]
+            Driver::Sqlite if !joined => without_checks(connection, Verify::References, callback).await,
+            #[cfg(any(feature = "database-sqlite", feature = "database-wasi"))]
+            Driver::Sqlite => {
                 let checks = ("PRAGMA defer_foreign_keys = ON", "PRAGMA defer_foreign_keys = OFF");
-                in_transaction(any, checks, Verify::References, callback).await
+                in_transaction(connection, checks, Verify::References, callback).await
             }
-            #[cfg(feature = "database-wasi")]
-            AnyConnection::Wasi(connection) if connection.joined(None)?.is_none() => {
-                without_checks(connection, Verify::References, callback).await
-            }
-            #[cfg(feature = "database-wasi")]
-            AnyConnection::Wasi(_) => {
-                let checks = ("PRAGMA defer_foreign_keys = ON", "PRAGMA defer_foreign_keys = OFF");
-                in_transaction(any, checks, Verify::References, callback).await
-            }
+            #[cfg_attr(
+                all(
+                    feature = "database-postgres",
+                    feature = "database-mysql",
+                    any(feature = "database-sqlite", feature = "database-wasi")
+                ),
+                expect(unreachable_patterns, reason = "every driver is enabled")
+            )]
+            _ => unreachable!("a connection's driver is always an enabled one"),
         }
     }
 
@@ -393,8 +389,8 @@ impl<'a> IntoFuture for Change<'a> {
             let steps = compile::plan(on.driver(), &operation).map_err(|error| error.at(location))?;
             match on {
                 #[cfg(feature = "database-wasi")]
-                On::Connection(connection @ AnyConnection::Wasi(wasi))
-                    if !wasi.supports_interactive_transactions().await? =>
+                On::Connection(connection)
+                    if connection.is_wasi() && !connection.supports_interactive_transactions().await? =>
                 {
                     run_batch_only_wasi_schema(connection, &operation, steps, location)
                         .await
@@ -420,17 +416,13 @@ impl<'a> IntoFuture for Change<'a> {
     }
 }
 
-/// Run a schema change on a batch-only `WasiDb` transport (such as Cloudflare D1) where
-/// `PRAGMA foreign_keys = off` cannot persist across round-trips and `PRAGMA foreign_key_check`
-/// cannot run after buffered writes before commit.
-///
-/// Creates, renames, unreferenced drops, and non-rebuilding alters flush atomically via
-/// `SqlTransport::batch`. Drops of tables referenced by another table and table-rebuilding alters
-/// are rejected before executing while foreign key enforcement is active so `ON DELETE` actions
-/// cannot silently fire.
+/// Run `callback` in a transaction for schema changes. On SQLite, the transaction runs with foreign
+/// key enforcement off, because SQLite rebuilds a table by dropping the old one, which would run the
+/// `on delete` actions of the rows that reference it. Every foreign key is checked before the
+/// transaction commits.
 #[cfg(feature = "database-wasi")]
 async fn find_referencing_table(
-    connection: &AnyConnection,
+    connection: &Connection,
     table: &TableName,
     dropped_columns: Option<&[String]>,
     allow_ordered_self_drop: bool,
@@ -441,7 +433,7 @@ async fn find_referencing_table(
     let pk_columns: Vec<String> = if dropped_columns.is_some() {
         let escaped_table = table.name.replace('"', "\"\"");
         let info = connection
-            .query(sqlx::AssertSqlSafe(format!(
+            .query(crate::db::AssertSqlSafe(format!(
                 "pragma \"{escaped_schema}\".table_info(\"{escaped_table}\")"
             )))
             .use_write_connection()
@@ -460,7 +452,7 @@ async fn find_referencing_table(
         Vec::new()
     };
     let tables = connection
-        .query(sqlx::AssertSqlSafe(format!(
+        .query(crate::db::AssertSqlSafe(format!(
             "select name from \"{escaped_schema}\".sqlite_master where type = 'table'"
         )))
         .use_write_connection()
@@ -480,7 +472,7 @@ async fn find_referencing_table(
         let escaped_other = other.replace('"', "\"\"");
         let pragma = format!("pragma \"{escaped_schema}\".foreign_key_list(\"{escaped_other}\")");
         let fks = connection
-            .query(sqlx::AssertSqlSafe(pragma))
+            .query(crate::db::AssertSqlSafe(pragma))
             .use_write_connection()
             .at(location)
             .select()
@@ -501,9 +493,6 @@ async fn find_referencing_table(
                             .position(|dropped| pk_columns.iter().any(|pk| dropped.eq_ignore_ascii_case(pk))),
                     };
                     if let Some(target_pos) = matched_pos {
-                        // When the ALTER only drops columns (no renames or adds that could alias
-                        // column names), a self-referencing FK whose child column (`from`) is
-                        // dropped earlier in `cols` is removed before the parent column drops.
                         if allow_ordered_self_drop && other.eq_ignore_ascii_case(&table.name) {
                             let from_col: String = fk.try_get("from")?;
                             if cols[..target_pos]
@@ -524,7 +513,7 @@ async fn find_referencing_table(
 
 #[cfg(feature = "database-wasi")]
 async fn run_batch_only_wasi_schema(
-    connection: &AnyConnection,
+    connection: &Connection,
     operation: &Operation,
     steps: Vec<Step>,
     location: &'static Location<'static>,
@@ -597,24 +586,14 @@ async fn run_batch_only_wasi_schema(
         .await
 }
 
-/// Run `callback` in a transaction for schema changes. On SQLite, the transaction runs with foreign
-/// key enforcement off, because SQLite rebuilds a table by dropping the old one, which would run the
-/// `on delete` actions of the rows that reference it. Every foreign key is checked before the
-/// transaction commits.
 pub(super) async fn transaction<T>(
-    connection: &AnyConnection,
-    callback: impl AsyncFnOnce(&mut AnyTransaction<'_>) -> Result<T>,
+    connection: &Connection,
+    callback: impl AsyncFnOnce(&mut Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
-    match connection {
-        #[cfg(feature = "database-sqlite")]
-        AnyConnection::Sqlite(connection) => without_checks(connection, Verify::References, callback).await,
-        #[cfg(feature = "database-wasi")]
-        AnyConnection::Wasi(connection) => without_checks(connection, Verify::References, callback).await,
-        #[cfg_attr(
-            not(any(feature = "database-mysql", feature = "database-postgres")),
-            expect(unreachable_patterns, reason = "only SQLite-dialect backends are enabled")
-        )]
-        connection => connection.transaction(callback).await,
+    match connection.driver() {
+        #[cfg(any(feature = "database-sqlite", feature = "database-wasi"))]
+        Driver::Sqlite => without_checks(connection, Verify::References, callback).await,
+        _ => connection.transaction(callback).await,
     }
 }
 
@@ -628,18 +607,14 @@ enum Verify {
 /// Run `callback` in a transaction on a connection whose foreign key checks are off, then turn
 /// them back on.
 #[cfg(any(feature = "database-mysql", feature = "database-sqlite", feature = "database-wasi"))]
-async fn without_checks<DB, T>(
-    connection: &crate::db::Connection<DB>,
+async fn without_checks<T>(
+    connection: &Connection,
     verify: Verify,
-    callback: impl AsyncFnOnce(&mut AnyTransaction<'_>) -> Result<T>,
-) -> Result<T>
-where
-    DB: crate::db::transaction::ForeignKeyChecks,
-    AnyTransaction<'static>: From<crate::db::Transaction<'static, DB>>,
-{
+    callback: impl AsyncFnOnce(&mut Transaction<'_>) -> Result<T>,
+) -> Result<T> {
     let (tx, off) = connection.begin_without_foreign_keys().await?;
     let verify = if off.is_some() { verify } else { Verify::Nothing };
-    let result = finish(AnyTransaction::from(tx), verify, callback).await;
+    let result = finish(tx, verify, callback).await;
     let restored = match off {
         Some(off) => off.restore().await,
         None => Ok(()),
@@ -653,10 +628,10 @@ where
 /// between the `(off, on)` statements, which change only the transaction's connection. Turning
 /// PostgreSQL's checks back on checks the references the callback deferred.
 async fn in_transaction<T>(
-    connection: &AnyConnection,
+    connection: &Connection,
     (off, on): (&'static str, &'static str),
     verify: Verify,
-    callback: impl AsyncFnOnce(&mut AnyTransaction<'_>) -> Result<T>,
+    callback: impl AsyncFnOnce(&mut Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
     connection.query(off).statement().await?;
     let result = connection
@@ -676,9 +651,9 @@ async fn in_transaction<T>(
 
 /// Run `callback` in `tx`, then commit, or roll back after an error.
 async fn finish<T>(
-    mut tx: AnyTransaction<'static>,
+    mut tx: Transaction<'static>,
     verify: Verify,
-    callback: impl AsyncFnOnce(&mut AnyTransaction<'_>) -> Result<T>,
+    callback: impl AsyncFnOnce(&mut Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
     let result = match tx.scope(callback).await {
         Ok(value) if verify == Verify::References => check_foreign_keys(&mut tx).await.map(|()| value),
@@ -692,7 +667,7 @@ async fn finish<T>(
 
 /// Fail when a row references a row that doesn't exist, which SQLite doesn't check while
 /// enforcement is off.
-async fn check_foreign_keys(tx: &mut AnyTransaction<'_>) -> Result<()> {
+async fn check_foreign_keys(tx: &mut Transaction<'_>) -> Result<()> {
     let violations = tx.query("pragma foreign_key_check").select().await?;
     let Some(violation) = violations.first() else {
         return Ok(());
@@ -712,7 +687,7 @@ async fn sqlite_steps(
 ) -> Result<()> {
     // A connection resolves `rename column` and `drop column` against the schema it read last,
     // which lacks columns other connections added since. Reading `sqlite_master` first makes
-    // SQLite check the schema version and reload a stale schema.
+    // SQLite check the schema version and reload a stale schema...
     tx.query("select count(*) from sqlite_master".into())
         .at(location)
         .scalar::<i64>()
@@ -731,7 +706,7 @@ async fn sqlite_steps(
 
 /// Where a schema change runs.
 enum On<'a> {
-    Connection(&'a AnyConnection),
+    Connection(&'a Connection),
     Transaction(&'a mut (dyn Statements + Send + 'a)),
 }
 
@@ -750,7 +725,7 @@ impl On<'_> {
         }
     }
 
-    fn query(&mut self, sql: String) -> AnyQuery<'_> {
+    fn query(&mut self, sql: String) -> Query<'_> {
         match self {
             // Reads see the changes this connection just made, which a lagging replica may lack...
             Self::Connection(connection) => connection.query(AssertSqlSafe(sql)).use_write_connection(),
@@ -763,10 +738,10 @@ impl On<'_> {
 trait Statements {
     fn driver(&self) -> Driver;
     fn time_precision(&self) -> u8;
-    fn query(&mut self, sql: String) -> AnyQuery<'_>;
+    fn query(&mut self, sql: String) -> Query<'_>;
 }
 
-impl Statements for AnyTransaction<'_> {
+impl Statements for Transaction<'_> {
     fn driver(&self) -> Driver {
         Self::driver(self)
     }
@@ -775,7 +750,7 @@ impl Statements for AnyTransaction<'_> {
         Self::time_precision(self)
     }
 
-    fn query(&mut self, sql: String) -> AnyQuery<'_> {
+    fn query(&mut self, sql: String) -> Query<'_> {
         Self::query(self, AssertSqlSafe(sql))
     }
 }

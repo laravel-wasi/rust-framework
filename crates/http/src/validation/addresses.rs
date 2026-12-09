@@ -49,5 +49,11 @@ pub(super) fn valid_url(value: &str, schemes: &[impl AsRef<str>]) -> bool {
     Url::options()
         .syntax_violation_callback(Some(&on_violation))
         .parse(value)
-        .is_ok_and(|url| url.has_host() && !violation.get())
+        .is_ok_and(|url| {
+            url.has_host()
+                && !violation.get()
+                && url
+                    .domain()
+                    .is_none_or(|domain| !domain.strip_suffix('.').unwrap_or(domain).split('.').any(str::is_empty))
+        })
 }

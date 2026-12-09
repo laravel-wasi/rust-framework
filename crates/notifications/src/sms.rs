@@ -54,7 +54,7 @@ pub fn validate(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// Send the message through the named sender in an `sms.send` span...
+/// Send the message through the named sender in an `sms.send` span.
 async fn deliver(name: &str, sender: &SenderConfig, sms: &Sms) -> Result<SentSms> {
     let driver = match sender {
         SenderConfig::Telnyx(_) => "telnyx",
@@ -99,7 +99,7 @@ async fn deliver(name: &str, sender: &SenderConfig, sms: &Sms) -> Result<SentSms
     sent
 }
 
-/// Write the message to the log instead of sending it, with its text only at `debug`...
+/// Write the message to the log instead of sending it, with its text only at `debug`.
 fn log(sms: &Sms) -> SentSms {
     tracing::info!(target: SMS_TARGET, id = sms.id(), from = sms.from(), to = %sms.to(), "SMS logged");
     tracing::debug!(target: SMS_TARGET, id = sms.id(), text = sms.text(), "SMS logged text");

@@ -1,0 +1,452 @@
+//! Parsing and resolving driver options from URLs and typed config structs.
+
+use std::path::Path;
+#[cfg(feature = "database-sqlite")]
+use std::path::PathBuf;
+#[cfg(feature = "database-sqlite")]
+use std::time::Duration;
+
+use crate::Result;
+#[cfg(feature = "database-mysql")]
+use crate::config::database::MySqlOptions;
+#[cfg(feature = "database-postgres")]
+use crate::config::database::PostgresOptions;
+use crate::config::database::Source;
+#[cfg(feature = "database-sqlite")]
+use crate::config::database::SqliteOptions;
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+use crate::config::database::SslMode;
+use crate::db::Driver;
+
+/// Resolved, ready-to-connect options for one enabled driver.
+#[derive(Clone, Debug)]
+pub(crate) enum DriverOptions {
+    #[cfg(feature = "database-postgres")]
+    Postgres(PostgresOptions),
+    #[cfg(feature = "database-mysql")]
+    MySql { options: MySqlOptions, mariadb: bool },
+    #[cfg(feature = "database-sqlite")]
+    Sqlite(SqliteOptions),
+    #[cfg(feature = "database-wasi")]
+    Wasi(sqlx_wasi::WasiConnectOptions),
+}
+
+impl DriverOptions {
+    /// Returns the driver selected by `source`, without parsing URL parameters or checking host overrides.
+    pub(crate) fn detect_driver(source: &Source) -> Option<Driver> {
+        match source {
+            #[cfg(feature = "database-postgres")]
+            Source::Postgres(_) => Some(Driver::Postgres),
+            #[cfg(feature = "database-mysql")]
+            Source::MySql(_) => Some(Driver::MySql),
+            #[cfg(feature = "database-mysql")]
+            Source::MariaDb(_) => Some(Driver::MariaDb),
+            #[cfg(feature = "database-sqlite")]
+            Source::Sqlite(_) => Some(Driver::Sqlite),
+            #[cfg(feature = "database-wasi")]
+            Source::Wasi(_) => Some(Driver::Sqlite),
+            Source::Url(url) => match url.split_once(':').map(|(scheme, _)| scheme) {
+                #[cfg(feature = "database-postgres")]
+                Some("postgres" | "postgresql") => Some(Driver::Postgres),
+                #[cfg(feature = "database-mysql")]
+                Some("mysql") => Some(Driver::MySql),
+                #[cfg(feature = "database-mysql")]
+                Some("mariadb") => Some(Driver::MariaDb),
+                #[cfg(any(feature = "database-sqlite", feature = "database-wasi"))]
+                Some("sqlite") => Some(Driver::Sqlite),
+                #[cfg(feature = "database-wasi")]
+                Some("wasi-sqlite" | "d1") => Some(Driver::Sqlite),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resolve(source: &Source, base_path: &Path, host: Option<&str>) -> Result<Self> {
+        let _ = base_path;
+        let Some(driver) = Self::detect_driver(source) else {
+            return Err(crate::error::fail(
+                "database connection uses an unsupported or disabled driver",
+            ));
+        };
+
+        match driver {
+            #[cfg(feature = "database-postgres")]
+            Driver::Postgres => {
+                let mut options = match source {
+                    Source::Postgres(options) => options.clone(),
+                    Source::Url(url) => parse_postgres_url(url)?,
+                    _ => unreachable!(),
+                };
+                if let Some(address) = host {
+                    apply_host_override(address, &mut options.host, &mut options.port, &mut options.socket)?;
+                }
+                Ok(Self::Postgres(options))
+            }
+            #[cfg(feature = "database-mysql")]
+            Driver::MySql | Driver::MariaDb => {
+                let mariadb = driver == Driver::MariaDb;
+                let mut options = match source {
+                    Source::MySql(options) | Source::MariaDb(options) => options.clone(),
+                    Source::Url(url) => parse_mysql_url(url)?,
+                    _ => unreachable!(),
+                };
+                if let Some(address) = host {
+                    apply_host_override(address, &mut options.host, &mut options.port, &mut options.socket)?;
+                }
+                Ok(Self::MySql { options, mariadb })
+            }
+            #[cfg(any(feature = "database-sqlite", feature = "database-wasi"))]
+            Driver::Sqlite => {
+                if host.is_some() {
+                    return Err(crate::error::fail("SQLite doesn't support database host overrides"));
+                }
+                match source {
+                    #[cfg(feature = "database-wasi")]
+                    Source::Wasi(options) => Ok(Self::Wasi(options.clone())),
+                    #[cfg(feature = "database-wasi")]
+                    Source::Url(url)
+                        if url.starts_with("wasi-sqlite:")
+                            || url.starts_with("d1:")
+                            || !cfg!(feature = "database-sqlite") =>
+                    {
+                        let options: sqlx_wasi::WasiConnectOptions =
+                            url.parse().map_err(|error| crate::error::fail(format!("{error}")))?;
+                        Ok(Self::Wasi(options))
+                    }
+                    #[cfg(feature = "database-sqlite")]
+                    Source::Sqlite(options) => {
+                        let mut options = options.clone();
+                        if !options.in_memory
+                            && !options.filename.is_absolute()
+                            && options.filename != Path::new(":memory:")
+                        {
+                            options.filename = base_path.join(&options.filename);
+                        }
+                        Ok(Self::Sqlite(options))
+                    }
+                    #[cfg(feature = "database-sqlite")]
+                    Source::Url(url) => {
+                        let mut options = parse_sqlite_url(url)?;
+                        if !options.in_memory
+                            && !options.filename.is_absolute()
+                            && options.filename != Path::new(":memory:")
+                        {
+                            options.filename = base_path.join(&options.filename);
+                        }
+                        Ok(Self::Sqlite(options))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            #[cfg(not(all(
+                feature = "database-postgres",
+                feature = "database-mysql",
+                any(feature = "database-sqlite", feature = "database-wasi")
+            )))]
+            _ => Err(crate::error::fail("database connection uses a disabled driver")),
+        }
+    }
+
+    pub(crate) const fn driver(&self) -> Driver {
+        match self {
+            #[cfg(feature = "database-postgres")]
+            Self::Postgres(_) => Driver::Postgres,
+            #[cfg(feature = "database-mysql")]
+            Self::MySql { mariadb: true, .. } => Driver::MariaDb,
+            #[cfg(feature = "database-mysql")]
+            Self::MySql { mariadb: false, .. } => Driver::MySql,
+            #[cfg(feature = "database-sqlite")]
+            Self::Sqlite(_) => Driver::Sqlite,
+            #[cfg(feature = "database-wasi")]
+            Self::Wasi(_) => Driver::Sqlite,
+        }
+    }
+
+    /// Returns whether two sources target the same underlying driver engine (MySQL and MariaDB share one).
+    pub(crate) const fn same_backend(a: Driver, b: Driver) -> bool {
+        matches!(
+            (a, b),
+            (Driver::Postgres, Driver::Postgres)
+                | (Driver::Sqlite, Driver::Sqlite)
+                | (Driver::MySql | Driver::MariaDb, Driver::MySql | Driver::MariaDb)
+        )
+    }
+
+    /// The `host:port` or Unix socket path for error diagnostics (never includes credentials).
+    pub(crate) fn endpoint_display(&self) -> Option<String> {
+        match self {
+            #[cfg(feature = "database-postgres")]
+            Self::Postgres(options) => Some(match &options.socket {
+                Some(socket) => socket.display().to_string(),
+                None => format_host_port(&options.host, options.port),
+            }),
+            #[cfg(feature = "database-mysql")]
+            Self::MySql { options, .. } => Some(match &options.socket {
+                Some(socket) => socket.display().to_string(),
+                None => format_host_port(&options.host, options.port),
+            }),
+            #[cfg(feature = "database-sqlite")]
+            Self::Sqlite(_) => None,
+            #[cfg(feature = "database-wasi")]
+            Self::Wasi(_) => None,
+        }
+    }
+}
+
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Splits an address such as `replica-1:5432` or `[::1]:5432` into its host and port. An address
+/// without a port, including a bare IPv6 address, keeps the source's port.
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+pub(crate) fn host_and_port(address: &str) -> Result<(&str, Option<u16>)> {
+    let (host, port) = match address.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((host, "")) => (host, None),
+        Some((host, rest)) => (host, Some(rest.strip_prefix(':').unwrap_or(rest))),
+        None => match address.split_once(':') {
+            Some((host, port)) if !port.contains(':') => (host, Some(port)),
+            _ => (address, None),
+        },
+    };
+    let port = port
+        .map(|port| {
+            port.parse()
+                .map_err(|_| crate::error::fail(format!("the database host `{address}` has an invalid port")))
+        })
+        .transpose()?;
+
+    Ok((host, port))
+}
+
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+fn percent_decode(value: &str) -> String {
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+fn apply_host_override(
+    address: &str,
+    host: &mut String,
+    port: &mut u16,
+    socket: &mut Option<std::path::PathBuf>,
+) -> Result<()> {
+    let (new_host, new_port) = host_and_port(address)?;
+    *host = new_host.to_owned();
+    *socket = None;
+    if let Some(new_port) = new_port {
+        *port = new_port;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+fn parse_network_url(
+    raw: &str,
+    label: &str,
+    host: &mut String,
+    port: &mut u16,
+    username: &mut String,
+    password: &mut Option<String>,
+    database: &mut Option<String>,
+) -> Result<url::Url> {
+    let parsed =
+        url::Url::parse(raw).map_err(|error| crate::error::fail(format!("invalid {label} database URL: {error}")))?;
+    if let Some(raw_host) = parsed.host_str()
+        && !raw_host.is_empty()
+    {
+        *host = percent_decode(raw_host.trim_start_matches('[').trim_end_matches(']'));
+    }
+    if let Some(parsed_port) = parsed.port() {
+        *port = parsed_port;
+    }
+    if !parsed.username().is_empty() {
+        *username = percent_decode(parsed.username());
+    }
+    if let Some(parsed_password) = parsed.password() {
+        *password = Some(percent_decode(parsed_password));
+    }
+    let db = parsed.path().trim_start_matches('/');
+    if !db.is_empty() {
+        *database = Some(percent_decode(db));
+    }
+    Ok(parsed)
+}
+
+#[cfg(feature = "database-postgres")]
+pub(crate) fn parse_postgres_url(raw: &str) -> Result<PostgresOptions> {
+    let mut options = PostgresOptions::new();
+    let parsed = parse_network_url(
+        raw,
+        "PostgreSQL",
+        &mut options.host,
+        &mut options.port,
+        &mut options.username,
+        &mut options.password,
+        &mut options.database,
+    )?;
+
+    for (key, value) in parsed.query_pairs() {
+        match key.as_ref() {
+            "host" => {
+                if value.starts_with('/') {
+                    options.socket = Some(value.into_owned().into());
+                } else if !value.is_empty() {
+                    options.host = value.into_owned();
+                }
+            }
+            "port" => {
+                options.port = value
+                    .parse()
+                    .map_err(|_| crate::error::fail(format!("invalid PostgreSQL port `{value}`")))?;
+            }
+            "user" => options.username = value.into_owned(),
+            "password" => options.password = Some(value.into_owned()),
+            "dbname" => options.database = Some(value.into_owned()),
+            "sslmode" | "ssl-mode" => options.ssl_mode = value.parse::<SslMode>()?,
+            "sslrootcert" => options.ssl_root_cert = Some(value.into_owned().into()),
+            "sslcert" => options.ssl_client_cert = Some(value.into_owned().into()),
+            "sslkey" => options.ssl_client_key = Some(value.into_owned().into()),
+            "application_name" => options.application_name = Some(value.into_owned()),
+            "options" => options.options = Some(value.into_owned()),
+            "statement_cache_capacity" | "statement-cache-capacity" => {
+                options.statement_cache_capacity = value
+                    .parse()
+                    .map_err(|_| crate::error::fail(format!("invalid `statement_cache_capacity` value `{value}`")))?;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(options)
+}
+
+#[cfg(feature = "database-mysql")]
+pub(crate) fn parse_mysql_url(raw: &str) -> Result<MySqlOptions> {
+    let mut options = MySqlOptions::new();
+    let parsed = parse_network_url(
+        raw,
+        "MySQL",
+        &mut options.host,
+        &mut options.port,
+        &mut options.username,
+        &mut options.password,
+        &mut options.database,
+    )?;
+
+    for (key, value) in parsed.query_pairs() {
+        match key.as_ref() {
+            "socket" => options.socket = Some(value.into_owned().into()),
+            "ssl-mode" | "sslmode" => options.ssl_mode = value.parse::<SslMode>()?,
+            "ssl-ca" | "sslrootcert" => options.ssl_root_cert = Some(value.into_owned().into()),
+            "ssl-cert" | "sslcert" => options.ssl_client_cert = Some(value.into_owned().into()),
+            "ssl-key" | "sslkey" => options.ssl_client_key = Some(value.into_owned().into()),
+            "charset" => options.charset = value.into_owned(),
+            "statement_cache_capacity" | "statement-cache-capacity" => {
+                options.statement_cache_capacity = value
+                    .parse()
+                    .map_err(|_| crate::error::fail(format!("invalid `statement_cache_capacity` value `{value}`")))?;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(options)
+}
+
+#[cfg(feature = "database-sqlite")]
+pub(crate) fn parse_sqlite_url(raw: &str) -> Result<SqliteOptions> {
+    let rest = raw
+        .strip_prefix("sqlite:")
+        .ok_or_else(|| crate::error::fail("SQLite URL must start with `sqlite:`"))?;
+    let (path_part, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (rest, None),
+    };
+    let path_part = path_part.strip_prefix("//").unwrap_or(path_part);
+
+    let mut options = SqliteOptions::new();
+    if path_part.is_empty() || path_part == ":memory:" {
+        options.in_memory = true;
+        options.filename = PathBuf::from(":memory:");
+    } else {
+        let decoded = percent_encoding::percent_decode_str(path_part)
+            .decode_utf8_lossy()
+            .into_owned();
+        options.in_memory = false;
+        options.filename = PathBuf::from(decoded);
+    }
+
+    if let Some(query) = query {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            match key.as_ref() {
+                "mode" => match value.as_ref() {
+                    "ro" => {
+                        options.read_only = true;
+                        options.create_if_missing = false;
+                        options.in_memory = false;
+                    }
+                    "rw" => {
+                        options.read_only = false;
+                        options.create_if_missing = false;
+                    }
+                    "rwc" => {
+                        options.read_only = false;
+                        options.create_if_missing = true;
+                    }
+                    "memory" => {
+                        options.in_memory = true;
+                        options.filename = PathBuf::from(":memory:");
+                    }
+                    other => {
+                        return Err(crate::error::fail(format!("unknown value {other:?} for SQLite `mode`")));
+                    }
+                },
+                "cache" => match value.as_ref() {
+                    "shared" => options.shared_cache = true,
+                    "private" => options.shared_cache = false,
+                    other => {
+                        return Err(crate::error::fail(format!(
+                            "unknown value {other:?} for SQLite `cache`"
+                        )));
+                    }
+                },
+                "journal_mode" => options.journal_mode = Some(value.parse()?),
+                "synchronous" => options.synchronous = Some(value.parse()?),
+                "busy_timeout" => {
+                    let millis: u64 = value
+                        .parse()
+                        .map_err(|_| crate::error::fail(format!("unknown value {value:?} for `busy_timeout`")))?;
+                    options.busy_timeout = Duration::from_millis(millis).into();
+                }
+                "foreign_keys" => {
+                    options.foreign_keys = match value.to_ascii_lowercase().as_str() {
+                        "1" | "true" | "on" | "yes" => true,
+                        "0" | "false" | "off" | "no" => false,
+                        _ => {
+                            return Err(crate::error::fail(format!(
+                                "unknown value {value:?} for `foreign_keys`"
+                            )));
+                        }
+                    };
+                }
+                "statement_cache_capacity" => {
+                    options.statement_cache_capacity = value.parse().map_err(|_| {
+                        crate::error::fail(format!("unknown value {value:?} for `statement_cache_capacity`"))
+                    })?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(options)
+}

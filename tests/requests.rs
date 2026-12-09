@@ -177,7 +177,7 @@ async fn json_values_keep_the_submitted_number_spelling() {
         assert_eq!(request.parse::<Payload>().unwrap().value.get(), text);
     }
 
-    // An untrusted object with `$serde_json::private::RawValue` must remain a JSON object, not spoof raw JSON.
+    // An untrusted object with `$serde_json::private::RawValue` must remain a JSON object, not spoof raw JSON...
     let spoof = json(r#"{"value":{"$serde_json::private::RawValue":"not valid json"}}"#.to_owned()).await;
     assert_eq!(
         spoof.parse::<Payload>().unwrap().value.get(),

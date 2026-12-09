@@ -1,4 +1,3 @@
-use crate::session::SessionInternals as _;
 use std::fmt;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,12 +9,13 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use super::{Ability, Authenticatable, ErasedGuard, Provider, Registry, ResolveProvider, SESSION_KEY};
+use crate::context::Internals;
 use crate::cookie::{Cookie, EncryptCookies, QueuedCookies, Removal};
 use crate::crypt::{Encrypter, hmac};
 use crate::error::{Error, Result};
 use crate::hash::{self, MAX_PASSWORD_BYTES, Password, PasswordHash};
 use crate::http::Request;
-use crate::session::Session;
+use crate::session::{Session, SessionInternals as _};
 use crate::str::try_random;
 use crate::type_map::TypeMap;
 use crate::validation::InvalidInput;
@@ -32,7 +32,6 @@ const COOKIE: &str = "remember_web";
 /// The session guard's settings for user type `U`: how to resolve its user provider and, when `U`
 /// derives `MustVerifyEmail`, how to tell whether a user has verified their email.
 pub struct Definition<U: Authenticatable> {
-    #[doc(hidden)]
     pub provider: ResolveProvider<U>,
     #[cfg_attr(
         not(feature = "database"),
@@ -42,8 +41,8 @@ pub struct Definition<U: Authenticatable> {
     pub(super) verified: Option<fn(&dyn std::any::Any) -> bool>,
 }
 
-impl<U: Authenticatable> std::fmt::Debug for Definition<U> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<U: Authenticatable> fmt::Debug for Definition<U> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Definition").finish_non_exhaustive()
     }
 }
@@ -92,8 +91,8 @@ impl<U: Authenticatable> ErasedGuard for Definition<U> {
 #[derive(Clone)]
 pub struct RequestUser<U>(pub(crate) U);
 
-impl<U> std::fmt::Debug for RequestUser<U> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<U> fmt::Debug for RequestUser<U> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("RequestUser").finish_non_exhaustive()
     }
 }
@@ -126,6 +125,11 @@ impl<U: Authenticatable> RequestUser<U> {
 pub struct AuthCache(Arc<Mutex<TypeMap>>);
 
 impl AuthCache {
+    /// The request's cache, from its extensions or else the active context.
+    pub(crate) fn of(extensions: &http::Extensions) -> Option<Self> {
+        crate::context::from_request_or_context(extensions, |context| Self::clone(&context.local::<Self>()))
+    }
+
     fn lock(&self) -> MutexGuard<'_, TypeMap> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -305,12 +309,9 @@ impl<U: Authenticatable, S: Send + Sync> FromRequestParts<S> for Authenticated<U
 impl<U: Authenticatable> Auth<U> {
     /// Returns the request's `Auth`. The first extractor, middleware, or [`Request::user`] call
     /// that needs it creates it.
-    #[doc(hidden)]
-    pub async fn of(parts: &Parts) -> Result<Self> {
-        let context_cache =
-            crate::context::Context::current().map(|context| crate::context::Internals::local::<AuthCache>(&context));
-        let cache = parts.extensions.get::<AuthCache>().or(context_cache.as_deref());
-        if let Some(auth) = cache.and_then(|cache| cache.lock().get::<Self>().cloned()) {
+    pub(crate) async fn of(parts: &Parts) -> Result<Self> {
+        let cache = AuthCache::of(&parts.extensions);
+        if let Some(auth) = cache.as_ref().and_then(|cache| cache.lock().get::<Self>().cloned()) {
             return Ok(auth);
         }
 
@@ -337,7 +338,7 @@ impl<U: Authenticatable> Auth<U> {
         let registry = services.resolve::<Registry>().await?;
         let preset = extensions.get::<RequestUser<U>>().map(|user| user.0.clone());
 
-        // A request guard's user goes without the session guard on routes without both...
+        // A request guard's user needs neither the session guard nor a session...
         let session = match (registry.find::<U>(), extensions.get::<Session>()) {
             (Some(definition), Some(session)) => Some(Stateful {
                 encrypter: crate::crypt::of_request(extensions)?,
@@ -802,7 +803,7 @@ impl<'a, U: Authenticatable> IntoFuture for PendingLogin<'a, U> {
 pub struct PendingAttempt<'a, U: Authenticatable> {
     auth: &'a Auth<U>,
     login: &'a str,
-    password: &'a crate::hash::Password,
+    password: &'a Password,
     remember: bool,
 }
 

@@ -101,23 +101,6 @@ impl Ticks {
         })
     }
 
-    #[doc(hidden)]
-    pub fn validate(&self) -> Result<(), String> {
-        for (index, tick) in self.ticks.iter().enumerate() {
-            tick.validate()
-                .map_err(|error| format!("tick `{}`: {error}", tick.label()))?;
-
-            if let Some(name) = &tick.name
-                && self.ticks[..index]
-                    .iter()
-                    .any(|other| other.name.as_ref() == Some(name))
-            {
-                return Err(format!("two ticks are named `{name}`: give each a name of its own"));
-            }
-        }
-        Ok(())
-    }
-
     fn named(&self, name: &str) -> Option<&Tick> {
         self.ticks.iter().find(|tick| tick.name.as_deref() == Some(name))
     }
@@ -291,6 +274,22 @@ fn registered(app: &App) -> Arc<Ticks> {
     app.services
         .built::<Ticks>()
         .expect("the application registers its ticks")
+}
+
+pub fn validate(ticks: &Ticks) -> Result<(), String> {
+    for (index, tick) in ticks.ticks.iter().enumerate() {
+        tick.validate()
+            .map_err(|error| format!("tick `{}`: {error}", tick.label()))?;
+
+        if let Some(name) = &tick.name
+            && ticks.ticks[..index]
+                .iter()
+                .any(|other| other.name.as_ref() == Some(name))
+        {
+            return Err(format!("two ticks are named `{name}`: give each a name of its own"));
+        }
+    }
+    Ok(())
 }
 
 pub fn check_dependencies(app: &App) -> Result<(), String> {

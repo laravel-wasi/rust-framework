@@ -4,6 +4,7 @@ use super::pattern::{encode_text, needs_encoding};
 use super::signed::InvalidSignature;
 use super::{CurrentRoute, Group, RouteHandler, RouteModel, signed};
 use crate::config::config_of;
+use crate::error::ErrorInternals as _;
 use crate::error::Result;
 use crate::http::Request;
 use crate::str::Str;

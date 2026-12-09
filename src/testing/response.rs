@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use super::find_error;
 use super::json::{
-    AssertableJson, Match, descend, difference, entries, fail, find_fragment, pretty, rejection, sorted,
+    AssertableJson, Match, descend, difference, fail, find_fragment, item_count, lookup, pretty, rejection, sorted,
     structure_difference, subject, to_json,
 };
 use crate::error::Error;
@@ -621,11 +621,8 @@ impl TestResponse {
             .filter(|part| !part.is_empty() && !matches!(part.split('=').next(), Some("expires" | "signature")))
             .collect();
         let mut unsigned = location.clone();
-        unsigned.set_query(
-            Some(unsigned_query.join("&"))
-                .filter(|query| !query.is_empty())
-                .as_deref(),
-        );
+        let query = (!unsigned_query.is_empty()).then(|| unsigned_query.join("&"));
+        unsigned.set_query(query.as_deref());
 
         assert!(
             expected_url.as_ref() == Some(&unsigned),
@@ -660,7 +657,7 @@ impl TestResponse {
         assert!(
             actual == Some(expected),
             "expected the `{name}` header to be `{expected}`, but it's {}\n\n{}",
-            actual.map_or_else(|| "missing".to_owned(), |actual| format!("`{actual}`")),
+            quoted(actual),
             self.summary()
         );
         self
@@ -706,7 +703,7 @@ impl TestResponse {
         assert!(
             actual.is_some_and(|actual| actual.contains(text)),
             "expected the `{name}` header to contain `{text}`, but it's {}\n\n{}",
-            actual.map_or_else(|| "missing".to_owned(), |actual| format!("`{actual}`")),
+            quoted(actual),
             self.summary()
         );
         self
@@ -941,7 +938,7 @@ impl TestResponse {
     pub fn assert_json_count_at(&self, path: &str, count: usize) -> &Self {
         let actual = self.json();
         let value = descend(&actual, path);
-        let length = value.and_then(entries).map(|entries| entries.len());
+        let length = value.and_then(item_count);
         if length == Some(count) {
             return self;
         }
@@ -1333,6 +1330,14 @@ impl TestResponse {
         crate::head::AssertableHead::from_markup(&self.text())
     }
 
+    /// A value of the view's own data by dot-notation key, such as `ticket.subject` or
+    /// `tickets.0.id`.
+    ///
+    /// Returns `None` when the response isn't a view, or the view didn't receive the value.
+    pub fn view_data(&self, name: &str) -> Option<&Value> {
+        lookup(name, |first| self.view.as_ref()?.data.get(first))
+    }
+
     /// Assert that the response is the view with this name.
     ///
     /// # Panics
@@ -1527,8 +1532,7 @@ impl TestResponse {
     pub fn assert_invalid_messages(&self, expected: &[(&str, &str)]) -> &Self {
         let errors = self.validation_errors();
         for (field, text) in expected {
-            let messages = errors.get(*field).map(Value::as_array);
-            let found = messages.flatten().is_some_and(|messages| {
+            let found = errors.get(*field).and_then(Value::as_array).is_some_and(|messages| {
                 messages
                     .iter()
                     .filter_map(Value::as_str)
@@ -1598,9 +1602,7 @@ impl TestResponse {
     /// The values include those the request flashed for the next request. Returns `None` when
     /// the key is missing or the route has no session.
     pub fn session(&self, key: &str) -> Option<&Value> {
-        let (first, rest) = key.split_once('.').unwrap_or((key, ""));
-
-        descend(self.session.as_ref()?.get(first)?, rest)
+        lookup(key, |first| self.session.as_ref()?.get(first))
     }
 
     /// Assert a session value by dot-notation key, as the request left the session.
@@ -1624,13 +1626,12 @@ impl TestResponse {
     #[track_caller]
     pub fn assert_session_missing(&self, key: &str) -> &Self {
         self.expect_session();
-        let actual = self.session(key).filter(|value| !value.is_null());
-        assert!(
-            actual.is_none(),
-            "expected the session to have no `{key}`, but it's {}\n\n{}",
-            actual.map_or_else(String::new, ToString::to_string),
-            self.summary()
-        );
+        if let Some(actual) = self.session(key).filter(|value| !value.is_null()) {
+            panic!(
+                "expected the session to have no `{key}`, but it's {actual}\n\n{}",
+                self.summary()
+            );
+        }
         self
     }
 
@@ -1797,16 +1798,6 @@ impl TestResponse {
             "the route has no session: only routes in the `web` group start one\n\n{}",
             self.summary()
         );
-    }
-
-    /// A value of the view's own data by dot-notation key, such as `ticket.subject` or
-    /// `tickets.0.id`.
-    ///
-    /// Returns `None` when the response isn't a view, or the view didn't receive the value.
-    pub fn view_data(&self, name: &str) -> Option<&Value> {
-        let (first, rest) = name.split_once('.').unwrap_or((name, ""));
-
-        descend(self.view.as_ref()?.data.get(first)?, rest)
     }
 
     /// The error the application handled while responding, if any.
@@ -2088,6 +2079,11 @@ impl Drop for TestResponse {
 /// A value for a failure message, which names a missing value.
 fn shown(value: Option<&Value>) -> String {
     value.map_or_else(|| "missing".to_owned(), ToString::to_string)
+}
+
+/// A header value for a failure message, which names a missing header.
+fn quoted(value: Option<&str>) -> String {
+    value.map_or_else(|| "missing".to_owned(), |value| format!("`{value}`"))
 }
 
 fn has_errors(forms: &Value) -> bool {

@@ -15,10 +15,11 @@ pub(super) fn simple(status: StatusCode, message: &str) -> String {
     let reason = crate::error::reason(status);
 
     format!(
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{code} {reason}</title><style>body{{margin:0}}{STYLE}</style></head><body><div class="laravel-error"><div class="center"><strong>{code}</strong><span>{shown}</span></div></div></body></html>"#,
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{code} {reason}</title><style{nonce}>body{{margin:0}}{STYLE}</style></head><body><div class="laravel-error"><div class="center"><strong>{code}</strong><span>{shown}</span></div></div></body></html>"#,
         code = status.as_u16(),
         reason = escape(reason),
         shown = escape(message),
+        nonce = nonce_attribute(),
     )
 }
 
@@ -42,7 +43,16 @@ pub(super) fn debug(error: &Error, status: StatusCode, request: &Request) -> Str
         url = escape(&request.full_url()),
         diagnostics = diagnostics(error, &crate::config().app.base_path),
         context = request_context(request),
+        nonce = nonce_attribute(),
     )
+}
+
+/// The request's Content Security Policy nonce as an attribute for the page's inline tags, so a
+/// strict policy doesn't block them.
+fn nonce_attribute() -> String {
+    crate::view::current_csp_nonce()
+        .map(|nonce| format!(r#" nonce="{}""#, escape(&nonce)))
+        .unwrap_or_default()
 }
 
 fn diagnostics(error: &Error, base_path: &Path) -> String {
@@ -132,7 +142,7 @@ fn application_frame(error: &Error, base_path: &Path) -> Option<(PathBuf, u32, S
     let framework: Vec<PathBuf> = ["src", "crates"]
         .iter()
         .filter_map(|directory| {
-            // This crate is `crates/http` of the framework's repository.
+            // This crate is `crates/http` of the framework's repository...
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../..")
                 .join(directory)

@@ -16,6 +16,7 @@ use tracing::Instrument;
 
 use self::control::{Next, Signals};
 use super::QueueManager;
+use super::driver::stopped;
 use super::events::JobOutcome;
 use super::worker::{Processed, Worker};
 use crate::console::markup::clean;
@@ -96,7 +97,7 @@ impl Work {
             if running.len() >= usize::from(self.concurrency) {
                 tokio::select! {
                     biased;
-                    Ok(()) = stop.changed() => {}
+                    () = stopped(&mut stop) => {}
                     Some(finished) = running.next() => lost = lost.or(write(finished, console)),
                 }
                 continue;
@@ -112,11 +113,7 @@ impl Work {
             let reserved = if unpaused.is_empty() {
                 Ok(None)
             } else {
-                tokio::select! {
-                    biased;
-                    Ok(()) = stop.changed() => continue,
-                    reserved = worker.reserve(&unpaused).instrument(untraced()) => reserved,
-                }
+                worker.reserve(&unpaused, &mut stop).instrument(untraced()).await
             };
             let wait = match reserved {
                 Ok(Some(job)) => {
@@ -126,7 +123,7 @@ impl Work {
                     running.push(crate::task::spawn(async move { worker.process(job).await }));
                     continue;
                 }
-                Ok(None) if self.stop_when_empty && running.is_empty() => break,
+                Ok(None) if *stop.borrow() || (self.stop_when_empty && running.is_empty()) => break,
                 Ok(None) => {
                     error_wait = None;
                     (!self.stop_when_empty).then_some(sleep)
@@ -150,9 +147,12 @@ impl Work {
                 }
             };
 
+            if *stop.borrow() {
+                break;
+            }
             tokio::select! {
                 biased;
-                Ok(()) = stop.changed() => {}
+                () = stopped(&mut stop) => {}
                 Some(finished) = running.next(), if !running.is_empty() => lost = lost.or(write(finished, console)),
                 () = crate::rt::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
             }
@@ -227,7 +227,7 @@ fn write(
 
 /// One line per attempt: the job's name, how it ended, and how long it ran, with the error below.
 fn report(processed: &Processed, console: &mut Console) {
-    // Failures are reported to the logs, so `--quiet` hides every job line.
+    // Failures are reported to the logs, so `--quiet` hides every job line...
     if console.is_quiet() {
         return;
     }

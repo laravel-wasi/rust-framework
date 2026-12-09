@@ -193,10 +193,7 @@ jobs:
       # The schema dump tests run each database's command-line client, and
       # pg_dump must be at least as new as the PostgreSQL 18 server.
       - name: Install database clients
-        run: |
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-mark hold mysql-server mysql-server-core 2>/dev/null || true
-          sudo apt-get install -y --no-upgrade postgresql-client-18 sqlite3 mysql-client
+        run: sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y && sudo apt-get install -y --no-upgrade postgresql-client-18 sqlite3 mysql-client
 
       - uses: Swatinem/rust-cache@v2
         with:

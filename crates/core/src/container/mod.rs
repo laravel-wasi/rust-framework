@@ -28,6 +28,7 @@ use axum_core::extract::FromRequestParts;
 use http::request::Parts;
 
 use crate::context::{Context, Internals};
+use crate::error::ErrorInternals as _;
 use crate::error::{Error, Result};
 
 /// Registers a singleton service: an async function as the factory of the service it returns, or

@@ -139,46 +139,34 @@ pub async fn find<T: RouteModel>(parts: &Parts, name: &str) -> Result<T> {
 /// them. `model` names the type to find, for error messages. This function isn't generic, so it
 /// compiles once for every model.
 fn located(parts: &Parts, name: &str, model: &str) -> Result<(__Parameter, Vec<__Parameter>)> {
-    let from_context = if parts.extensions.get::<CurrentRoute>().is_none() {
-        use crate::context::Internals as _;
-        crate::context::Context::with_current(|ctx| ctx.request()?.current_route().cloned()).flatten()
-    } else {
-        None
-    };
-    let route = parts
-        .extensions
-        .get::<CurrentRoute>()
-        .or_else(|| {
-            from_context
-                .as_deref()
-                .and_then(|any| any.downcast_ref::<CurrentRoute>())
-        })
-        .ok_or_else(|| crate::error::fail(format!("can't find a `{model}`: no route has matched")))?;
-    let mut params: Vec<__Parameter> = route
-        .params()
-        .iter()
-        .map(|(name, value)| __Parameter {
-            name: name.clone(),
-            value: value.clone(),
-            field: route.field(name).map(str::to_owned),
-        })
-        .collect();
-    let Some(index) = params.iter().position(|param| param.name == name) else {
-        return Err(crate::error::fail(format!(
-            "can't find a `{model}`: the route has no `{name}` parameter; to find it by another parameter, \
+    CurrentRoute::with_from_parts(parts, |route| {
+        let mut params: Vec<__Parameter> = route
+            .params()
+            .iter()
+            .map(|(name, value)| __Parameter {
+                name: name.clone(),
+                value: value.clone(),
+                field: route.field(name).map(str::to_owned),
+            })
+            .collect();
+        let Some(index) = params.iter().position(|param| param.name == name) else {
+            return Err(crate::error::fail(format!(
+                "can't find a `{model}`: the route has no `{name}` parameter; to find it by another parameter, \
                  call `request.model(\"...\")`"
-        )));
-    };
-    let param = params.remove(index);
-    params.truncate(index);
-    if !route.scopes_binding(&param) {
-        params.clear();
-    } else if let Some(unscoped) = params.iter().rposition(|parent| !route.scopes_binding(parent)) {
-        // Stop the ancestor chain at the nearest parent that binds independently...
-        params.drain(..unscoped);
-    }
+            )));
+        };
+        let param = params.remove(index);
+        params.truncate(index);
+        if !route.scopes_binding(&param) {
+            params.clear();
+        } else if let Some(unscoped) = params.iter().rposition(|parent| !route.scopes_binding(parent)) {
+            // Stop the ancestor chain at the nearest parent that binds independently...
+            params.drain(..unscoped);
+        }
 
-    Ok((param, params))
+        Ok((param, params))
+    })
+    .ok_or_else(|| crate::error::fail(format!("can't find a `{model}`: no route has matched")))?
 }
 
 /// The `T` that `param` names, among the records owned by `parents`, which are the parameters

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use super::expr::{
     Aggregate, Arithmetic, Case, ColumnName, ColumnRef, Condition, ConditionKind, Escape, Expr, ExprKind, Function,
-    JsonKey, JsonPath, List, Operator, Order, Raw, RawPart, Search, SearchMode, Source, SourceKind, Target, Values,
-    union_alias,
+    JsonKey, JsonPath, List, Operator, Order, Raw, RawPart, Search, SearchMode, Selection, Source, SourceKind, Target,
+    Values, union_alias,
 };
 use super::{Direction, JoinKind, Lock, Select, Strength, Wait};
 use crate::Result;
@@ -57,6 +57,7 @@ pub(crate) enum Statement<'a> {
     Update {
         query: &'a Select,
         values: &'a Values,
+        returning: bool,
     },
     Delete(&'a Select),
     /// On SQLite this deletes the rows. Resetting the table's sequence is a separate statement.
@@ -69,8 +70,9 @@ pub(crate) enum Returning<'a> {
     Nothing,
     /// The integer key column. MySQL and MariaDB report it as the last insert ID instead.
     Id(&'a str),
-    /// Every column of the inserted row, on a driver that [returns inserted rows](Driver::returns_inserted_rows).
-    Row,
+    /// The inserted row, on a driver that [returns inserted rows](Driver::returns_inserted_rows): the
+    /// columns that the query selects by name, or every column when it selects anything else.
+    Row(&'a [Selection]),
 }
 
 /// `insert`, `insert_or_ignore`, and `upsert` are three states of one insert.
@@ -103,7 +105,11 @@ pub(crate) fn compile(driver: Driver, statement: Statement<'_>) -> Result<Sql> {
             returning,
         } => compiler.insert(table, rows, conflict, returning)?,
         Statement::InsertSelect { table, columns, source } => compiler.insert_select(table, columns, source)?,
-        Statement::Update { query, values } => compiler.update(query, values)?,
+        Statement::Update {
+            query,
+            values,
+            returning,
+        } => compiler.update(query, values, returning)?,
         Statement::Delete(query) => compiler.delete(query)?,
         Statement::Truncate(table) => compiler.truncate(table)?,
     }
@@ -472,9 +478,9 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// A null-safe comparison. MySQL has only the null-safe equality `<=>`, so it negates that...
+    /// A null-safe comparison. MySQL has only the null-safe equality `<=>`, so it negates that.
     fn distinct(&mut self, left: &Expr, right: &Expr, negated: bool) -> Result<()> {
-        if matches!(&right.0, ExprKind::Value(value) if value.is_null()) || matches!(right.0, ExprKind::Null) {
+        if right.is_null_value() {
             return self.is_null(left, !negated);
         }
         let mysql = matches!(self.driver, Driver::MySql | Driver::MariaDb);
@@ -543,7 +549,7 @@ impl Compiler<'_> {
             }
             Driver::MySql | Driver::MariaDb => {
                 self.expr(expr)?;
-                // A JSON path reads as binary text, which would compare case.
+                // A JSON path reads as binary text, which would compare case-sensitively...
                 if case == Case::Insensitive && matches!(expr.0, ExprKind::Json(_)) {
                     self.sql.push_str(" collate utf8mb4_unicode_ci");
                 }
@@ -648,8 +654,8 @@ impl Compiler<'_> {
                 self.arithmetic_operand(right, *arithmetic, true)?;
             }
             ExprKind::Function(function, expr) => self.function(*function, expr)?,
-            // PostgreSQL and MySQL average integers and decimals as decimals, and SQLite as floats, so
-            // every driver averages as a float, which decodes into `f64` on each of them.
+            // PostgreSQL and MySQL average integers and decimals as decimals, and SQLite as floats, so...
+            // every driver averages as a float, which decodes into `f64` on each of them...
             ExprKind::Aggregate(Aggregate::Avg, expr) => {
                 self.sql.push_str("cast(avg(");
                 self.expr(expr)?;
@@ -758,30 +764,16 @@ impl Compiler<'_> {
             Driver::Postgres => match function {
                 Function::Date | Function::Time => {
                     self.cast_operand(expr)?;
-                    self.sql.push_str(if matches!(function, Function::Date) {
-                        "::date"
-                    } else {
-                        "::time"
-                    });
+                    let _ = write!(self.sql, "::{}", function.name());
                 }
                 Function::Year | Function::Month | Function::Day => {
-                    self.sql.push_str(match function {
-                        Function::Year => "extract(year from ",
-                        Function::Month => "extract(month from ",
-                        _ => "extract(day from ",
-                    });
+                    let _ = write!(self.sql, "extract({} from ", function.name());
                     self.expr(expr)?;
                     self.sql.push_str(")::integer");
                 }
             },
             Driver::MySql | Driver::MariaDb => {
-                self.sql.push_str(match function {
-                    Function::Date => "date(",
-                    Function::Time => "time(",
-                    Function::Year => "year(",
-                    Function::Month => "month(",
-                    Function::Day => "day(",
-                });
+                let _ = write!(self.sql, "{}(", function.name());
                 self.expr(expr)?;
                 self.sql.push(')');
             }
@@ -904,8 +896,8 @@ impl Compiler<'_> {
     }
 
     fn json_contains(&mut self, expr: &Expr, value: &Value<'static>, group: Group) -> Result<()> {
-        // A missing path makes containment NULL, which `not` keeps NULL. `coalesce` makes it
-        // false, so the negation matches those rows, as it does on SQLite.
+        // A missing path makes containment NULL, which `not` keeps NULL. `coalesce` makes it...
+        // false, so the negation matches those rows, as it does on SQLite...
         match self.driver {
             Driver::Postgres => {
                 let json = value.to_encoded_json()?;
@@ -929,7 +921,7 @@ impl Compiler<'_> {
                 self.bind(Value::Text(Some(json.into())));
                 self.sql.push_str("), 0)");
             }
-            // SQLite has no containment operator, so an array needs each of its elements.
+            // SQLite has no containment operator, so an array needs each of its elements...
             Driver::Sqlite => {
                 let elements = match value.to_json_value()? {
                     serde_json::Value::Array(elements) => elements,
@@ -942,7 +934,7 @@ impl Compiler<'_> {
                     .ok_or_else(|| {
                         crate::error::fail("`json_contains` on SQLite checks only scalars and arrays of scalars")
                     })?;
-                // Every array contains an empty list, and nothing else does.
+                // Every array contains an empty list, and nothing else does...
                 if elements.is_empty() {
                     self.sql.push_str("json_type(");
                     self.json_document_and_path(expr)?;
@@ -1139,8 +1131,13 @@ impl Compiler<'_> {
         for (target, value) in &values.0 {
             let name = match target {
                 Target::Column(column) => assigned_name(column)?,
-                Target::Json(path) if json_columns.contains(&assigned_name(&path.column)?) => continue,
-                Target::Json(path) => assigned_name(&path.column)?,
+                Target::Json(path) => {
+                    let name = assigned_name(&path.column)?;
+                    if json_columns.contains(&name) {
+                        continue;
+                    }
+                    name
+                }
             };
             self.separator(assigned, ", ");
             assigned += 1;
@@ -1337,11 +1334,28 @@ impl Compiler<'_> {
                 self.sql.push_str(" returning ");
                 self.identifier(column);
             }
-            Returning::Row if self.driver.returns_inserted_rows() => self.sql.push_str(" returning *"),
-            Returning::Row => return Err(crate::error::fail("MySQL can't return an inserted row")),
+            Returning::Row(columns) if self.driver.returns_inserted_rows() => {
+                self.returning_columns(columns);
+            }
+            Returning::Row(_) => return Err(crate::error::fail("MySQL can't return an inserted row")),
         }
 
         Ok(())
+    }
+
+    fn returning_columns(&mut self, columns: &[Selection]) {
+        self.sql.push_str(" returning ");
+        // By name when it can, so the statement returns the same columns after a migration...
+        // adds one, which a prepared statement on PostgreSQL requires...
+        match returned_names(columns) {
+            Some(names) => {
+                for (index, name) in names.into_iter().enumerate() {
+                    self.separator(index, ", ");
+                    self.identifier(name);
+                }
+            }
+            None => self.sql.push('*'),
+        }
     }
 
     fn insert_select(&mut self, table: &Source, columns: &[Expr], source: &Select) -> Result<()> {
@@ -1367,7 +1381,7 @@ impl Compiler<'_> {
         self.select(source)
     }
 
-    fn update(&mut self, query: &Select, values: &Values) -> Result<()> {
+    fn update(&mut self, query: &Select, values: &Values, returning: bool) -> Result<()> {
         single_table("update", query)?;
         if values.0.is_empty() {
             return Err(crate::error::fail("`update` needs at least one column"));
@@ -1376,7 +1390,18 @@ impl Compiler<'_> {
         self.table("update", &query.from, true)?;
         self.sql.push_str(" set ");
         self.assignments(values)?;
-        self.filter(" where ", &query.filter)
+        self.filter(" where ", &query.filter)?;
+        if returning {
+            if !matches!(self.driver, Driver::Postgres | Driver::Sqlite) {
+                return Err(crate::error::fail(format!(
+                    "{} can't return an updated row",
+                    self.driver
+                )));
+            }
+            self.returning_columns(&query.columns);
+        }
+
+        Ok(())
     }
 
     fn delete(&mut self, query: &Select) -> Result<()> {
@@ -1589,16 +1614,7 @@ fn search_mode_error(mode: &str, driver: &str) -> crate::Error {
 /// Updates and deletes change one table's filtered rows, so they reject every clause that would
 /// choose other rows.
 fn single_table(statement: &str, query: &Select) -> Result<()> {
-    let clause = [
-        (!query.joins.is_empty(), "a join"),
-        (!query.having.is_empty(), "`having`"),
-        (!query.order_by.is_empty(), "`order_by`"),
-        (query.limit.is_some(), "`limit`"),
-        (query.offset.is_some(), "`offset`"),
-    ]
-    .into_iter()
-    .find_map(|(used, clause)| used.then_some(clause));
-    match clause {
+    match choosing_clause(query, false) {
         None => Ok(()),
         Some(clause) => Err(crate::error::fail(format!(
             "`{statement}` can't use {clause}; filter with a subquery instead"
@@ -1608,8 +1624,19 @@ fn single_table(statement: &str, query: &Select) -> Result<()> {
 
 /// `truncate` deletes every row of a table, so it rejects every clause that would choose rows.
 pub(super) fn whole_table(query: &Select) -> Result<()> {
-    let clause = [
-        (!query.filter.is_empty(), "a filter"),
+    match choosing_clause(query, true) {
+        None => Ok(()),
+        Some(clause) => Err(crate::error::fail(format!(
+            "`truncate` deletes every row, so it can't use {clause}; use `delete` for the rows a query matches"
+        ))),
+    }
+}
+
+/// The first clause of `query` that chooses which rows a write changes, counting its filter only
+/// when `filter` is set.
+fn choosing_clause(query: &Select, filter: bool) -> Option<&'static str> {
+    [
+        (filter && !query.filter.is_empty(), "a filter"),
         (!query.joins.is_empty(), "a join"),
         (!query.having.is_empty(), "`having`"),
         (!query.order_by.is_empty(), "`order_by`"),
@@ -1617,13 +1644,7 @@ pub(super) fn whole_table(query: &Select) -> Result<()> {
         (query.offset.is_some(), "`offset`"),
     ]
     .into_iter()
-    .find_map(|(used, clause)| used.then_some(clause));
-    match clause {
-        None => Ok(()),
-        Some(clause) => Err(crate::error::fail(format!(
-            "`truncate` deletes every row, so it can't use {clause}; use `delete` for the rows a query matches"
-        ))),
-    }
+    .find_map(|(used, clause)| used.then_some(clause))
 }
 
 fn different_columns(index: usize) -> crate::Error {
@@ -1645,4 +1666,25 @@ fn vector_text(embedding: &[f32]) -> String {
     }
     text.push(']');
     text
+}
+
+/// The names of `columns` for an insert's `returning` clause, when each is a named column of the
+/// table, or `None` when the query selects every column or anything else.
+fn returned_names(columns: &[Selection]) -> Option<Vec<&str>> {
+    if columns.is_empty() {
+        return None;
+    }
+    columns
+        .iter()
+        .map(|column| match (&column.expr.0, &column.alias) {
+            (
+                ExprKind::Column(ColumnRef {
+                    name: ColumnName::Named(name),
+                    ..
+                }),
+                None,
+            ) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
 }

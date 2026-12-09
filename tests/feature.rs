@@ -600,25 +600,14 @@ async fn loading_fills_the_memo_so_later_checks_skip_the_store() -> laravel::Res
 #[tokio::test]
 async fn loading_respects_fakes_before_hooks_and_duplicate_scopes() -> laravel::Result<()> {
     let store = SharedStore::default();
-    let registered = store.clone();
-    let app = configure()
-        .with_env("FEATURE_STORE", "shared")
-        .with_services(move |app| {
-            app.features().extend("shared", move |_app| {
-                let store = registered.clone();
-                async move { Ok(store) }
-            });
-        })
-        .create();
+    let app = app_with_shared_store(&store, "shared");
     let members = [Member { id: 1 }, Member { id: 1 }, Member { id: 2 }];
 
-    // Duplicate scopes resolve once each, whether unstored or already stored...
     app.scope(async || feature::load(new_api, &members).await).await?;
     assert_eq!(resolutions(&app).await, 2, "duplicate scopes resolve once");
     app.scope(async || feature::load(new_api, &members).await).await?;
     assert_eq!(resolutions(&app).await, 2, "stored duplicate scopes don't re-resolve");
 
-    // `before` hooks that decide the value skip the store...
     app.scope(async || {
         laravel::context::add("checkout-paused", true);
         feature::load(new_checkout, &members).await
@@ -627,7 +616,6 @@ async fn loading_respects_fakes_before_hooks_and_duplicate_scopes() -> laravel::
     assert_eq!(store.value("new_checkout", 1), None, "before hook skipped the store");
     assert_eq!(store.value("new_checkout", 2), None, "before hook skipped the store");
 
-    // Fakes skip both the store and the feature's resolver...
     let fresh = [Member { id: 10 }, Member { id: 11 }];
     app.scope(async || {
         feature::fake(purchase_button, Some(ButtonColor::TartOrange));
@@ -729,7 +717,7 @@ async fn require_feature_answers_400_unless_every_feature_is_active() {
         .header("accept", "application/json")
         .await
         .assert_status(400)
-        .assert_json(serde_json::json!({ "message": "The `welcome_tour` feature isn't active." }));
+        .assert_json(json!({ "message": "The `welcome_tour` feature isn't active." }));
 
     app.scope(async || feature::deactivate(maintenance_banner).await)
         .await
@@ -739,7 +727,7 @@ async fn require_feature_answers_400_unless_every_feature_is_active() {
         .header("accept", "application/json")
         .await
         .assert_status(400)
-        .assert_json(serde_json::json!({ "message": "The `maintenance_banner` feature isn't active." }));
+        .assert_json(json!({ "message": "The `maintenance_banner` feature isn't active." }));
 }
 
 #[tokio::test]
@@ -1323,22 +1311,26 @@ impl FeatureStore for SharedStore {
     }
 }
 
-#[tokio::test]
-async fn custom_store_drivers_receive_the_reads_and_writes() -> laravel::Result<()> {
-    let store = SharedStore::default();
-    store
-        .rows()
-        .insert(("new_api".to_owned(), ScopeKey::new("members", 3)), "true".to_owned());
+fn app_with_shared_store(store: &SharedStore, env_name: &str) -> Application {
     let registered = store.clone();
-    let app = configure()
-        .with_env("FEATURE_STORE", "Shared")
+    configure()
+        .with_env("FEATURE_STORE", env_name)
         .with_services(move |app| {
             app.features().extend("shared", move |_app| {
                 let store = registered.clone();
                 async move { Ok(store) }
             });
         })
-        .create();
+        .create()
+}
+
+#[tokio::test]
+async fn custom_store_drivers_receive_the_reads_and_writes() -> laravel::Result<()> {
+    let store = SharedStore::default();
+    store
+        .rows()
+        .insert(("new_api".to_owned(), ScopeKey::new("members", 3)), "true".to_owned());
+    let app = app_with_shared_store(&store, "Shared");
 
     app.get("/api/new-api").header("x-member", "2").await.assert_see("true");
     app.get("/api/new-api").header("x-member", "3").await.assert_see("true");
@@ -1368,16 +1360,7 @@ async fn stores_can_define_flags_the_code_doesnt() -> laravel::Result<()> {
             "true".to_owned(),
         ),
     ]);
-    let registered = store.clone();
-    let app = configure()
-        .with_env("FEATURE_STORE", "shared")
-        .with_services(move |app| {
-            app.features().extend("shared", move |_app| {
-                let store = registered.clone();
-                async move { Ok(store) }
-            });
-        })
-        .create();
+    let app = app_with_shared_store(&store, "shared");
 
     app.scope(async || {
         let member = Member { id: 3 };

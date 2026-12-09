@@ -29,14 +29,6 @@ async fn wasi_schema_crud_query_builder_and_aggregates() -> laravel::Result<()> 
         let conn = db::default_connection()?;
         assert_eq!(conn.driver(), Driver::Sqlite);
 
-        // No sqlx::Pool on WasiDb: acquiring a native PoolConnection returns a clear error.
-        let typed = conn.typed::<sqlx_wasi::WasiDb>()?;
-        let pool_err = typed.acquire().await.expect_err("WasiDb must not use sqlx::Pool");
-        assert!(
-            pool_err.to_string().contains("sqlx::Pool"),
-            "unexpected error: {pool_err}"
-        );
-
         // Schema creation via connection.schema()
         conn.schema()
             .create("users", |table| {
@@ -557,62 +549,57 @@ async fn wasi_batch_only_schema_create_and_drop() -> laravel::Result<()> {
 #[cfg(feature = "database-sqlite")]
 #[tokio::test]
 async fn wasi_batch_only_rejects_dropping_referenced_parent_table_under_enforced_sqlite() -> laravel::Result<()> {
-    use sqlx::{Column as _, Connection as _, Executor as _, Row as _, ValueRef as _};
     use sqlx_wasi::{SqlError, SqlQueryResult, SqlRow, SqlStatement, SqlValue};
 
     #[derive(Debug)]
     struct EnforcingSqliteBatchTransport {
-        conn: tokio::sync::Mutex<sqlx::SqliteConnection>,
+        conn: laravel::db::Connection,
     }
 
     impl EnforcingSqliteBatchTransport {
         async fn open() -> Self {
-            let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
-                .await
+            let mut config = ConnectionConfig::new("sqlite::memory:").initialize("PRAGMA foreign_keys = ON");
+            config.max_connections = 1;
+            let conn = laravel::db::DatabaseManager::new(&laravel::config::database::Database::default(), "/tmp")
+                .connect(config)
                 .expect("open sqlite");
-            sqlx::raw_sql("PRAGMA foreign_keys = ON")
-                .execute(&mut conn)
-                .await
-                .expect("enable foreign_keys");
-            Self {
-                conn: tokio::sync::Mutex::new(conn),
-            }
+            // Warm up connection and verify foreign_keys = ON.
+            let fk: Option<i64> = conn.query("PRAGMA foreign_keys").scalar().await.expect("check fk");
+            assert_eq!(fk, Some(1));
+            Self { conn }
         }
 
         async fn run_one(
-            conn: &mut sqlx::SqliteConnection,
+            conn: &laravel::db::Connection,
             sql: &str,
             params: &[SqlValue],
         ) -> Result<SqlQueryResult, SqlError> {
-            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()));
+            let mut q = conn.query(db::AssertSqlSafe(sql.to_owned()));
             for p in params {
                 q = match p {
                     SqlValue::Null => q.bind(Option::<i64>::None),
                     SqlValue::Integer(i) => q.bind(*i),
                     SqlValue::Real(f) => q.bind(*f),
-                    SqlValue::Text(s) => q.bind(s.as_str()),
-                    SqlValue::Blob(b) => q.bind(b.as_slice()),
+                    SqlValue::Text(s) => q.bind(s.clone()),
+                    SqlValue::Blob(b) => q.bind(b.clone()),
                 };
             }
-            let rows = conn.fetch_all(q).await.map_err(|e| SqlError::Query(e.to_string()))?;
+            let rows = q.select().await.map_err(|e| SqlError::Query(e.to_string()))?;
             let columns: Vec<String> = rows
                 .first()
-                .map(|r| r.columns().iter().map(|c| c.name().to_owned()).collect())
+                .map(|r| r.column_names().into_iter().map(str::to_owned).collect())
                 .unwrap_or_default();
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let mut values = Vec::with_capacity(columns.len());
                 for i in 0..columns.len() {
-                    let raw = row.try_get_raw(i).map_err(|e| SqlError::Query(e.to_string()))?;
-                    let val = if raw.is_null() {
-                        SqlValue::Null
-                    } else if let Ok(v) = row.try_get::<i64, _>(i) {
+                    let val = if let Ok(Some(v)) = row.try_get::<Option<i64>>(i) {
                         SqlValue::Integer(v)
-                    } else if let Ok(v) = row.try_get::<f64, _>(i) {
+                    } else if let Ok(Some(v)) = row.try_get::<Option<f64>>(i) {
                         SqlValue::Real(v)
-                    } else if let Ok(v) = row.try_get::<String, _>(i) {
+                    } else if let Ok(Some(v)) = row.try_get::<Option<String>>(i) {
                         SqlValue::Text(v)
-                    } else if let Ok(v) = row.try_get::<Vec<u8>, _>(i) {
+                    } else if let Ok(Some(v)) = row.try_get::<Option<Vec<u8>>>(i) {
                         SqlValue::Blob(v)
                     } else {
                         SqlValue::Null
@@ -637,28 +624,28 @@ async fn wasi_batch_only_rejects_dropping_referenced_parent_table_under_enforced
         }
 
         async fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<SqlQueryResult, SqlError> {
-            let mut conn = self.conn.lock().await;
-            Self::run_one(&mut conn, sql, params).await
+            Self::run_one(&self.conn, sql, params).await
         }
 
         async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<SqlQueryResult>, SqlError> {
-            let mut conn = self.conn.lock().await;
-            sqlx::raw_sql("BEGIN IMMEDIATE")
-                .execute(&mut *conn)
+            self.conn
+                .query("BEGIN IMMEDIATE")
+                .unprepared()
                 .await
                 .map_err(|e| SqlError::Query(e.to_string()))?;
             let mut results = Vec::with_capacity(statements.len());
             for stmt in statements {
-                match Self::run_one(&mut conn, &stmt.sql, &stmt.params).await {
+                match Self::run_one(&self.conn, &stmt.sql, &stmt.params).await {
                     Ok(res) => results.push(res),
                     Err(err) => {
-                        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
+                        let _ = self.conn.query("ROLLBACK").unprepared().await;
                         return Err(err);
                     }
                 }
             }
-            sqlx::raw_sql("COMMIT")
-                .execute(&mut *conn)
+            self.conn
+                .query("COMMIT")
+                .unprepared()
                 .await
                 .map_err(|e| SqlError::Query(e.to_string()))?;
             Ok(results)

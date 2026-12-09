@@ -31,11 +31,11 @@ pub(crate) struct Resolved {
 /// `error(status)` follow. An error page has no canonical URL, so only a canonical link from the
 /// error layer remains.
 pub(crate) fn resolve(config: &HeadConfig, app_name: &str, request: RequestHead) -> Resolved {
-    let mut page = Head::new();
-    if let Some(route) = request.route {
-        page = page.overlay(Arc::unwrap_or_clone(route));
-    }
-    page = page.overlay(request.runtime);
+    let mut page = request
+        .route
+        .map(Arc::unwrap_or_clone)
+        .unwrap_or_default()
+        .overlay(request.runtime);
     let error = request.status.map(|status| config.error_layer(status));
     let drops_canonical = error.as_ref().is_some_and(|error| {
         !error
@@ -160,9 +160,14 @@ impl Source {
 }
 
 fn fill_fallbacks(resolved: &mut Resolved) {
-    let families: HashSet<Family> = resolved.elements.values().map(Element::family).collect();
-    let open_graph = families.iter().any(|family| family.is_open_graph());
-    let twitter = families.contains(&Family::Twitter);
+    let open_graph = resolved
+        .elements
+        .values()
+        .any(|element| element.family().is_open_graph());
+    let twitter = resolved
+        .elements
+        .values()
+        .any(|element| element.family() == Family::Twitter);
 
     for fallback in &FALLBACKS {
         let applies = match fallback.gate {

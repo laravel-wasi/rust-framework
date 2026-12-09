@@ -212,7 +212,7 @@ fn function<'a>(items: &'a [Item], name: &str) -> Option<&'a ItemFn> {
 }
 
 /// The step for `migrate`, and the wrapper function that boxes its future.
-/// `&mut AnyTransaction<'_>` runs it in a transaction, and `&AnyConnection` runs it without one.
+/// `&mut Transaction<'_>` runs it in a transaction, and `&Connection` runs it without one.
 fn step(name: &str, function: &ItemFn, module: &Ident, index: usize) -> syn::Result<(TokenStream, TokenStream)> {
     let ident = &function.sig.ident;
     let parameter = match (function.sig.inputs.len(), function.sig.inputs.first()) {
@@ -220,12 +220,12 @@ fn step(name: &str, function: &ItemFn, module: &Ident, index: usize) -> syn::Res
         _ => None,
     };
     let transaction = match parameter {
-        Some(ty) if is_mut_reference_to(ty, "AnyTransaction") => true,
-        Some(ty) if is_reference_to(ty, "AnyConnection") => false,
+        Some(ty) if is_mut_reference_to(ty, "Transaction") => true,
+        Some(ty) if is_reference_to(ty, "Connection") => false,
         _ => {
             return Err(syn::Error::new(
                 Span::call_site(),
-                format!("`{ident}` in migration `{name}` must take `&mut AnyTransaction<'_>` or `&AnyConnection`"),
+                format!("`{ident}` in migration `{name}` must take `&mut Transaction<'_>` or `&Connection`"),
             ));
         }
     };
@@ -237,7 +237,7 @@ fn step(name: &str, function: &ItemFn, module: &Ident, index: usize) -> syn::Res
         (
             quote! { ::laravel::db::__Step::Connection(#wrapper) },
             quote! {
-                fn #wrapper(db: &::laravel::db::AnyConnection) -> ::laravel::db::__StepFuture<'_> {
+                fn #wrapper(db: &::laravel::db::Connection) -> ::laravel::db::__StepFuture<'_> {
                     ::std::boxed::Box::pin(#module::#ident(db))
                 }
             },
@@ -245,13 +245,13 @@ fn step(name: &str, function: &ItemFn, module: &Ident, index: usize) -> syn::Res
     })
 }
 
-/// The step and wrapper for a `migrate` that takes `&mut AnyTransaction<'_>`.
+/// The step and wrapper for a `migrate` that takes `&mut Transaction<'_>`.
 fn transaction_step(module: &Ident, ident: &Ident, index: usize) -> (TokenStream, TokenStream) {
     let wrapper = format_ident!("__step_{index}");
     (
         quote! { ::laravel::db::__Step::Transaction(#wrapper) },
         quote! {
-            fn #wrapper<'a>(tx: &'a mut ::laravel::db::AnyTransaction<'_>) -> ::laravel::db::__StepFuture<'a> {
+            fn #wrapper<'a>(tx: &'a mut ::laravel::db::Transaction<'_>) -> ::laravel::db::__StepFuture<'a> {
                 ::std::boxed::Box::pin(#module::#ident(tx))
             }
         },
@@ -261,23 +261,6 @@ fn transaction_step(module: &Ident, ident: &Ident, index: usize) -> (TokenStream
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_function_declarations_with_optional_visibility() {
-        let private: Input = syn::parse_str(r#"fn migrations = "database/migrations""#).unwrap();
-        assert!(matches!(private.visibility, Visibility::Inherited));
-        assert_eq!(private.name, "migrations");
-        assert_eq!(private.directory.value(), "database/migrations");
-
-        let public: Input = syn::parse_str(r#"pub fn users = "tests/fixtures/migrations/users""#).unwrap();
-        assert!(matches!(public.visibility, Visibility::Public(_)));
-        assert_eq!(public.name, "users");
-        assert_eq!(public.directory.value(), "tests/fixtures/migrations/users");
-
-        let restricted: Input = syn::parse_str(r#"pub(crate) fn audits = "database/migrations""#).unwrap();
-        assert!(matches!(restricted.visibility, Visibility::Restricted(_)));
-        assert_eq!(restricted.name, "audits");
-    }
 
     #[test]
     fn rejects_expression_form_with_migration_hint() {

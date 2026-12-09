@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use laravel::Application;
 use laravel::config::Env;
-use laravel::db::{AnyConnection, DatabaseManager, Migrations};
+use laravel::db::{Connection, DatabaseManager, Migrations};
 use laravel::event::Event;
 use laravel::foundation::StartupError;
 use laravel::model::{Created, create, model};
@@ -35,7 +35,7 @@ fn test<T>(work: impl AsyncFnOnce() -> laravel::Result<T>) -> laravel::Result<T>
         .expect("the test shouldn't wait for another")
 }
 
-async fn database(app: &Application) -> laravel::Result<AnyConnection> {
+async fn database(app: &Application) -> laravel::Result<Connection> {
     app.resolve::<DatabaseManager>().await.default_connection()
 }
 
@@ -83,7 +83,7 @@ fn tests_that_run_one_after_another_reuse_one_migrated_database() -> laravel::Re
         })?;
     }
 
-    // This crate's tests compile with `cfg(test)`, so they get the copies for unit tests.
+    // This crate's tests compile with `cfg(test)`, so they get the copies for unit tests...
     assert_eq!(files(&root), ["database_unit_1.sqlite"]);
     Ok(())
 }
@@ -123,8 +123,6 @@ fn a_test_frees_its_database_while_other_tests_start_processes() -> laravel::Res
 
 #[test]
 fn a_sqlite_slot_can_be_claimed_while_its_previous_writer_closes() -> laravel::Result<()> {
-    use laravel::db::sqlx::{Connection as _, SqliteConnection, raw_sql};
-
     let root = TempDir::new("refresh-closing");
     let url = sqlite(&root);
     test(async || {
@@ -136,9 +134,12 @@ fn a_sqlite_slot_can_be_claimed_while_its_previous_writer_closes() -> laravel::R
 
     test(async || {
         let path = root.join("database_unit_1.sqlite");
-        let mut previous = SqliteConnection::connect(&format!("sqlite://{}", path.display())).await?;
-        raw_sql("BEGIN IMMEDIATE; DELETE FROM refreshed_database")
-            .execute(&mut previous)
+        let mut config = laravel::config::database::ConnectionConfig::new(format!("sqlite://{}", path.display()));
+        config.max_connections = 1;
+        let previous = DatabaseManager::new(&laravel::config::database::Database::default(), "/tmp").connect(config)?;
+        previous
+            .query("BEGIN IMMEDIATE; DELETE FROM refreshed_database")
+            .unprepared()
             .await?;
 
         let app = application(&url, users());
@@ -147,7 +148,7 @@ fn a_sqlite_slot_can_be_claimed_while_its_previous_writer_closes() -> laravel::R
             result = &mut boot => panic!("the slot should wait for the previous writer, got {result:?}"),
             () = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
-        previous.close().await?;
+        previous.close().await;
         boot.await?;
         assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
         Ok(())
@@ -191,9 +192,8 @@ fn a_database_that_a_test_committed_to_is_rebuilt_for_the_next_test() -> laravel
             .query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
             .insert()
             .await?;
-        // As a DDL statement on MySQL does, commit the test's transaction behind its back.
-        let mut native = connection.typed::<laravel::db::sqlx::Sqlite>()?.acquire().await?;
-        laravel::db::sqlx::raw_sql("COMMIT").execute(&mut *native).await?;
+        // As a DDL statement on MySQL does, commit the test's transaction behind its back...
+        connection.query("COMMIT").unprepared().await?;
         Ok(())
     })?;
 
@@ -351,7 +351,7 @@ fn drop_postgres_slots(server: &str, name: &str) -> laravel::Result<()> {
             let sql = format!("DROP DATABASE IF EXISTS {name}_{slot} WITH (FORCE)");
             database(&admin)
                 .await?
-                .query(laravel::db::sqlx::AssertSqlSafe(sql))
+                .query(laravel::db::AssertSqlSafe(sql))
                 .statement()
                 .await?;
         }
@@ -376,7 +376,7 @@ fn postgres_creates_a_database_for_each_concurrent_test_and_survives_failed_quer
         }
 
         database(&first).await?.query(insert).insert().await?;
-        // In a shared database, the second insert would wait for the first test's transaction.
+        // In a shared database, the second insert would wait for the first test's transaction...
         tokio::time::timeout(Duration::from_secs(1), database(&second).await?.query(insert).insert())
             .await
             .expect("the second test shouldn't wait for the first")?;
@@ -390,6 +390,53 @@ fn postgres_creates_a_database_for_each_concurrent_test_and_survives_failed_quer
             assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
             Ok(())
         })
+    });
+
+    drop_postgres_slots(&server, &name)?;
+    ran
+}
+
+#[cfg(feature = "database-postgres")]
+#[test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+fn postgres_pinned_connection_reports_stale_plan_instead_of_aborted_transaction() -> laravel::Result<()> {
+    use laravel::db::DatabaseError;
+
+    let (server, name) = disposable(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?, "stale_plan");
+    let url = format!("{server}/{name}");
+
+    let ran = test(async || {
+        let app = application(&url, users());
+        let conn = database(&app).await?;
+        conn.query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+            .insert()
+            .await?;
+
+        // Cache `SELECT *` on the pinned test connection, then alter the table inside the test's transaction.
+        let before = conn.query("SELECT * FROM users").select_one().await?.unwrap();
+        assert_eq!(before.try_get::<String>("email")?, "taylor@laravel.com");
+
+        conn.query("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'")
+            .statement()
+            .await?;
+
+        // Because the pinned connection is inside a transaction, the driver must not retry on the
+        // aborted transaction and turn `0A000` into `25P02`.
+        let error = conn
+            .query("SELECT * FROM users")
+            .select_one()
+            .await
+            .expect_err("cached SELECT * after ALTER TABLE inside a transaction should fail");
+        let code = error
+            .downcast_ref::<DatabaseError>()
+            .and_then(DatabaseError::as_server_error)
+            .and_then(|server| server.code.as_deref());
+        assert_eq!(code, Some("0A000"));
+
+        // The checkout savepoint recovers for the next query, and the evicted statement prepares cleanly.
+        let after = conn.query("SELECT * FROM users").select_one().await?.unwrap();
+        assert_eq!(after.try_get::<String>("role")?, "member");
+        Ok(())
     });
 
     drop_postgres_slots(&server, &name)?;
@@ -421,8 +468,8 @@ fn postgres_cache_and_its_locks_work_inside_an_application_transaction() -> lara
                         .insert()
                         .await?;
                     laravel::cache::put("greeting", "Hello", Duration::from_secs(60)).await?;
-                    // Locks run outside the application's transaction, as they do outside tests, so
-                    // they need a connection the transaction isn't holding.
+                    // Locks run outside the application's transaction, as they do outside tests, so...
+                    // they need a connection the transaction isn't holding...
                     let lock = laravel::cache::lock("reports", Duration::from_secs(60))?;
                     let acquired = tokio::time::timeout(Duration::from_secs(2), lock.acquire())
                         .await
@@ -479,7 +526,7 @@ fn mysql_rebuilds_a_database_after_ddl_commits_a_tests_transaction() -> laravel:
             let sql = format!("DROP DATABASE IF EXISTS `{name}_{number}`");
             database(&admin)
                 .await?
-                .query(laravel::db::sqlx::AssertSqlSafe(sql))
+                .query(laravel::db::AssertSqlSafe(sql))
                 .statement()
                 .await?;
         }
@@ -496,7 +543,7 @@ fn on_sqlite_writes_outside_the_transaction_join_the_tests_transaction() -> lara
     test(async || {
         let app = application(&url, users());
         let outside = database(&app).await?.outside_transaction();
-        // SQLite allows one writer, and the test's transaction is already writing.
+        // SQLite allows one writer, and the test's transaction is already writing...
         tokio::time::timeout(
             Duration::from_secs(2),
             outside

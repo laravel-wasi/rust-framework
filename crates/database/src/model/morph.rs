@@ -23,7 +23,8 @@ use super::query::{__Connection, __query};
 use super::relation::{__RelationMethod, CHUNK, IntoEager, IntoHas, RelatedQuery, add, correlated, load_all};
 use super::{Column, ForeignKey, Model, ModelKey};
 use crate::Result;
-use crate::db::{AnyRow, Builder, Condition, Decode, IntoCondition, IntoExpr, Nullable, Value};
+use crate::db::{Builder, Condition, Decode, IntoCondition, IntoExpr, Nullable, Row, Value};
+use crate::error::ErrorInternals as _;
 
 /// An enum of the models that a `#[morph_to]` relation may hold, such as the posts and videos
 /// that a comment belongs to.
@@ -189,7 +190,7 @@ fn short_name<T>() -> &'static str {
 }
 
 impl<E: Morph> Decode for MorphType<E> {
-    fn decode(row: &AnyRow, index: usize) -> Result<Self> {
+    fn decode(row: &Row, index: usize) -> Result<Self> {
         let name = String::decode(row, index)?;
         Self::parse(&name).ok_or_else(|| crate::Error::msg(unknown::<E>(&name)))
     }
@@ -413,7 +414,7 @@ pub struct MorphTo<T> {
     relation: &'static str,
 }
 
-// SAFETY: a `Morph` is `Send + Sync`, and so is the relation's name.
+// SAFETY: a `Morph` is `Send + Sync`, and so is the relation's name...
 unsafe impl<T: Morph> Send for MorphTo<T> {}
 unsafe impl<T: Morph> Sync for MorphTo<T> {}
 unsafe impl<T: Morph> Send for MorphTo<Option<T>> {}
@@ -445,7 +446,7 @@ impl<T> MorphTo<T> {
     where
         T: Serialize,
     {
-        serialize_entries(serializer, keys, self.value.as_deref(), &Aggregates::default())
+        serialize_entries(serializer, keys, self.value.as_deref(), &Aggregates::NONE)
     }
 
     #[doc(hidden)]
@@ -613,14 +614,7 @@ impl<K: MorphField> MorphQuery<K> {
             let Some((morph, key)) = self.target else {
                 return Ok(None);
             };
-            let Some(variant) = variant::<K::Enum>(morph.name()) else {
-                return Ok(None);
-            };
-            Ok(variant
-                .load(vec![key], None, &self.connection, location)
-                .await?
-                .into_iter()
-                .next())
+            find(morph, key, &self.connection, location).await
         }
     }
 }
@@ -630,21 +624,25 @@ impl<K: MorphField> MorphQuery<K> {
 #[track_caller]
 pub fn __find<E: Morph>(morph: MorphType<E>, key: E::Key) -> impl Future<Output = Result<Option<E>>> + Send {
     let location = Location::caller();
-    async move {
-        let variant = variant::<E>(morph.name()).expect("a `MorphType` holds a morph name that its enum lists");
-        Ok(variant
-            .load(vec![key], None, &__Connection::default(), location)
-            .await?
-            .into_iter()
-            .next())
-    }
+    async move { find(morph, key, &__Connection::default(), location).await }
 }
 
-fn variant<E: Morph>(name: &str) -> Option<&'static dyn __MorphVariant<E>> {
-    E::__VARIANTS
+/// Loads the model of `E` that `morph` and `key` name, on `connection`.
+async fn find<E: Morph>(
+    morph: MorphType<E>,
+    key: E::Key,
+    connection: &__Connection,
+    location: &'static Location<'static>,
+) -> Result<Option<E>> {
+    let variant = E::__VARIANTS
         .iter()
-        .copied()
-        .find(|variant| variant.morph_name() == name)
+        .find(|variant| variant.morph_name() == morph.name())
+        .expect("a `MorphType` holds a morph name that its enum lists");
+    Ok(variant
+        .load(vec![key], None, connection, location)
+        .await?
+        .into_iter()
+        .next())
 }
 
 /// The methods of a `#[morph_to]` relation method used as a value, such as
@@ -947,7 +945,7 @@ impl<K: MorphField> Loader<K::Parent> for MorphEager<K> {
                 .collect();
             self.load_into(&mut missing, location).await?;
 
-            // The variants' relations load into the models that were already loaded too.
+            // The variants' relations load into the models that were already loaded too...
             for (model, query) in &self.variants {
                 let variant = Self::variant_of(*model);
                 let related: Vec<&mut K::Enum> = models
@@ -1317,7 +1315,7 @@ impl<E: Morph> MorphKey<E> {
 
     /// Reads the pair from the columns that a query selected as `type_column` and `id_column`.
     #[doc(hidden)]
-    pub fn __decode(row: &AnyRow, type_column: &str, id_column: &str) -> Result<Self> {
+    pub fn __decode(row: &Row, type_column: &str, id_column: &str) -> Result<Self> {
         Ok(Self {
             morph: row.try_get(type_column)?,
             key: row.try_get(id_column)?,

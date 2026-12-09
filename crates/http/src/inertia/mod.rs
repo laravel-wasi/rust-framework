@@ -1,5 +1,9 @@
 //! `laravel::inertia`, which the `laravel-rust` package documents.
 
+mod devtools;
+
+pub use devtools::Recorder as DevToolsRecorder;
+
 use std::any::{TypeId, type_name};
 use std::convert::Infallible;
 use std::fmt;
@@ -693,6 +697,9 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
     async fn handle(&self, request: Request, next: Next) -> Result<crate::http::Response> {
         let middleware = &self.0;
         let failure = Arc::default();
+        if let Some(capture) = request.extension::<devtools::Capture>() {
+            capture.mark(&request);
+        }
 
         let layer = InertiaLayer::new(middleware.configure(config(middleware, &failure, &request)))
             .session(|parts| parts.extensions.get::<crate::session::Session>().cloned());
@@ -731,8 +738,8 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
                     if let Some(RenderRequest(parts)) = response.extensions_mut().remove::<RenderRequest>() {
                         let _ = handled.set(parts);
                     }
-                    // Inertia replaces some responses, such as a redirect to a fragment, so the session flashes the
-                    // redirect's data from the response Inertia sends...
+                    // Inertia replaces some responses, such as a redirect to a fragment...
+                    // so the session flashes the redirect's data from the response Inertia sends...
                     if let Some(flash) = response.extensions_mut().remove::<Flash>() {
                         let _ = flashed.set(flash);
                     }
@@ -846,11 +853,19 @@ async fn render_prop_failure<M: Middleware>(
 struct AppRootView<M> {
     middleware: Arc<M>,
     failure: Arc<Mutex<Option<Error>>>,
+    discovery: Option<String>,
 }
 
 impl<M: Middleware> ::inertia::RootView for AppRootView<M> {
     fn render(&self, view: &::inertia::View<'_>) -> String {
-        let rendered = root_head(view).and_then(|head| self.middleware.root_view(&RootPage { view, head: &head }));
+        let body = self.discovery.as_ref().map(|tag| format!("{}{tag}", view.body));
+        let rendered = root_head(view).and_then(|head| {
+            self.middleware.root_view(&RootPage {
+                view,
+                head: &head,
+                body: body.as_deref().unwrap_or(view.body),
+            })
+        });
 
         match rendered {
             Ok(html) => html.into_string(),
@@ -884,6 +899,7 @@ fn root_head(view: &::inertia::View<'_>) -> Result<String> {
 pub struct RootPage<'a> {
     view: &'a ::inertia::View<'a>,
     head: &'a str,
+    body: &'a str,
 }
 
 impl RootPage<'_> {
@@ -902,7 +918,7 @@ impl RootPage<'_> {
     /// The page's body: the page data and the element that the app mounts in. When SSR is on,
     /// the element holds the server-rendered markup.
     pub fn body(&self) -> Html {
-        Html::raw(self.view.body)
+        Html::raw(self.body)
     }
 
     /// Whether the page was server-side rendered.
@@ -968,11 +984,17 @@ fn error_pages(inertia: ::inertia::Inertia, component: String) -> ErrorPages {
 fn config<T: Middleware>(middleware: &Arc<T>, failure: &Arc<Mutex<Option<Error>>>, request: &Request) -> Config {
     let settings = request.shared_config();
     let vite = crate::view::assets(&settings);
+    let capture = request.extension::<devtools::Capture>().cloned();
 
     let config = Config::new().root_view(AppRootView {
         middleware: Arc::clone(middleware),
         failure: Arc::clone(failure),
+        discovery: capture.as_ref().map(devtools::Capture::discovery),
     });
+    let config = match capture {
+        Some(capture) => config.observe_page(move |page| capture.page(page)),
+        None => config,
+    };
 
     let config = match middleware.version() {
         Some(version) => config.version(version),

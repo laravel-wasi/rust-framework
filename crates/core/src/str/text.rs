@@ -122,7 +122,8 @@ pub(super) fn word_wrap(value: &str, width: usize) -> String {
             for (index, word) in line.split(' ').enumerate() {
                 let word_length = word.chars().count();
                 if index > 0 {
-                    if length + 1 + word_length > width {
+                    // Break only after something, so a leading or repeated space doesn't make an empty line...
+                    if length > 0 && length + 1 + word_length > width {
                         wrapped.push('\n');
                         length = 0;
                     } else {
@@ -183,7 +184,7 @@ pub(super) fn swap(value: &str, replacements: &[(&str, &str)]) -> String {
 }
 
 pub(super) fn resembles(value: &str, pattern: &str) -> bool {
-    // Bytes match the same strings as characters: `*` is ASCII, and a literal character's first byte never equals
+    // Bytes match the same strings as characters: `*` is ASCII, and a literal character's first byte never equals...
     // another character's continuation byte, so a match can't start or end inside a character...
     let (pattern, value) = (pattern.as_bytes(), value.as_bytes());
 
@@ -279,6 +280,8 @@ mod tests {
     #[case("A very long woooooooooooord.", 8, "A very\nlong\nwoooooooooooord.")]
     #[case("Hello\nthe world", 5, "Hello\nthe\nworld")]
     #[case("Short", 20, "Short")]
+    #[case(" indented line", 8, " indented\nline")]
+    #[case("two  spaces", 3, "two\n spaces")]
     fn word_wrap_breaks_lines_at_spaces(#[case] value: &str, #[case] width: usize, #[case] expected: &str) {
         assert_eq!(word_wrap(value, width), expected);
     }

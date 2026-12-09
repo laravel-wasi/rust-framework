@@ -7,10 +7,11 @@ use std::borrow::{Borrow, Cow};
 use std::marker::PhantomData;
 use std::panic::Location;
 
+use futures_util::future::BoxFuture;
+
 use super::Entries;
 use super::create::{CreateBuilder, IntoCreate, IntoRow, PASS_PARENTS};
 use super::lifecycle::{Deleted, Draft, fire};
-use super::many_to_many::runs;
 use super::query::{__query, key_is, query_of, table_of};
 use super::update::Updates;
 use super::{Column, ColumnsOf, Model};
@@ -21,7 +22,6 @@ use crate::hash::{Password, PasswordHash};
 use crate::numeric::Decimal;
 use crate::time::{Timestamp, ZonedDateTime};
 use crate::validation::Sometimes;
-use futures_util::future::BoxFuture;
 
 /// A type that a [`Fill`] struct fills.
 ///
@@ -226,29 +226,25 @@ macro_rules! token_values {
 
 token_values!(String, &str, &String);
 
-impl FillValue<Timestamp> for ZonedDateTime {
-    fn fill(self) -> impl Future<Output = Result<Timestamp>> + Send + 'static {
-        FillValue::<Timestamp>::fill(self.timestamp())
-    }
+/// Lets a `ZonedDateTime`, such as `laravel::now()`, fill a `Timestamp` column or an `Option` of
+/// one with its instant.
+macro_rules! zoned_values {
+    ($($zoned:ty),*) => { $(
+        impl FillValue<Timestamp> for $zoned {
+            fn fill(self) -> impl Future<Output = Result<Timestamp>> + Send + 'static {
+                FillValue::<Timestamp>::fill(self.timestamp())
+            }
+        }
+
+        impl FillValue<Option<Timestamp>> for $zoned {
+            fn fill(self) -> impl Future<Output = Result<Option<Timestamp>>> + Send + 'static {
+                FillValue::<Option<Timestamp>>::fill(self.timestamp())
+            }
+        }
+    )* };
 }
 
-impl FillValue<Option<Timestamp>> for ZonedDateTime {
-    fn fill(self) -> impl Future<Output = Result<Option<Timestamp>>> + Send + 'static {
-        FillValue::<Option<Timestamp>>::fill(self.timestamp())
-    }
-}
-
-impl FillValue<Timestamp> for &ZonedDateTime {
-    fn fill(self) -> impl Future<Output = Result<Timestamp>> + Send + 'static {
-        FillValue::<Timestamp>::fill(self.timestamp())
-    }
-}
-
-impl FillValue<Option<Timestamp>> for &ZonedDateTime {
-    fn fill(self) -> impl Future<Output = Result<Option<Timestamp>>> + Send + 'static {
-        FillValue::<Option<Timestamp>>::fill(self.timestamp())
-    }
-}
+zoned_values!(ZonedDateTime, &ZonedDateTime);
 
 impl FillValue<Option<Timestamp>> for Option<ZonedDateTime> {
     fn fill(self) -> impl Future<Output = Result<Option<Timestamp>>> + Send + 'static {
@@ -555,15 +551,7 @@ pub fn __refresh<M: Model>(model: &M) -> impl Future<Output = Result<M>> + Send 
 #[doc(hidden)]
 #[track_caller]
 pub fn __first_or_create<M: Model>(condition: impl IntoCondition, values: impl IntoCreate<M>) -> FindOrCreate<M> {
-    let location = Location::caller();
-    let condition = condition.into_condition();
-    let create = values
-        .__into_create(location)
-        .with_attributes(attributes(condition.as_ref()));
-    let query = __query::<M>()
-        .called_at(location)
-        .use_write_connection()
-        .filter(condition);
+    let (create, query) = find_or_create(condition, values, Location::caller());
     let existing = query.first();
     FindOrCreate(Box::pin(async move {
         match existing.await? {
@@ -576,15 +564,7 @@ pub fn __first_or_create<M: Model>(condition: impl IntoCondition, values: impl I
 #[doc(hidden)]
 #[track_caller]
 pub fn __update_or_create<M: Model>(condition: impl IntoCondition, values: impl IntoCreate<M>) -> FindOrCreate<M> {
-    let location = Location::caller();
-    let condition = condition.into_condition();
-    let create = values
-        .__into_create(location)
-        .with_attributes(attributes(condition.as_ref()));
-    let query = __query::<M>()
-        .called_at(location)
-        .use_write_connection()
-        .filter(condition);
+    let (create, query) = find_or_create(condition, values, Location::caller());
     let existing = query.first();
     FindOrCreate(Box::pin(async move {
         if let Some(mut model) = existing.await? {
@@ -603,6 +583,25 @@ pub fn __update_or_create<M: Model>(condition: impl IntoCondition, values: impl 
             created => Ok(created),
         }
     }))
+}
+
+/// Returns the create that a find-or-create runs when `condition` matches no row, starting from
+/// the condition's equalities, and the query that looks the row up on the writer connection.
+fn find_or_create<M: Model>(
+    condition: impl IntoCondition,
+    values: impl IntoCreate<M>,
+    location: &'static Location<'static>,
+) -> (CreateBuilder<M>, Builder<M>) {
+    let condition = condition.into_condition();
+    let create = values
+        .__into_create(location)
+        .with_attributes(attributes(condition.as_ref()));
+    let query = __query::<M>()
+        .called_at(location)
+        .use_write_connection()
+        .filter(condition);
+
+    (create, query)
 }
 
 /// A pending `first_or_create` or `update_or_create` call on a model.
@@ -707,8 +706,8 @@ async fn insert_or_first<M: Model>(create: CreateBuilder<M>, query: Builder<M>) 
     match created {
         Ok(model) => Ok(FoundOrCreated::Created(model)),
         Err(error) if crate::db::is_unique_violation(&error) => {
-            // A MySQL transaction reads from its snapshot, which predates the row that won the
-            // race. A locking read sees the latest committed row...
+            // A MySQL transaction reads from its snapshot, which predates the row that won the...
+            // race, so a locking read sees the latest committed row...
             let existing = query.shared_lock().first().await?;
             existing.map(FoundOrCreated::Found).ok_or(error)
         }
@@ -809,6 +808,18 @@ async fn values_of<M: Model>(rows: Vec<CreateBuilder<M>>, writer: &str) -> Resul
         values.push(row.into_row(writer, PASS_PARENTS).await?);
     }
     Ok(values)
+}
+
+/// Splits `rows` into runs of rows with the same columns, so one insert can write each run.
+pub(super) fn runs(rows: Vec<Values>) -> Vec<Vec<Values>> {
+    let mut runs: Vec<Vec<Values>> = Vec::new();
+    for row in rows {
+        match runs.last_mut() {
+            Some(run) if run[0].same_columns(&row) => run.push(row),
+            _ => runs.push(vec![row]),
+        }
+    }
+    runs
 }
 
 pub fn key_of<M: Model>(model: &M) -> M::Key {

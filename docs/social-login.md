@@ -88,9 +88,9 @@ Your `users` table needs `provider` and `provider_id` columns to store each user
 
 ```rust
 // database/migrations/2026_11_06_120000_add_social_login_to_users_table.rs
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .alter("users", |table| {
             table.string("password").nullable().change();

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::hash::Hash;
 
 use super::Field;
 use super::decoded::{Decoded, raw_strict_eq};
@@ -97,53 +98,22 @@ fn holds(decoded: &Decoded<'_>, expected: &InputValue) -> bool {
 }
 
 pub(super) fn distinct(field: &Field<'_>) -> Option<Message> {
-    match field.decoded {
-        Decoded::Set(set) => {
-            let submitted = raw_item_count(field.value).unwrap_or(set.len);
-            (set.len < submitted).then(|| Message::rule("distinct"))
-        }
-        Decoded::List(items) => {
-            let mut seen = HashSet::with_capacity(items.len());
-            items
-                .iter()
-                .any(|item| !seen.insert(item))
-                .then(|| Message::rule("distinct"))
-        }
-        Decoded::Map(map) => {
-            let mut seen = HashSet::with_capacity(map.entries.len());
-            map.entries
-                .iter()
-                .any(|(_, _, value)| !seen.insert(value))
-                .then(|| Message::rule("distinct"))
-        }
-        Decoded::Raw(InputValue::Array(items)) => {
-            let mut seen = HashSet::with_capacity(items.len());
-            items
-                .iter()
-                .any(|item| !seen.insert(Decoded::Raw(item)))
-                .then(|| Message::rule("distinct"))
-        }
-        Decoded::Raw(InputValue::Object(map)) => {
-            let mut seen = HashSet::with_capacity(map.len());
-            map.values()
-                .any(|item| !seen.insert(Decoded::Raw(item)))
-                .then(|| Message::rule("distinct"))
-        }
-        Decoded::Json(serde_json::Value::Array(items)) => {
-            let mut seen = HashSet::with_capacity(items.len());
-            items
-                .iter()
-                .any(|item| !seen.insert(Decoded::Json(item.clone())))
-                .then(|| Message::rule("distinct"))
-        }
-        Decoded::Json(serde_json::Value::Object(map)) => {
-            let mut seen = HashSet::with_capacity(map.len());
-            map.values()
-                .any(|item| !seen.insert(Decoded::Json(item.clone())))
-                .then(|| Message::rule("distinct"))
-        }
-        _ => Some(Message::rule("array")),
-    }
+    let duplicated = match field.decoded {
+        Decoded::Set(set) => set.len < raw_item_count(field.value).unwrap_or(set.len),
+        Decoded::List(items) => has_duplicate(items.iter()),
+        Decoded::Map(map) => has_duplicate(map.entries.iter().map(|(_, _, value)| value)),
+        Decoded::Raw(InputValue::Array(items)) => has_duplicate(items.iter().map(Decoded::Raw)),
+        Decoded::Raw(InputValue::Object(map)) => has_duplicate(map.values().map(Decoded::Raw)),
+        Decoded::Json(serde_json::Value::Array(items)) => has_duplicate(items.iter().cloned().map(Decoded::Json)),
+        Decoded::Json(serde_json::Value::Object(map)) => has_duplicate(map.values().cloned().map(Decoded::Json)),
+        _ => return Some(Message::rule("array")),
+    };
+    duplicated.then(|| Message::rule("distinct"))
+}
+
+fn has_duplicate<T: Eq + Hash>(items: impl ExactSizeIterator<Item = T>) -> bool {
+    let mut seen = HashSet::with_capacity(items.len());
+    items.into_iter().any(|item| !seen.insert(item))
 }
 
 fn is_list(value: Option<&InputValue>) -> bool {
@@ -186,15 +156,19 @@ fn raw_or_decoded_item_count(field: &Field<'_>) -> Option<usize> {
 fn collection_keys<'a>(field: &'a Field<'a>) -> Option<Vec<Cow<'a, str>>> {
     if let Some(value) = field.value {
         return match value {
-            InputValue::Array(items) => Some((0..items.len()).map(|index| Cow::Owned(index.to_string())).collect()),
+            InputValue::Array(items) => Some(index_keys(items.len())),
             InputValue::Object(items) => Some(items.keys().map(|key| Cow::Borrowed(key.as_str())).collect()),
             _ => None,
         };
     }
     match field.decoded {
-        Decoded::List(items) => Some((0..items.len()).map(|index| Cow::Owned(index.to_string())).collect()),
-        Decoded::Set(set) => Some((0..set.len).map(|index| Cow::Owned(index.to_string())).collect()),
+        Decoded::List(items) => Some(index_keys(items.len())),
+        Decoded::Set(set) => Some(index_keys(set.len)),
         Decoded::Map(map) => Some(map.entries.iter().map(|(k, _, _)| Cow::Borrowed(k.as_str())).collect()),
         _ => None,
     }
+}
+
+fn index_keys<'a>(len: usize) -> Vec<Cow<'a, str>> {
+    (0..len).map(|index| Cow::Owned(index.to_string())).collect()
 }

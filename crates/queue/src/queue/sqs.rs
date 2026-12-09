@@ -25,7 +25,9 @@ use aws_sdk_sqs::error::{DisplayErrorContext, ProvideErrorMetadata};
 use aws_sdk_sqs::types::{MessageSystemAttributeName, QueueAttributeName, SendMessageBatchRequestEntry};
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
+use super::driver::{ReserveUntil, is_stopped, stopped};
 use super::payload::unix_now;
 use super::{Driver, LEASE, QueueSizes, Reservation, ReservedJob};
 use crate::cache::Repository;
@@ -212,14 +214,14 @@ impl Sqs {
         } else {
             0
         };
-        let mut body = encode(&envelope)?;
-        if body.len() > MAX_MESSAGE || self.overflow.as_ref().is_some_and(|overflow| overflow.always) {
-            body = self.overflow(envelope.clone(), body.len()).await?;
-        }
         let group = match &envelope.group {
             Some(group) => Some(group.clone()),
             None => fifo.then(|| url.rsplit('/').next().unwrap_or(url).to_owned()),
         };
+        let mut body = encode(&envelope)?;
+        if body.len() > MAX_MESSAGE || self.overflow.as_ref().is_some_and(|overflow| overflow.always) {
+            body = self.overflow(envelope, body.len()).await?;
+        }
         let deduplication_id = fifo.then(|| match deduplication_id {
             Some(id) => id.to_owned(),
             None => crate::str::uuid7().to_string(),
@@ -315,19 +317,33 @@ impl Sqs {
         }))
     }
 
-    async fn receive(self: &Arc<Self>, queue: &str) -> Result<Option<SqsJob>> {
+    async fn receive_until(
+        self: &Arc<Self>,
+        queue: &str,
+        mut stop: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<Option<SqsJob>> {
         let url = self.url(queue).await?;
         loop {
-            let output = self
+            if is_stopped(stop.as_deref()) {
+                return Ok(None);
+            }
+            let request = self
                 .client
                 .receive_message()
                 .queue_url(&url)
                 .max_number_of_messages(1)
                 .visibility_timeout(VISIBILITY)
                 .message_system_attribute_names(MessageSystemAttributeName::ApproximateReceiveCount)
-                .send()
-                .await
-                .map_err(|error| failure("receive a job from", &url, &error))?;
+                .send();
+            let output = match stop.as_deref_mut() {
+                Some(stop) => tokio::select! {
+                    biased;
+                    output = request => output,
+                    () = stopped(stop) => return Ok(None),
+                },
+                None => request.await,
+            }
+            .map_err(|error| failure("receive a job from", &url, &error))?;
             let Some(message) = output.messages.and_then(|messages| messages.into_iter().next()) else {
                 return Ok(None);
             };
@@ -350,7 +366,7 @@ impl Sqs {
                     }));
                 }
                 Opened::Early { envelope, wait } => {
-                    // A spawned hop finishes when the worker stops, so it can't send a copy and keep the message...
+                    // A spawned hop finishes if this future is dropped, so it can't send a copy and keep the message...
                     let (sqs, url) = (Arc::clone(self), url.clone());
                     crate::task::spawn(async move {
                         sqs.send(&url, envelope, wait, None).await?;
@@ -426,13 +442,7 @@ impl Driver for SqsDriver {
     }
 
     async fn reserve(&self, queues: &[String]) -> Result<Option<SqsJob>> {
-        for queue in queues {
-            if let Some(job) = self.0.receive(queue).await? {
-                return Ok(Some(job));
-            }
-        }
-
-        Ok(None)
+        self.reserve_first(queues, None).await
     }
 
     async fn clear(&self, queue: &str) -> Result<u64> {
@@ -447,6 +457,31 @@ impl Driver for SqsDriver {
             .map_err(|error| failure("purge", &url, &error))?;
 
         Ok(count)
+    }
+}
+
+impl ReserveUntil for SqsDriver {
+    async fn reserve_until(&self, queues: &[String], stop: &mut watch::Receiver<bool>) -> Result<Option<SqsJob>> {
+        self.reserve_first(queues, Some(stop)).await
+    }
+}
+
+impl SqsDriver {
+    pub(crate) async fn reserve_first(
+        &self,
+        queues: &[String],
+        mut stop: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<Option<SqsJob>> {
+        for queue in queues {
+            if is_stopped(stop.as_deref()) {
+                return Ok(None);
+            }
+            if let Some(job) = self.0.receive_until(queue, stop.as_deref_mut()).await? {
+                return Ok(Some(job));
+            }
+        }
+
+        Ok(None)
     }
 }
 

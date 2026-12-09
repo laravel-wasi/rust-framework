@@ -693,26 +693,21 @@ fn bounds<T: FakeInteger>(range: &impl RangeBounds<T>) -> (i128, i128) {
 }
 
 /// An integer type that [`Faker::number`] returns.
-pub trait FakeInteger: Copy + private::Sealed {
-    #[doc(hidden)]
-    const MIN: i128;
-    #[doc(hidden)]
-    const MAX: i128;
-    #[doc(hidden)]
-    fn to_wide(self) -> i128;
-    #[doc(hidden)]
-    fn from_wide(value: i128) -> Self;
-}
+pub trait FakeInteger: Copy + private::Sealed {}
 
 mod private {
-    pub trait Sealed {}
+    pub trait Sealed {
+        const MIN: i128;
+        const MAX: i128;
+
+        fn to_wide(self) -> i128;
+        fn from_wide(value: i128) -> Self;
+    }
 }
 
 macro_rules! fake_integers {
     ($($integer:ty),*) => { $(
-        impl private::Sealed for $integer {}
-
-        impl FakeInteger for $integer {
+        impl private::Sealed for $integer {
             const MIN: i128 = <$integer>::MIN as i128;
             const MAX: i128 = <$integer>::MAX as i128;
 
@@ -724,6 +719,8 @@ macro_rules! fake_integers {
                 <$integer>::try_from(value).expect("the value is in the range of the type")
             }
         }
+
+        impl FakeInteger for $integer {}
     )* };
 }
 

@@ -199,7 +199,7 @@ pub(crate) fn workflow() -> TokenStream {
 
 fn migration(body: TokenStream) -> TokenStream {
     quote! {
-        pub async fn migrate(tx: &mut ::laravel::db::AnyTransaction<'_>) -> ::laravel::Result<()> {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
             #body
         }
     }

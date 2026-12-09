@@ -489,7 +489,7 @@ impl<M: Searchable> Query<M> {
     /// Check the search against the rules every engine follows, then choose what answers it.
     async fn prepare(&self) -> Result<Prepared<M>> {
         let model = M::META.name;
-        // Blank terms match every indexed row in a text search, as in Scout, but there's no meaning
+        // Blank terms match every indexed row in a text search, but there's no meaning...
         // to compare...
         if self.mode != Mode::Text && self.terms.trim().is_empty() {
             return Err(crate::error::fail(format!(
@@ -519,7 +519,7 @@ impl<M: Searchable> Query<M> {
         self.check_mode(&sort)?;
         let engine = engine::current().await?;
         if engine.is_none() && self.mode != Mode::Text {
-            // The database compares the model's own embeddings. A remote engine may embed the
+            // The database compares the model's own embeddings. A remote engine may embed the...
             // documents itself, and fails when it doesn't...
             if index.dimensions.is_none() {
                 return Err(semantic::no_embedding_field(what, model));
@@ -530,7 +530,7 @@ impl<M: Searchable> Query<M> {
         let ranking = match self.mode {
             Mode::Text => Ranking::Text,
             Mode::Semantic | Mode::Hybrid => {
-                // The `discard` engine finds nothing, so it doesn't embed the terms.
+                // The `discard` engine finds nothing, so it doesn't embed the terms...
                 let vector = match index.dimensions {
                     Some(_) if !engine::discards() => semantic::embed(&index, model, what, vec![self.terms.clone()])
                         .await?
@@ -712,7 +712,8 @@ async fn load<M: Searchable>(base: &Builder<M>, keys: Vec<Json>) -> Result<Vec<M
     Ok(order.iter().filter_map(|key| by_key.remove(key)).collect())
 }
 
-/// The model keys that an engine returned. An engine that stores keys as text, such as Typesense, returns `"5"` for the integer key 5.
+/// The model keys that an engine returned. An engine that stores keys as text, such as Typesense,
+/// returns `"5"` for the integer key 5.
 fn decode<M: Model>(keys: &[Json]) -> Result<Vec<M::Key>> {
     keys.iter().map(decode_key::<M>).collect()
 }

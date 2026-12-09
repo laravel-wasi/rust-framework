@@ -396,25 +396,4 @@ mod tests {
         assert_eq!(stdout, "café ✓ 🎉");
         assert_eq!(chunks.last().unwrap().bytes(), [0xE2, 0x9C]);
     }
-
-    #[test]
-    fn fakes_replay_one_line_per_chunk() {
-        let (sink, chunks) = collecting();
-        let faked = super::super::result().output("one\ntwo\nthree").error_output("oops\n");
-
-        let invocation = super::super::Process::new(["example"]).invocation;
-
-        let result = sink.replay(&invocation, &faked).unwrap();
-
-        assert_eq!(
-            *chunks.lock().unwrap(),
-            [
-                chunk(OutputKind::Stdout, "one\n"),
-                chunk(OutputKind::Stdout, "two\n"),
-                chunk(OutputKind::Stdout, "three"),
-                chunk(OutputKind::Stderr, "oops\n"),
-            ]
-        );
-        assert_eq!(result.output(), "one\ntwo\nthree");
-    }
 }

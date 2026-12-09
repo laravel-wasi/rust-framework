@@ -364,16 +364,12 @@ pub(super) async fn schedule(
 }
 
 /// The time on the application's clock, which runs keep their times by.
-pub fn now() -> Timestamp {
+pub(super) fn now() -> Timestamp {
     Timestamp::try_from(crate::clock::system_now()).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
 /// Encode the context values a run starts with, as its store keeps them.
-///
-/// # Errors
-///
-/// Returns an error if serializing the context values fails.
-pub fn encode_context(context: &Context) -> Result<String> {
+pub(super) fn encode_context(context: &Context) -> Result<String> {
     let values = context.values();
 
     Ok(serde_json::to_string(&serde_json::json!({
@@ -405,10 +401,11 @@ impl Job for Advance {
 
     fn options() -> JobOptions {
         // A step may run as long as its own timeout allows, and the lease keeps other advances out...
-        JobOptions::new()
-            .tries(10)
-            .timeout(Duration::from_secs(60 * 60))
-            .backoff([Duration::from_secs(1), Duration::from_secs(10), Duration::from_secs(60)])
+        JobOptions::new().tries(10).timeout(Duration::from_hours(1)).backoff([
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+        ])
     }
 
     async fn handle(self, attempt: &Attempt) -> Result<()> {

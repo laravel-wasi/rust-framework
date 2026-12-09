@@ -1782,7 +1782,7 @@ async fn boot_hooks_may_resolve_from_the_context() {
 }
 
 #[tokio::test]
-#[should_panic(expected = "the application failed to boot")]
+#[should_panic(expected = "booting `core::container::FailsToBoot` failed")]
 async fn test_requests_panic_when_booting_fails() {
     app(|providers| {
         providers.add(FailsToBoot);

@@ -309,16 +309,16 @@ fn keep_handled(rendered: &Response, response: &mut Response) {
     }
 }
 
-const FRAMING_HEADERS: [HeaderName; 4] = [
+static BODY_HEADERS: [HeaderName; 5] = [
     header::CONTENT_LENGTH,
     header::CONTENT_ENCODING,
     header::CONTENT_RANGE,
     header::TRANSFER_ENCODING,
+    header::CONTENT_TYPE,
 ];
 
-fn keep_headers(placeholder: &HeaderMap, response: &mut HeaderMap) {
-    let mut body_headers = FRAMING_HEADERS.to_vec();
-    body_headers.push(header::CONTENT_TYPE);
+static FRAMING_HEADERS: &[HeaderName] = BODY_HEADERS.split_last().expect("non-empty").1;
 
-    append_missing(placeholder, response, &body_headers);
+fn keep_headers(placeholder: &HeaderMap, response: &mut HeaderMap) {
+    append_missing(placeholder, response, &BODY_HEADERS);
 }

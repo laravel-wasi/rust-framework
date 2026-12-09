@@ -1233,6 +1233,24 @@ async fn commands_filter_by_attribute_print_json_and_cancel_in_bulk_with_a_reaso
     );
 }
 
+#[tokio::test]
+async fn cancelling_by_filter_limits_the_unfinished_runs_it_selects() {
+    let app = app();
+    let workflow::Started::New(waiting) = start_charge(&app, 21).await else {
+        panic!("the start saves a run");
+    };
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    start_charge(&app, 22).await;
+    app.scope(async || workflow::resume(shipped(22), Shipped { carrier: "ups".into() }).await)
+        .await
+        .unwrap();
+
+    app.command("workflow:cancel --attribute tenant=acme --limit=1 --force")
+        .await
+        .assert_successful()
+        .assert_error_output_contains(&format!("Workflow run `{waiting}` cancelled."));
+}
+
 #[derive(Queueable)]
 struct ReadBankDetails;
 
@@ -1266,7 +1284,7 @@ mod database {
     use laravel::Application;
     use laravel::config::database::ConnectionConfig as DatabaseConnection;
     use laravel::config::queue::DatabaseQueue;
-    use laravel::db::{self, AnyConnection};
+    use laravel::db::{self, Connection};
     use laravel::testing::{MakesConsoleRequests, RunsWorkflows};
     use laravel::time::ToSpan;
     use laravel::workflow;
@@ -1280,7 +1298,7 @@ mod database {
     }
 
     /// Create the workflow tables using the framework's migration macro.
-    pub(crate) async fn migrate(connection: &AnyConnection) -> laravel::Result<()> {
+    pub(crate) async fn migrate(connection: &Connection) -> laravel::Result<()> {
         for table in [
             "workflow_attributes",
             "workflow_resumes",
@@ -1291,6 +1309,17 @@ mod database {
             connection.schema().drop_if_exists(table).await?;
         }
         connection.transaction(schema::migrate).await
+    }
+
+    async fn migrate_queue(connection: &Connection) -> laravel::Result<()> {
+        migrate(connection).await?;
+        connection.query(create_table(connection.driver())).statement().await?;
+        connection
+            .query(create_failed_table(connection.driver()))
+            .statement()
+            .await?;
+
+        Ok(())
     }
 
     async fn application(url: String) -> Application {
@@ -1336,13 +1365,7 @@ mod database {
             })
             .create();
         app.scope(async || {
-            let connection = db::default_connection()?;
-            migrate(&connection).await?;
-            connection.query(create_table(connection.driver())).statement().await?;
-            connection
-                .query(create_failed_table(connection.driver()))
-                .statement()
-                .await?;
+            migrate_queue(&db::default_connection()?).await?;
 
             Onboard { user_id: 3 }.start().await?;
             BookTrip { trip_id: 4 }.start().await
@@ -1386,8 +1409,7 @@ mod database {
             .await;
         run.assert_completed_with("pro");
 
-        // A resume that arrives first is kept when the start claims the token, and a rolled-back
-        // one is never made...
+        // A claimed token keeps an early resume, and a rolled-back resume is never made...
         let early = app.workflow(Onboard { user_id: 2 }).claim("users.2.subscribed").await;
         app.scope(async || {
             let rolled_back: laravel::Result<()> = db::transaction(async |_| {
@@ -1600,13 +1622,7 @@ mod database {
 
         let id = app
             .scope(async || {
-                let connection = db::default_connection()?;
-                migrate(&connection).await?;
-                connection.query(create_table(connection.driver())).statement().await?;
-                connection
-                    .query(create_failed_table(connection.driver()))
-                    .statement()
-                    .await?;
+                migrate_queue(&db::default_connection()?).await?;
 
                 FencedRun.start().await
             })

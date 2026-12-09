@@ -29,7 +29,7 @@ use std::hash::Hash;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-pub(crate) use crate::db::{Creates, Entries, Loader, Timestamps};
+pub(crate) use crate::db::{Creates, Entries, InlineColumn, Loader, Timestamps};
 use crate::db::{Decode, FromRow, IntoExpr, Value};
 use crate::time::Timestamp;
 
@@ -75,7 +75,7 @@ pub use self::morph::{
 #[doc(hidden)]
 pub use self::query::{__Connection, __is, __query};
 #[doc(hidden)]
-pub use self::queued::__Models;
+pub use self::queued::{__Models, QueuedKey};
 #[doc(hidden)]
 pub use self::relation::__Counts;
 #[doc(hidden)]

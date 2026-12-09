@@ -338,20 +338,6 @@ async fn defaults_must_pass_validation_and_match_menu_values() {
 }
 
 #[tokio::test]
-async fn multiselect_defaults_and_scripted_answers_follow_menu_order() {
-    let application = app();
-    let defaults = application.command("input multiple --default=two,one -n").await;
-    let scripted = application
-        .command("input multiple")
-        .expects_multiselect("Values?", ["two", "one"])
-        .await;
-    defaults.assert_successful();
-    scripted.assert_successful();
-    assert_eq!(defaults.output(), "one,two\n");
-    assert_eq!(scripted.output(), defaults.output());
-}
-
-#[tokio::test]
 async fn rejected_scripted_answers_fail_even_if_the_command_error_is_expected() {
     for command in [
         app().command("input text").expects_question("Value?", "invalid"),

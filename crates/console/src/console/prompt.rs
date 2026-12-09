@@ -84,18 +84,20 @@ pub trait Suggest: Send + Sync + 'static {
 
 impl<S: AsRef<str> + Send + Sync + 'static> Suggest for Vec<S> {
     fn suggest(&self, input: &str) -> Vec<String> {
-        let values: Vec<String> = self.iter().map(|value| value.as_ref().to_owned()).collect();
-
-        cliclack::Suggest::suggest(&values, input)
+        matching(self, input)
     }
 }
 
 impl<S: AsRef<str> + Send + Sync + 'static, const N: usize> Suggest for [S; N] {
     fn suggest(&self, input: &str) -> Vec<String> {
-        let values: Vec<String> = self.iter().map(|value| value.as_ref().to_owned()).collect();
-
-        cliclack::Suggest::suggest(&values, input)
+        matching(self, input)
     }
+}
+
+fn matching(values: &[impl AsRef<str>], input: &str) -> Vec<String> {
+    let values: Vec<String> = values.iter().map(|value| value.as_ref().to_owned()).collect();
+
+    cliclack::Suggest::suggest(&values, input)
 }
 
 impl<F: Fn(&str) -> Vec<String> + Send + Sync + 'static> Suggest for F {
@@ -182,10 +184,6 @@ impl<'a, T: 'static> Prompt<'a, T> {
 }
 
 impl Prompt<'_, String> {
-    pub(super) fn text(console: &mut Console, question: String) -> Prompt<'_, String> {
-        Prompt::new(console, question, ExpectedKind::Text)
-    }
-
     /// Use this answer when the user presses Enter without typing, or when there's no interaction.
     #[must_use = "use the returned builder"]
     pub fn default(mut self, value: impl Into<String>) -> Self {
@@ -286,7 +284,7 @@ impl fmt::Debug for PasswordPrompt<'_> {
 }
 
 impl<'a> PasswordPrompt<'a> {
-    pub(super) fn new(console: &'a mut Console, question: String) -> Self {
+    fn new(console: &'a mut Console, question: String) -> Self {
         Self {
             state: PromptState::new(console, question),
         }
@@ -333,10 +331,6 @@ impl<'a> IntoFuture for PasswordPrompt<'a> {
 }
 
 impl Prompt<'_, bool> {
-    pub(super) fn confirmation(console: &mut Console, question: String) -> Prompt<'_, bool> {
-        Prompt::new(console, question, ExpectedKind::Confirmation)
-    }
-
     /// Use this answer when the user presses Enter, or when there's no interaction.
     #[must_use = "use the returned builder"]
     pub const fn default(mut self, value: bool) -> Self {
@@ -561,13 +555,11 @@ fn interact<T, I: Input<T>>(
             Ok(()) => validation.check(input, &answer).err(),
             Err(error) => Some(error.to_string()),
         };
-        match warning {
-            None => return Ok(answer),
-            Some(warning) => {
-                cliclack::log::warning(warning)?;
-                default = Some(answer);
-            }
-        }
+        let Some(warning) = warning else {
+            return Ok(answer);
+        };
+        cliclack::log::warning(warning)?;
+        default = Some(answer);
     }
 }
 
@@ -784,7 +776,7 @@ impl Answer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExpectedKind {
+enum ExpectedKind {
     Text,
     Password,
     Confirmation,
@@ -811,6 +803,28 @@ impl fmt::Debug for ExpectedPrompt {
 pub(super) struct Script {
     expected: VecDeque<ExpectedPrompt>,
     failures: Vec<String>,
+}
+
+impl Script {
+    pub(super) fn new(expected: Vec<ExpectedPrompt>) -> Self {
+        Self {
+            expected: expected.into(),
+            failures: Vec::new(),
+        }
+    }
+
+    /// The prompts that went wrong, and those the command didn't ask.
+    pub(super) fn unmet(&self) -> Vec<String> {
+        let mut unmet = self.failures.clone();
+        if !self.expected.is_empty() {
+            unmet.push(format!(
+                "the command didn't ask these expected prompts: {:?}",
+                self.expected
+            ));
+        }
+
+        unmet
+    }
 }
 
 fn next_expected(
@@ -842,7 +856,7 @@ impl Console {
     /// # Ok(()) }
     /// ```
     pub fn ask(&mut self, question: impl Into<String>) -> Prompt<'_, String> {
-        Prompt::text(self, question.into())
+        Prompt::new(self, question.into(), ExpectedKind::Text)
     }
 
     /// Ask for a password or other secret, masked as the user types.
@@ -872,7 +886,7 @@ impl Console {
     /// # Ok(()) }
     /// ```
     pub fn confirm(&mut self, question: impl Into<String>) -> Prompt<'_, bool> {
-        Prompt::confirmation(self, question.into())
+        Prompt::new(self, question.into(), ExpectedKind::Confirmation)
     }
 
     /// Ask the user to pick one option from a menu.
@@ -923,27 +937,5 @@ impl Console {
     {
         let choices = choices.into_iter().map(Into::into).collect();
         MultiselectPrompt::new(self, question.into(), choices)
-    }
-
-    pub(super) fn set_expected_prompts(&mut self, expected: Vec<ExpectedPrompt>) {
-        if !expected.is_empty() {
-            self.script = Some(Script {
-                expected: expected.into(),
-                failures: Vec::new(),
-            });
-        }
-    }
-
-    pub(super) fn collect_unmet_prompts(&self) -> Vec<String> {
-        let Some(Script { expected, failures }) = &self.script else {
-            return Vec::new();
-        };
-
-        let mut unmet = failures.clone();
-        if !expected.is_empty() {
-            unmet.push(format!("the command didn't ask these expected prompts: {expected:?}"));
-        }
-
-        unmet
     }
 }

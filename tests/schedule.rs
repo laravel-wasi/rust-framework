@@ -2007,7 +2007,7 @@ async fn scheduled_jobs_dispatch_with_queue_and_connection_overrides() {
         })
         .create();
 
-    at(&app, "2026-10-05T08:00:00Z"); // Monday 08:00 UTC
+    at(&app, "2026-10-05T08:00:00Z");
 
     let queue = app.scope(async || laravel::queue::fake()).await;
     app.command("schedule:run").await.assert_successful();
@@ -2021,8 +2021,8 @@ async fn scheduled_jobs_dispatch_with_queue_and_connection_overrides() {
     queue.assert_pushed_times::<ScheduledDigest>(2);
 }
 
-#[tokio::test]
-async fn misplaced_job_options_stop_startup() {
+#[test]
+fn misplaced_job_options_stop_startup() {
     let bad_queue = configure()
         .with_schedule(|schedule, _| {
             schedule.call(|| async {}).on_queue("emails").daily();

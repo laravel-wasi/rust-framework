@@ -1,29 +1,29 @@
 use laravel::config::database::{ConnectionConfig, Database};
 use laravel::db::schema::{Blueprint, Change, Lock, ReferentialAction, TypeKind};
-use laravel::db::{self, AnyConnection, DatabaseManager, Driver, col, values};
+use laravel::db::{self, Connection, DatabaseManager, Driver, col, values};
 
-fn connect(url: &str) -> AnyConnection {
+fn connect(url: &str) -> Connection {
     DatabaseManager::new(&Database::default(), "/tmp")
         .connect(ConnectionConfig::new(url))
         .unwrap()
 }
 
-fn sqlite() -> AnyConnection {
+fn sqlite() -> Connection {
     connect("sqlite::memory:")
 }
 
 #[cfg(feature = "database-postgres")]
-fn postgres() -> AnyConnection {
+fn postgres() -> Connection {
     connect("postgres://localhost/laravel")
 }
 
 #[cfg(feature = "database-mysql")]
-fn mysql() -> AnyConnection {
+fn mysql() -> Connection {
     connect("mysql://localhost/laravel")
 }
 
 #[cfg(feature = "database-mysql")]
-fn mariadb() -> AnyConnection {
+fn mariadb() -> Connection {
     connect("mariadb://localhost/laravel")
 }
 
@@ -121,7 +121,7 @@ fn creating_a_table_compiles_for_mysql_and_mariadb() {
 #[cfg(feature = "database-mysql")]
 #[test]
 fn mysql_options_apply_to_created_tables() {
-    let change = |db: AnyConnection| {
+    let change = |db: Connection| {
         sql(&db.schema().create("events", |table| {
             table.id();
             table.json("payload").default(db::raw!("json_object()"));
@@ -200,7 +200,7 @@ fn column_types_compile_for_postgres() {
 #[cfg(feature = "database-mysql")]
 #[test]
 fn column_types_compile_for_mysql_and_mariadb() {
-    // MariaDB has a `uuid` type, and MySQL stores UUIDs as text.
+    // MariaDB has a `uuid` type, and MySQL stores UUIDs as text...
     let expected = |uuid: &str| {
         vec![
             format!(
@@ -617,7 +617,7 @@ fn sqlite_has_no_vectors() {
 
 #[test]
 fn tables_drop_and_rename() {
-    let changes = |db: AnyConnection| {
+    let changes = |db: Connection| {
         [
             sql(&db.schema().drop("flights")),
             sql(&db.schema().drop_if_exists("analytics.flights")),
@@ -726,7 +726,7 @@ fn mysql_comments_and_mariadb_expressions_reject_backslashes() {
 
 /// Create, change, inspect, and drop tables on a real database. The tables start with `sb_`, and
 /// the contract drops them first, so it can run again on the same database.
-async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
+async fn execution_contract(db: Connection) -> laravel::Result<()> {
     let driver = db.driver();
     for table in ["sb_comments", "sb_articles", "sb_posts", "sb_users"] {
         db.schema().drop_if_exists(table).await?;
@@ -852,7 +852,7 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
         (&["user_id".to_owned()][..], "sb_users", &["id".to_owned()][..])
     );
     assert_eq!(key.on_delete, ReferentialAction::Cascade);
-    // MySQL and MariaDB restrict by default, and PostgreSQL and SQLite take no action.
+    // MySQL and MariaDB restrict by default, and PostgreSQL and SQLite take no action...
     assert!(
         matches!(key.on_update, ReferentialAction::NoAction | ReferentialAction::Restrict),
         "{key:?}"
@@ -895,7 +895,7 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
         ),
     }
 
-    // Child rows can come before their parents, and the checks are back on afterwards.
+    // Child rows can come before their parents, and the checks are back on afterwards...
     if driver != Driver::Postgres {
         db.schema()
             .without_foreign_key_constraints(async |_| {
@@ -917,8 +917,8 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
             .is_err(),
         "foreign key checks are on again"
     );
-    // Inside a transaction, such as a seeder's, the callback runs in a savepoint, and PostgreSQL
-    // checks the references it deferred when it ends.
+    // Inside a transaction, such as a seeder's, the callback runs in a savepoint, and PostgreSQL...
+    // checks the references it deferred when it ends...
     {
         db.transaction(async |_| {
             db.schema()
@@ -965,7 +965,7 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
     posts().filter(col("user_id").eq(900)).delete().await?;
     db.table("sb_users").filter(col("id").eq(900)).delete().await?;
 
-    // SQLite rebuilds `sb_users` to change a column. Dropping the old table mustn't cascade to the post.
+    // SQLite rebuilds `sb_users` to change a column. Dropping the old table mustn't cascade to the post...
     db.schema()
         .alter("sb_users", |table| {
             table.string("name").length(100).nullable().change();
@@ -1096,7 +1096,7 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
         );
     }
 
-    // Adding an enumeration value and widening an auto-incrementing key are common changes.
+    // Adding an enumeration value and widening an auto-incrementing key are common changes...
     db.schema().drop_if_exists("sb_tickets").await?;
     db.schema()
         .create("sb_tickets", |table| {
@@ -1147,7 +1147,7 @@ async fn execution_contract(db: AnyConnection) -> laravel::Result<()> {
 }
 
 /// Changes in a transaction roll back with it on PostgreSQL and SQLite.
-async fn transaction_contract(db: AnyConnection) -> laravel::Result<()> {
+async fn transaction_contract(db: Connection) -> laravel::Result<()> {
     db.schema().drop_if_exists("sb_tags").await?;
     let failed = db
         .transaction(async |tx| {
@@ -1466,8 +1466,8 @@ async fn ulid_lookups_use_the_columns_index_on_postgres() -> laravel::Result<()>
         Some(id)
     );
 
-    // With sequential scans off, the table's size doesn't decide the plan: an index the condition
-    // can use shows as an index condition, and one it can't as a filter.
+    // With sequential scans off, the table's size doesn't decide the plan: an index the condition...
+    // can use shows as an index condition, and one it can't as a filter...
     let plans = db
         .transaction(async |tx| {
             tx.query("SET LOCAL enable_seqscan = off").statement().await?;
@@ -1491,7 +1491,7 @@ async fn ulid_lookups_use_the_columns_index_on_postgres() -> laravel::Result<()>
 
 /// Each column type reads back as its Rust type on every database. Timestamps read as both
 /// `Timestamp` and `DateTime`, whether or not the column stores a time zone.
-async fn column_values_round_trip(db: AnyConnection) -> laravel::Result<()> {
+async fn column_values_round_trip(db: Connection) -> laravel::Result<()> {
     use laravel::numeric::Decimal;
     use laravel::time::Timestamp;
     use laravel::time::civil::DateTime;

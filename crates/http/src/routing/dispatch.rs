@@ -2,8 +2,8 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::extract::Request;
-use axum::response::{IntoResponse, Response};
-use http::{Method, StatusCode, header};
+use axum::response::Response;
+use http::{HeaderValue, Method, header};
 use tower::ServiceExt;
 
 use super::domain::Domain;
@@ -34,6 +34,7 @@ async fn dispatch(mut request: Request, routes: Arc<Vec<HostRoutes>>) -> Result<
     let mut fallback = None;
     let mut generic = None;
     let mut selected = None;
+    let mut refused = None;
     for routes in routes.iter() {
         let params = if let Some(domain) = &routes.domain {
             match domain.captures(host) {
@@ -61,6 +62,12 @@ async fn dispatch(mut request: Request, routes: Arc<Vec<HostRoutes>>) -> Result<
                 }
                 continue;
             }
+            if refused
+                .as_ref()
+                .is_none_or(|(domainless, _, _)| *domainless && routes.domain.is_some())
+            {
+                refused = Some((routes.domain.is_none(), routes, params.clone()));
+            }
             allowed.extend(methods.iter().map(|(method, _)| method.clone()));
             if methods.iter().any(|(method, _)| method == Method::GET) {
                 allowed.push(Method::HEAD);
@@ -85,8 +92,13 @@ async fn dispatch(mut request: Request, routes: Arc<Vec<HostRoutes>>) -> Result<
         return selected.router.clone().oneshot(request).await;
     }
 
-    if !allowed.is_empty() {
-        return Ok(method_not_allowed(request.method(), allowed));
+    // The host whose route refused the method answers, so an API route's `405` is JSON, and the...
+    // response allows the methods of every host...
+    if let Some((_, refused, params)) = refused {
+        request.extensions_mut().insert(DomainParams(params));
+        let mut response = refused.router.clone().oneshot(request).await?;
+        response.headers_mut().insert(header::ALLOW, allow(allowed));
+        return Ok(response);
     }
 
     let (selected, params) = fallback.map_or_else(
@@ -97,19 +109,10 @@ async fn dispatch(mut request: Request, routes: Arc<Vec<HostRoutes>>) -> Result<
     selected.router.clone().oneshot(request).await
 }
 
-fn method_not_allowed(method: &Method, mut allowed: Vec<Method>) -> Response {
+fn allow(mut allowed: Vec<Method>) -> HeaderValue {
     allowed.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     allowed.dedup();
     let allowed = allowed.iter().map(Method::as_str).collect::<Vec<_>>().join(", ");
 
-    let mut response = if method == Method::OPTIONS {
-        StatusCode::OK.into_response()
-    } else {
-        crate::abort(405).into_response()
-    };
-    response.headers_mut().insert(
-        header::ALLOW,
-        allowed.parse().expect("HTTP methods form a valid header"),
-    );
-    response
+    allowed.parse().expect("HTTP methods form a valid header")
 }

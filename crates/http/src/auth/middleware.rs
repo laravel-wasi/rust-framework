@@ -6,8 +6,7 @@ use http::{Method, StatusCode};
 
 use super::{AuthCache, INTENDED, Registry, RequestGuard, RequestUser};
 use crate::error::{Error, Result};
-use crate::http::{Middleware, Next};
-use crate::http::{Redirect, Request, Response};
+use crate::http::{Middleware, Next, Redirect, Request, Response};
 use crate::routing::url::route_to;
 
 /// Middleware that lets through only users the session guard logged in.
@@ -148,9 +147,7 @@ impl<G: RequestGuard> Middleware for AuthenticateVia<G> {
                 return Err(unauthenticated());
             };
 
-            let context_cache = crate::context::Context::current()
-                .map(|context| crate::context::Internals::local::<AuthCache>(&context));
-            if let Some(cache) = request.extension::<AuthCache>().or(context_cache.as_deref()) {
+            if let Some(cache) = AuthCache::of(&request.parts().extensions) {
                 cache.forget::<G::User>();
             }
             RequestUser::insert(request.extensions_mut(), user);

@@ -131,8 +131,8 @@ fn scope(child: TypeId, param: &__Parameter, parent: &__Parameter) -> Result<Opt
             .find(|scope| scope.side == side && scope.field == field)
             .copied()
     };
-    // A filtered relationship next to an unfiltered one, such as `Team::admins` next to
-    // `Team::members`, holds some of its rows, so the unfiltered one owns the child.
+    // A filtered relationship next to an unfiltered one holds only a subset, so the unfiltered...
+    // one owns the child...
     let only = |side: __Side| {
         let sides: Vec<&__RouteScope> = between.iter().filter(|scope| scope.side == side).copied().collect();
         let unfiltered: Vec<&__RouteScope> = sides.iter().filter(|scope| !scope.filtered).copied().collect();

@@ -1,19 +1,13 @@
 use std::fmt;
-use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
 
-use log::LevelFilter;
-use sqlx_core::connection::{ConnectOptions, LogSettings};
-use sqlx_core::error::Error;
 use url::Url;
 
-use crate::connection::WasiConnection;
 use crate::memory::MemorySqlTransport;
-use crate::transport::{SqlTransport, get_transport};
+use crate::transport::{SqlError, SqlTransport, get_transport};
 
-/// Connection options for [`crate::WasiDb`].
+/// Connection options for a WASI/Workers SQLite-dialect transport connection.
 ///
 /// Connections either hold an explicit [`SqlTransport`] (via [`Self::from_transport`] or
 /// [`Self::in_memory`]) or resolve a named transport registered with
@@ -24,7 +18,6 @@ pub struct WasiConnectOptions {
     pub(crate) name: String,
     pub(crate) scheme: String,
     pub(crate) transport: Option<Arc<dyn SqlTransport>>,
-    pub(crate) log_settings: LogSettings,
 }
 
 impl fmt::Debug for WasiConnectOptions {
@@ -45,7 +38,6 @@ impl WasiConnectOptions {
             name: name.into(),
             scheme: "wasi-sqlite".to_owned(),
             transport: None,
-            log_settings: LogSettings::default(),
         }
     }
 
@@ -56,7 +48,6 @@ impl WasiConnectOptions {
             name: name.into(),
             scheme: "wasi-sqlite".to_owned(),
             transport: Some(transport),
-            log_settings: LogSettings::default(),
         }
     }
 
@@ -75,61 +66,29 @@ impl WasiConnectOptions {
         &self.name
     }
 
+    /// URL scheme (e.g. `"wasi-sqlite"`, `"d1"`, `"sqlite"`).
+    #[must_use]
+    pub fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
     /// Inline [`SqlTransport`] attached directly to these options, if any.
     #[must_use]
     pub fn transport(&self) -> Option<&Arc<dyn SqlTransport>> {
         self.transport.as_ref()
     }
 
-    /// Resolve the backing [`SqlTransport`] for these options.
+    /// Parse options from a [`Url`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Configuration`] when no inline transport was provided and no transport is
-    /// registered under `self.name`.
-    pub fn resolve_transport(&self) -> Result<Arc<dyn SqlTransport>, Error> {
-        if let Some(transport) = &self.transport {
-            return Ok(Arc::clone(transport));
-        }
-        if self.name == ":memory:" || self.name == "memory" {
-            return Ok(Arc::new(MemorySqlTransport::new()));
-        }
-        get_transport(&self.name).ok_or_else(|| {
-            Error::Configuration(
-                format!(
-                    "no SQL transport registered for `{}` (call `sqlx_wasi::register_transport` \
-                     or construct `WasiConnectOptions::from_transport`)",
-                    self.name
-                )
-                .into(),
-            )
-        })
-    }
-}
-
-impl FromStr for WasiConnectOptions {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let trimmed = s.trim();
-        if trimmed == "wasi-sqlite::memory:" || trimmed == "sqlite::memory:" || trimmed == "d1::memory:" {
-            return Ok(Self::in_memory());
-        }
-        let url = Url::parse(trimmed)
-            .map_err(|err| Error::Configuration(format!("invalid WASI SQL URL `{s}`: {err}").into()))?;
-        Self::from_url(&url)
-    }
-}
-
-impl ConnectOptions for WasiConnectOptions {
-    type Connection = WasiConnection;
-
-    fn from_url(url: &Url) -> Result<Self, Error> {
+    /// Returns [`SqlError::Unsupported`] when the URL scheme is not `wasi-sqlite`, `d1`, or `sqlite`.
+    pub fn from_url(url: &Url) -> Result<Self, SqlError> {
         let scheme = url.scheme();
         if !matches!(scheme, "wasi-sqlite" | "d1" | "sqlite") {
-            return Err(Error::Configuration(
-                format!("unsupported WASI SQL URL scheme `{scheme}`").into(),
-            ));
+            return Err(SqlError::Unsupported(format!(
+                "unsupported WASI SQL URL scheme `{scheme}`"
+            )));
         }
 
         let host = url.host_str().unwrap_or("");
@@ -152,31 +111,41 @@ impl ConnectOptions for WasiConnectOptions {
             name,
             scheme: scheme.to_owned(),
             transport: None,
-            log_settings: LogSettings::default(),
         })
     }
 
-    fn to_url_lossy(&self) -> Url {
-        let encoded = format!("{}://{}", self.scheme, self.name);
-        Url::parse(&encoded)
-            .unwrap_or_else(|_| Url::parse("wasi-sqlite://default").expect("static fallback URL is valid"))
+    /// Resolve the backing [`SqlTransport`] for these options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqlError::NoSuchDatabase`] when no inline transport was provided and no transport
+    /// is registered under `self.name`.
+    pub fn resolve_transport(&self) -> Result<Arc<dyn SqlTransport>, SqlError> {
+        if let Some(transport) = &self.transport {
+            return Ok(Arc::clone(transport));
+        }
+        if self.name == ":memory:" || self.name == "memory" {
+            return Ok(Arc::new(MemorySqlTransport::new()));
+        }
+        get_transport(&self.name).ok_or_else(|| {
+            SqlError::NoSuchDatabase(format!(
+                "{} (call `sqlx_wasi::register_transport` or construct `WasiConnectOptions::from_transport`)",
+                self.name
+            ))
+        })
     }
+}
 
-    fn connect(&self) -> impl Future<Output = Result<Self::Connection, Error>> + Send + '_ {
-        let result = self.resolve_transport().map(|transport| {
-            let session = transport.open_session().unwrap_or(transport);
-            WasiConnection::new(session, self.log_settings.clone())
-        });
-        async move { result }
-    }
+impl FromStr for WasiConnectOptions {
+    type Err = SqlError;
 
-    fn log_statements(mut self, level: LevelFilter) -> Self {
-        self.log_settings.log_statements(level);
-        self
-    }
-
-    fn log_slow_statements(mut self, level: LevelFilter, duration: Duration) -> Self {
-        self.log_settings.log_slow_statements(level, duration);
-        self
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed == "wasi-sqlite::memory:" || trimmed == "sqlite::memory:" || trimmed == "d1::memory:" {
+            return Ok(Self::in_memory());
+        }
+        let url =
+            Url::parse(trimmed).map_err(|err| SqlError::Unsupported(format!("invalid WASI SQL URL `{s}`: {err}")))?;
+        Self::from_url(&url)
     }
 }
