@@ -291,8 +291,8 @@ mod tests {
             );
             assert_eq!(
                 app.routes().len(),
-                4,
-                "each provider's route and the workflow resume route"
+                5,
+                "each provider's route, the API fallback, and the workflow resume route"
             );
             console.line("booted");
             Ok(())

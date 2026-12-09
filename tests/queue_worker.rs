@@ -260,7 +260,7 @@ async fn application_with(url: impl Into<String>, configure: impl FnOnce(&mut Co
         let connection = db::default_connection()?;
         for table in ["jobs", "failed_jobs"] {
             connection
-                .query(db::sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
+                .query(db::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
                 .statement()
                 .await?;
         }
@@ -301,7 +301,7 @@ async fn dispatch<J: laravel::queue::Job>(app: &Application, job: J) -> JobId {
 async fn statement(app: &Application, sql: &str) {
     app.scope(async || {
         db::default_connection()?
-            .query(db::sqlx::AssertSqlSafe(sql.to_owned()))
+            .query(db::AssertSqlSafe(sql.to_owned()))
             .statement()
             .await
     })
@@ -614,6 +614,58 @@ async fn mysql_queues_push_and_work_jobs() {
 }
 
 #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+async fn skip_locked_contract(app: &Application) {
+    dispatch(app, Note("first".into())).await;
+    dispatch(app, Note("second".into())).await;
+
+    let tx = app
+        .scope(async || {
+            let connection = db::default_connection()?;
+            let mut tx = connection.begin().await?;
+            let locked = tx
+                .query("SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE")
+                .select_one()
+                .await?;
+            assert!(locked.is_some(), "the first job should exist to lock");
+            Ok::<_, laravel::Error>(tx)
+        })
+        .await
+        .unwrap();
+
+    // With `SKIP LOCKED`, the worker skips the row `tx` locked and claims the second job right away...
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        app.command("queue:work --stop-when-empty --max-jobs=1"),
+    )
+    .await
+    .expect("the worker should skip the locked job instead of waiting for its lock")
+    .assert_successful();
+    assert_eq!(records(app).await, ["second"]);
+
+    app.scope(async || tx.rollback().await).await.unwrap();
+
+    work(app, "").await.assert_successful();
+    assert_eq!(records(app).await, ["second", "first"]);
+    assert!(rows(app).await.is_empty());
+
+    // Eight concurrent workers claim distinct jobs without losing or duplicating any...
+    for index in 0..16 {
+        dispatch(app, Note(format!("job-{index}"))).await;
+    }
+    work(app, "--concurrency=8").await.assert_successful();
+    let mut ran: Vec<_> = records(app)
+        .await
+        .into_iter()
+        .filter(|entry| entry.starts_with("job-"))
+        .collect();
+    ran.sort();
+    let mut expected: Vec<_> = (0..16).map(|index| format!("job-{index}")).collect();
+    expected.sort();
+    assert_eq!(ran, expected);
+    assert!(rows(app).await.is_empty());
+}
+
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 async fn database_contracts(url: String) {
     let app = crate::queue::database::application(url.clone()).await;
     crate::queue::database::push_contract(&app).await;
@@ -622,6 +674,8 @@ async fn database_contracts(url: String) {
     let app = application(url.clone()).await;
     sizes_contract(&app).await;
     worker_contract(&app).await;
+    let app = application(url.clone()).await;
+    skip_locked_contract(&app).await;
     #[cfg(feature = "database-sqlite")]
     crate::queue_batches::concurrent_completion_contract(&crate::queue_batches::application(url, "database").await)
         .await;

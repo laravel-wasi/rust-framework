@@ -1,8 +1,50 @@
-use serde::Serialize;
-use sqlx::types::Json;
+//! JSON wrapper and collection binding helpers.
 
-use super::Value;
-use super::value::{EncodedJson, JsonPayload, Nullable};
+use std::ops::{Deref, DerefMut};
+
+use serde::{Deserialize, Serialize};
+
+use super::value::{EncodedJson, JsonPayload, Nullable, Value};
+
+/// A wrapper that binds any serializable value as JSON and decodes a JSON column into any
+/// deserializable type.
+///
+/// `Json(None::<i64>)` binds JSON `null`, and `None::<Json<i64>>` binds SQL NULL.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Json<T>(pub T);
+
+impl<T> From<T> for Json<T> {
+    fn from(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> Deref for Json<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for Json<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> AsRef<T> for Json<T> {
+    fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> AsMut<T> for Json<T> {
+    fn as_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
 
 /// A type whose `Vec`, slice, or array binds as a JSON array.
 ///

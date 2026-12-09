@@ -188,30 +188,30 @@ impl Decimal {
 fn digits_mod(digits: &str, modulus: &BigUint) -> BigUint {
     if let Ok(modulus) = u64::try_from(modulus) {
         let modulus = u128::from(modulus);
-        let mut remainder = 0_u128;
-        for chunk in digits.as_bytes().chunks(18) {
-            let mut value = 0_u64;
-            let mut scale = 1_u64;
-            for &byte in chunk {
-                value = value * 10 + u64::from(byte - b'0');
-                scale *= 10;
-            }
-            remainder = (remainder * u128::from(scale) + u128::from(value)) % modulus;
-        }
+        let remainder = digits.as_bytes().chunks(18).fold(0_u128, |remainder, chunk| {
+            let (value, scale) = parse_digit_chunk(chunk);
+            (remainder * u128::from(scale) + u128::from(value)) % modulus
+        });
         return BigUint::from(remainder);
     }
 
-    let mut remainder = BigUint::default();
-    for chunk in digits.as_bytes().chunks(18) {
-        let mut value = 0_u64;
-        let mut scale = 1_u64;
-        for &byte in chunk {
-            value = value * 10 + u64::from(byte - b'0');
-            scale *= 10;
-        }
-        remainder = (remainder * scale + value) % modulus;
+    digits
+        .as_bytes()
+        .chunks(18)
+        .fold(BigUint::default(), |remainder, chunk| {
+            let (value, scale) = parse_digit_chunk(chunk);
+            (remainder * scale + value) % modulus
+        })
+}
+
+fn parse_digit_chunk(chunk: &[u8]) -> (u64, u64) {
+    let mut value = 0_u64;
+    let mut scale = 1_u64;
+    for &byte in chunk {
+        value = value * 10 + u64::from(byte - b'0');
+        scale *= 10;
     }
-    remainder
+    (value, scale)
 }
 
 fn parse_exponent(text: &str) -> Option<i64> {

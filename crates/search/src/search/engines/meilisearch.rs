@@ -1,12 +1,8 @@
-//! [Meilisearch](https://www.meilisearch.com/docs/reference/api/overview), as Scout's
-//! `MeilisearchEngine` writes and searches its indexes.
+//! [Meilisearch](https://www.meilisearch.com/docs/reference/api/overview) indexes.
 
 use serde_json::{Map, Value as Json, json};
 
-use super::{
-    found, meaning, merge, missing, needs_embeddings, segment as encode, semantic_ratio, successful, text_fields,
-    window,
-};
+use super::{found, meaning, missing, needs_embeddings, segment, semantic_ratio, successful, text_fields, window};
 use crate::Result;
 use crate::http::client::{self, PendingRequest};
 use crate::search::config::{MeilisearchEmbedder, MeilisearchEngine as Settings};
@@ -35,7 +31,7 @@ impl Meilisearch {
     }
 
     fn index_url(&self, name: &str, path: &str) -> String {
-        self.url(&format!("/indexes/{}{path}", encode(name)))
+        self.url(&format!("/indexes/{}{path}", segment(name)))
     }
 }
 
@@ -49,7 +45,7 @@ impl Engine for Meilisearch {
             .map(|document| {
                 let mut object = document.fields.clone();
                 object.insert(index.key.to_owned(), document.key.clone());
-                // Meilisearch reads a userProvided embedder's vectors from `_vectors`, and `null`
+                // Meilisearch reads a userProvided embedder's vectors from `_vectors`, and `null`...
                 // for a row without one...
                 if index.dimensions.is_some() {
                     let vector = object.remove(EMBEDDING_COLUMN).unwrap_or(Json::Null);
@@ -89,15 +85,15 @@ impl Engine for Meilisearch {
                 .iter()
                 .map(|sort| format!("{}:{}", sort.field, if sort.descending { "desc" } else { "asc" }))
                 .collect();
-            // Meilisearch lists rows that tie on the order in its own order, so the key breaks the
-            // tie, newest first, as on the `database` engine.
+            // Meilisearch lists rows that tie on the order in its own order, so the key breaks the...
+            // tie, newest first, as on the `database` engine...
             if !search.sort.iter().any(|sort| sort.field == index.key) {
                 sort.push(format!("{}:desc", index.key));
             }
             body.insert("sort".into(), json!(sort));
         }
         self.semantic(index, search, &mut body)?;
-        // `page` and `hitsPerPage` make Meilisearch count every match, so `totalHits` is exact.
+        // `page` and `hitsPerPage` make Meilisearch count every match, so `totalHits` is exact...
         if limit > 0 && offset % limit == 0 {
             body.insert("hitsPerPage".into(), json!(limit));
             body.insert("page".into(), json!(offset / limit + 1));
@@ -106,7 +102,7 @@ impl Engine for Meilisearch {
             body.insert("limit".into(), json!(limit));
         }
         body.insert("attributesToRetrieve".into(), json!([index.key]));
-        merge(&mut body, search);
+        body.extend(search.options.clone());
 
         let request = client::post(self.index_url(&index.name, "/search")).json(body);
         let Some(response) = found(self.request(request).send().await)? else {
@@ -134,7 +130,7 @@ impl Engine for Meilisearch {
         Ok(())
     }
 
-    /// Create the index when it's missing, and send the settings the marks derive, as Scout does.
+    /// Create the index when it's missing, and send the settings the marks derive.
     /// `sort` moves ahead of the index's other ranking rules, so `order_by` decides the order and
     /// relevance only breaks ties. An embedder goes only when it differs from the index's, so
     /// changing only its API key doesn't embed the documents again. The command waits for each
@@ -144,7 +140,7 @@ impl Engine for Meilisearch {
         if found(self.request(existing).send().await)?.is_none() {
             let create = client::post(self.url("/indexes")).json(json!({ "uid": index.name, "primaryKey": index.key }));
             let task: Json = successful(self.request(create).send().await)?.json()?;
-            // The index exists once Meilisearch runs the task that creates it, and the settings
+            // The index exists once Meilisearch runs the task that creates it, and the settings...
             // below are the new index's...
             self.finished(&task["taskUid"], &format!("create index `{}`", index.name))
                 .await?;
@@ -181,8 +177,8 @@ impl Engine for Meilisearch {
     }
 
     async fn delete_index(&self, name: &str) -> Result<bool> {
-        // Meilisearch accepts the deletion of a missing index as a task that fails later, so ask
-        // first.
+        // Meilisearch accepts the deletion of a missing index as a task that fails later, so ask...
+        // first...
         let existing = client::get(self.index_url(name, ""));
         if found(self.request(existing).send().await)?.is_none() {
             return Ok(false);
@@ -195,7 +191,7 @@ impl Engine for Meilisearch {
 }
 
 impl Meilisearch {
-    /// Add the parameters of a semantic or hybrid search to `body`, as Scout does: the embedder
+    /// Add the parameters of a semantic or hybrid search to `body`: the embedder
     /// with its semantic ratio, 1 for a semantic search and the semantic weight's share of both
     /// weights for a hybrid one, the terms' embedding when the application embeds, and the least
     /// similarity, when the search sets one, as the ranking score threshold.

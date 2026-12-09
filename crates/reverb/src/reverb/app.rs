@@ -130,7 +130,7 @@ impl App {
         }
         drop(locked);
 
-        // Lock the shard first, as everything else does, then check the channel is still empty
+        // Lock the shard first, as everything else does, then check the channel is still empty...
         // and wasn't already forgotten and replaced...
         let mut shard = self.channels.lock(name);
         if shard.get(name).is_some_and(|current| Arc::ptr_eq(current, channel)) && lock(channel).is_empty() {

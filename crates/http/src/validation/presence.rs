@@ -4,10 +4,7 @@ use super::{Field, blank};
 use crate::http::input::InputValue;
 
 pub(super) fn filled_when_present(field: &Field<'_>) -> Option<Message> {
-    (!field.is_present() || field.is_filled())
-        .then_some(())
-        .is_none()
-        .then(|| Message::rule("filled"))
+    (field.is_present() && !field.is_filled()).then(|| Message::rule("filled"))
 }
 
 pub(super) fn prohibits(field: &Field<'_>, others: &[String]) -> Option<Message> {

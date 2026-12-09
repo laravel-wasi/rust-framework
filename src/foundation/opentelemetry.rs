@@ -7,8 +7,8 @@ use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::resource::TelemetryResourceDetector;
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use tracing::Level;
-use tracing_subscriber::Layer;
 use tracing_subscriber::filter::{FilterExt, filter_fn};
+use tracing_subscriber::{EnvFilter, Layer};
 
 use super::logging::{BoxedLayer, LoggingError};
 use crate::config::{self, Config};
@@ -24,7 +24,7 @@ pub(super) fn exporter(config: &Config) -> Result<Option<SdkTracerProvider>, Log
         return Ok(None);
     };
 
-    // The config holds decoded values, and `with_headers` decodes them again, so a value's `%`
+    // The config holds decoded values, and `with_headers` decodes them again, so a value's `%`...
     // stays literal only when it's encoded...
     let headers: HashMap<String, String> = otel
         .headers
@@ -88,10 +88,10 @@ fn sampler(sampler: config::opentelemetry::Sampler) -> Sampler {
 
 pub(super) fn layer(provider: &SdkTracerProvider, config: &Config) -> BoxedLayer {
     let spans = filter_fn(|metadata| metadata.is_span() && *metadata.level() <= Level::DEBUG);
-    let events = config.logging.level.filter().and(filter_fn(|metadata| {
+    let events = EnvFilter::new(config.logging.level.as_str()).and(filter_fn(|metadata| {
         metadata.is_event() && exports_as_written(metadata)
     }));
-    let framework_events = config.logging.level.filter().and(filter_fn(|metadata| {
+    let framework_events = EnvFilter::new(config.logging.level.as_str()).and(filter_fn(|metadata| {
         metadata.is_event() && is_framework(metadata.target())
     }));
     // A filtered layer looks up only the spans its filter enables, so this one enables them too...
@@ -281,7 +281,7 @@ impl tracing::field::Visit for EventFields<'_> {
 
 pub(super) fn shut_down(provider: &SdkTracerProvider) {
     if let Err(error) = provider.shutdown() {
-        crate::foundation::telemetry::logging(
+        telemetry::logging(
             &error,
             || tracing::warn!(target: "laravel::opentelemetry", %error, "Spans couldn't be exported before exiting"),
         );

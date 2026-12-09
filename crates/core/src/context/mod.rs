@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use serde_json::{Map, Value};
 
 #[doc(hidden)]
-pub use self::body::InContext;
+pub use self::body::{CutOff, InContext};
 use self::locals::Locals;
 use self::once::Memos;
 pub use self::once::{once, once_for};
@@ -87,7 +87,7 @@ pub struct App {
     pub lottery_draws: crate::lottery::Draws,
     /// The kind of process that runs the application, once a server, worker, or command that runs
     /// ticks starts.
-    pub host: std::sync::OnceLock<crate::foundation::Host>,
+    pub host: OnceLock<crate::foundation::Host>,
     /// What the rest of the framework builds for the application, one value per type, such as its
     /// route table and its views. [`Context::part`] reads them.
     pub parts: TypeMap,
@@ -179,21 +179,18 @@ impl LazyOrigin {
 
     #[must_use]
     pub fn into_string(mut self) -> String {
-        if let Some(s) = self.formatted.take() {
-            return s;
-        }
-        format!("{}://{}", self.scheme_str(), self.host_str())
+        self.formatted
+            .take()
+            .unwrap_or_else(|| format!("{}://{}", self.scheme_str(), self.host_str()))
     }
 }
 
 impl From<String> for LazyOrigin {
     fn from(origin: String) -> Self {
-        let formatted = OnceLock::new();
-        let _ = formatted.set(origin);
         Self {
             scheme: OriginScheme::Http,
             host: OriginHost::Static("localhost"),
-            formatted,
+            formatted: OnceLock::from(origin),
         }
     }
 }
@@ -820,11 +817,23 @@ impl App {
             shutdown: Shutdown::default(),
             clock: Clock::default(),
             lottery_draws: crate::lottery::Draws::default(),
-            host: std::sync::OnceLock::new(),
+            host: OnceLock::new(),
             parts: TypeMap::default(),
             config,
         })
     }
+}
+
+/// Returns `T` from `extensions`, or reads it from the active [`Context`] when present.
+pub fn from_request_or_context<T: Clone + Send + Sync + 'static>(
+    extensions: &http::Extensions,
+    from_context: impl FnOnce(&Context) -> T,
+) -> Option<T> {
+    if let Some(value) = extensions.get::<T>() {
+        return Some(value.clone());
+    }
+
+    Context::with_current(from_context)
 }
 
 impl fmt::Debug for Context {

@@ -34,7 +34,6 @@ mod drivers;
 mod fake;
 mod providers;
 
-use crate::session::SessionInternals as _;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -56,7 +55,7 @@ use crate::config::social::{Credentials, Social};
 use crate::context::{Context, Internals};
 use crate::http::Redirect;
 use crate::http::client::Client;
-use crate::session::Session;
+use crate::session::{Session, SessionInternals as _};
 use crate::time::Timestamp;
 
 static CLIENT: LazyLock<Client> = LazyLock::new(Client::for_provider);
@@ -141,8 +140,10 @@ impl fmt::Display for Provider {
 
 #[cfg(feature = "database")]
 mod database {
+    use std::borrow::Cow;
+
     use super::Provider;
-    use crate::db::{AnyRow, Decode, JsonElement, Nullable, Value};
+    use crate::db::{Decode, JsonElement, Nullable, Row, Value};
 
     impl JsonElement for Provider {}
 
@@ -160,18 +161,18 @@ mod database {
 
     impl<'a> From<&'a Provider> for Value<'a> {
         fn from(provider: &'a Provider) -> Self {
-            Self::Text(Some(std::borrow::Cow::Borrowed(provider.as_str())))
+            Self::Text(Some(Cow::Borrowed(provider.as_str())))
         }
     }
 
     impl<'a> From<&&'a Provider> for Value<'a> {
         fn from(provider: &&'a Provider) -> Self {
-            Self::Text(Some(std::borrow::Cow::Borrowed(provider.as_str())))
+            (*provider).into()
         }
     }
 
     impl Decode for Provider {
-        fn decode(row: &AnyRow, index: usize) -> crate::Result<Self> {
+        fn decode(row: &Row, index: usize) -> crate::Result<Self> {
             String::decode(row, index).map(Self::from)
         }
     }

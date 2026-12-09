@@ -166,7 +166,7 @@ async fn requests_are_logged_once_their_response_is_sent_or_the_client_leaves() 
         }
         panic!("no line for {path}: {:#?}", lines.json());
     };
-    // Read the response's first bytes, if any, and leave.
+    // Read the response's first bytes, if any, and leave...
     let leave = async |path: &str| {
         let mut client = loop {
             match tokio::net::TcpStream::connect(address).await {

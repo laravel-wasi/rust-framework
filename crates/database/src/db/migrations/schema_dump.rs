@@ -1,14 +1,14 @@
+//! Schema dumps: `schema:dump` writes the database's schema to a file with the database's own
+//! command-line client, and `migrate` loads it into a database that no migration has run on.
+
 #![cfg_attr(
     not(any(
-        feature = "database-sqlite",
         feature = "database-postgres",
-        feature = "database-mysql"
+        feature = "database-mysql",
+        feature = "database-sqlite"
     )),
     allow(dead_code, unused_imports, unused_variables, unreachable_code)
 )]
-
-//! Schema dumps: `schema:dump` writes the database's schema to a file with the database's own
-//! command-line client, and `migrate` loads it into a database that no migration has run on.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -22,8 +22,12 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt as _;
 
 use crate::Result;
-use crate::db::sqlx::{self, ConnectOptions as _};
-use crate::db::{AnyConnection, Backend as _, Driver};
+#[cfg(feature = "database-postgres")]
+use crate::config::database::SslMode;
+#[cfg(feature = "database-sqlite")]
+use crate::db::AssertSqlSafe;
+use crate::db::driver::DriverOptions;
+use crate::db::{Connection, Driver};
 
 /// The schema dumps compiled into the application, one per connection, built by
 /// [`schema!`](crate::db::schema!).
@@ -139,9 +143,9 @@ impl SchemaFile {
 ///
 /// Returns an error when the database's client isn't installed or fails, or the file can't be
 /// written.
-pub async fn dump(connection: &AnyConnection, path: &Path, migration_data: bool) -> Result<()> {
+pub async fn dump(connection: &Connection, path: &Path, migration_data: bool) -> Result<()> {
     #[cfg(feature = "database-wasi")]
-    if matches!(connection, AnyConnection::Wasi(_)) {
+    if connection.is_wasi() {
         return Err(crate::error::fail(
             "schema dump is not supported on WASI transport connections",
         ));
@@ -221,7 +225,7 @@ pub async fn dump(connection: &AnyConnection, path: &Path, migration_data: bool)
 /// `sqlite3`'s schema without SQLite's own tables or the shadow tables of virtual tables, which
 /// creating the virtual table creates, then the `migrations` table's `INSERT` statements.
 #[cfg(feature = "database-sqlite")]
-async fn dump_sqlite(connection: &AnyConnection, migration_data: bool) -> Result<Vec<u8>> {
+async fn dump_sqlite(connection: &Connection, migration_data: bool) -> Result<Vec<u8>> {
     let client = Client::sqlite(connection)?;
     let schema = client.run("sqlite3", &[".schema --indent"], None).await?;
     let internal = regex::Regex::new(r"(?is)CREATE TABLE sqlite_.+?\);[\r\n]+").expect("the pattern is valid");
@@ -268,11 +272,11 @@ async fn dump_sqlite(connection: &AnyConnection, migration_data: bool) -> Result
 ///
 /// Returns an error when the database's client isn't installed or fails, or a statement in the
 /// dump fails.
-pub async fn load(connection: &AnyConnection, dump: &SchemaFile) -> Result<()> {
+pub async fn load(connection: &Connection, dump: &SchemaFile) -> Result<()> {
     #[cfg(feature = "database-wasi")]
-    if matches!(connection, AnyConnection::Wasi(_)) {
+    if connection.is_wasi() {
         let sql = String::from_utf8_lossy(dump.contents()).into_owned();
-        connection.query(sqlx::AssertSqlSafe(sql)).unprepared().await?;
+        connection.query(crate::db::AssertSqlSafe(sql)).unprepared().await?;
         return Ok(());
     }
     match connection.driver() {
@@ -288,8 +292,8 @@ pub async fn load(connection: &AnyConnection, dump: &SchemaFile) -> Result<()> {
                 let options = ["--no-owner", "--no-acl", "--clean", "--if-exists"];
                 client.run("pg_restore", &options, stdin).await?;
             }
-            // The load replaced tables that pooled connections may have prepared statements for,
-            // and PostgreSQL refuses a prepared statement whose table changed shape.
+            // The load replaced tables that pooled connections may have prepared statements for...
+            // and PostgreSQL refuses a prepared statement whose table changed shape...
             connection.disconnect();
         }
         #[cfg(feature = "database-mysql")]
@@ -303,7 +307,7 @@ pub async fn load(connection: &AnyConnection, dump: &SchemaFile) -> Result<()> {
             let client = Client::sqlite(connection)?;
             if client.in_memory {
                 let sql = String::from_utf8_lossy(dump.contents()).into_owned();
-                connection.query(sqlx::AssertSqlSafe(sql)).unprepared().await?;
+                connection.query(AssertSqlSafe(sql)).unprepared().await?;
             } else {
                 client.run("sqlite3", &[], Some(dump.contents())).await?;
             }
@@ -369,27 +373,36 @@ impl Client {
     /// `pg_dump`, `psql`, and `pg_restore` take the password from `PGPASSWORD` and the TLS mode
     /// from `PGSSLMODE`.
     #[cfg(feature = "database-postgres")]
-    fn postgres(connection: &AnyConnection) -> Result<Self> {
-        let options = sqlx::Postgres::options(&connection.writer_source(), Path::new(""), None)?;
-        let url = options.to_url_lossy();
-        let host = match options.get_socket() {
+    fn postgres(connection: &Connection) -> Result<Self> {
+        let options = match DriverOptions::resolve(&connection.writer_source(), Path::new(""), None)? {
+            DriverOptions::Postgres(options) => options,
+            #[cfg(any(feature = "database-mysql", feature = "database-sqlite", feature = "database-wasi"))]
+            _ => return Err(crate::error::fail("database connection doesn't use PostgreSQL")),
+        };
+        let host = match &options.socket {
             Some(socket) => socket.to_string_lossy().into_owned(),
-            None => options.get_host().to_owned(),
+            None => options.host.clone(),
         };
         let mut env = Vec::new();
-        if let Some(password) = url.password() {
-            env.push(("PGPASSWORD", decode(password).into()));
+        if let Some(password) = &options.password {
+            env.push(("PGPASSWORD", OsString::from(password)));
         }
-        if let Some((_, mode)) = url.query_pairs().find(|(key, _)| key == "sslmode") {
-            env.push(("PGSSLMODE", mode.into_owned().into()));
-        }
+        let ssl_mode = match options.ssl_mode {
+            SslMode::Disable => "disable",
+            SslMode::Prefer => "prefer",
+            SslMode::Require => "require",
+            SslMode::VerifyCa => "verify-ca",
+            SslMode::VerifyFull => "verify-full",
+        };
+        env.push(("PGSSLMODE", OsString::from(ssl_mode)));
         let database = options
-            .get_database()
+            .database
+            .as_deref()
             .ok_or_else(|| crate::error::fail("the database connection doesn't name a database to dump or load"))?;
         let connect = vec![
             format!("--host={host}").into(),
-            format!("--port={}", options.get_port()).into(),
-            format!("--username={}", options.get_username()).into(),
+            format!("--port={}", options.port).into(),
+            format!("--username={}", options.username).into(),
             format!("--dbname={database}").into(),
         ];
         Ok(Self::new(connect, env))
@@ -397,31 +410,38 @@ impl Client {
 
     /// `mysqldump` and `mysql` read the password from a private option file, named first.
     #[cfg(feature = "database-mysql")]
-    fn mysql(connection: &AnyConnection) -> Result<Self> {
-        let options = sqlx::MySql::options(&connection.writer_source(), Path::new(""), None)?;
-        let url = options.to_url_lossy();
+    fn mysql(connection: &Connection) -> Result<Self> {
+        let options = match DriverOptions::resolve(&connection.writer_source(), Path::new(""), None)? {
+            DriverOptions::MySql { options, .. } => options,
+            #[cfg(any(
+                feature = "database-postgres",
+                feature = "database-sqlite",
+                feature = "database-wasi"
+            ))]
+            _ => return Err(crate::error::fail("database connection doesn't use MySQL")),
+        };
         let database = options
-            .get_database()
+            .database
+            .as_deref()
             .ok_or_else(|| crate::error::fail("the database connection doesn't name a database to dump or load"))?;
 
-        // An option file's double-quoted values unescape `\\` and `\"`, and keep `#` literally.
+        // An option file's double-quoted values unescape `\\` and `\"`, and keep `#` literally...
         let quote = |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
         let mut lines = vec!["[client]".to_owned()];
-        match options.get_socket() {
+        match &options.socket {
             Some(socket) => lines.push(format!("socket={}", quote(&socket.to_string_lossy()))),
             None => {
                 lines.push("protocol=tcp".to_owned());
-                lines.push(format!("host={}", quote(options.get_host())));
-                lines.push(format!("port={}", options.get_port()));
+                lines.push(format!("host={}", quote(&options.host)));
+                lines.push(format!("port={}", options.port));
             }
         }
-        lines.push(format!("user={}", quote(options.get_username())));
-        if let Some(password) = url.password() {
-            lines.push(format!("password={}", quote(&decode(password))));
+        lines.push(format!("user={}", quote(&options.username)));
+        if let Some(password) = &options.password {
+            lines.push(format!("password={}", quote(password)));
         }
         lines.push(String::new());
         let defaults = temporary(lines.join("\n").as_bytes())?;
-        // The clients only read `--defaults-extra-file` as their first argument.
         let connect = vec![format!("--defaults-extra-file={}", defaults.path().display()).into()];
 
         let mut client = Self::new(connect, Vec::new());
@@ -432,11 +452,20 @@ impl Client {
     }
 
     #[cfg(feature = "database-sqlite")]
-    fn sqlite(connection: &AnyConnection) -> Result<Self> {
-        let options = sqlx::Sqlite::options(&connection.writer_source(), &connection.base_path(), None)?;
-        let mut client = Self::new(vec![options.get_filename().into()], Vec::new());
-        client.in_memory =
-            options.get_filename() == Path::new(":memory:") || options.to_url_lossy().as_str().contains("mode=memory");
+    fn sqlite(connection: &Connection) -> Result<Self> {
+        let options = match DriverOptions::resolve(&connection.writer_source(), &connection.base_path(), None)? {
+            DriverOptions::Sqlite(options) => options,
+            #[cfg(feature = "database-wasi")]
+            DriverOptions::Wasi(_) => {
+                return Err(crate::error::fail(
+                    "schema dump is not supported on WASI transport connections",
+                ));
+            }
+            #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+            _ => return Err(crate::error::fail("database connection doesn't use SQLite")),
+        };
+        let mut client = Self::new(vec![options.filename.as_os_str().into()], Vec::new());
+        client.in_memory = options.in_memory || options.filename == Path::new(":memory:");
         Ok(client)
     }
 
@@ -455,7 +484,7 @@ impl Client {
         if !self.mariadb {
             flags.push("--set-gtid-purged=OFF");
         }
-        // The table to dump, if any, follows the database's name.
+        // The table to dump, if any, follows the database's name...
         let (tables, options): (Vec<&str>, Vec<&str>) = arguments.iter().partition(|arg| !arg.starts_with('-'));
         loop {
             let command: Vec<&str> = flags
@@ -536,7 +565,7 @@ impl Client {
         let input = child.stdin.take();
         let write = async {
             if let (Some(mut input), Some(stdin)) = (input, stdin) {
-                // A client that exits early closes its end, and its exit status reports why.
+                // A client that exits early closes its end, and its exit status reports why...
                 let _ = input.write_all(stdin).await;
             }
         };
@@ -575,11 +604,4 @@ fn package(program: &str) -> (&'static str, &'static str) {
         "mysqldump" | "mysql" => ("MySQL's client", "mysql-client"),
         _ => ("SQLite's command-line shell", "sqlite3"),
     }
-}
-
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
-fn decode(value: &str) -> String {
-    percent_encoding::percent_decode_str(value)
-        .decode_utf8_lossy()
-        .into_owned()
 }

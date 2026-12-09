@@ -92,65 +92,31 @@ async fn a_locked_aggregate_keeps_the_lock_on_derived_queries(app: Application) 
             assert!(distinct().count().await.is_err());
             assert!(having().count().await.is_err());
         } else {
-            db::transaction(async |_| {
-                assert_eq!(grouped().count().await?, 3);
-                if driver != db::Driver::Sqlite {
-                    let other = db::default_connection()?.outside_transaction();
-                    assert!(
-                        other
-                            .table("orders")
-                            .filter(col("id").eq(1))
-                            .lock_for_update()
-                            .no_wait()
-                            .count()
-                            .await
-                            .is_err(),
-                        "grouped count should hold its row lock"
-                    );
-                }
-                Ok(())
-            })
-            .await?;
-
-            db::transaction(async |_| {
-                assert_eq!(distinct().count().await?, 3);
-                if driver != db::Driver::Sqlite {
-                    let other = db::default_connection()?.outside_transaction();
-                    assert!(
-                        other
-                            .table("orders")
-                            .filter(col("id").eq(1))
-                            .lock_for_update()
-                            .no_wait()
-                            .count()
-                            .await
-                            .is_err(),
-                        "distinct count should hold its shared lock"
-                    );
-                }
-                Ok(())
-            })
-            .await?;
-
-            db::transaction(async |_| {
-                assert_eq!(having().count().await?, 1);
-                if driver != db::Driver::Sqlite {
-                    let other = db::default_connection()?.outside_transaction();
-                    assert!(
-                        other
-                            .table("orders")
-                            .filter(col("id").eq(1))
-                            .lock_for_update()
-                            .no_wait()
-                            .count()
-                            .await
-                            .is_err(),
-                        "having count should hold its row lock"
-                    );
-                }
-                Ok(())
-            })
-            .await?;
+            for (label, query, expected) in [
+                ("grouped count should hold its row lock", grouped(), 3),
+                ("distinct count should hold its shared lock", distinct(), 3),
+                ("having count should hold its row lock", having(), 1),
+            ] {
+                db::transaction(async |_| {
+                    assert_eq!(query.count().await?, expected);
+                    if driver != db::Driver::Sqlite {
+                        let other = db::default_connection()?.outside_transaction();
+                        assert!(
+                            other
+                                .table("orders")
+                                .filter(col("id").eq(1))
+                                .lock_for_update()
+                                .no_wait()
+                                .count()
+                                .await
+                                .is_err(),
+                            "{label}"
+                        );
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
         }
 
         let union = db::union([
@@ -166,8 +132,8 @@ async fn a_locked_aggregate_keeps_the_lock_on_derived_queries(app: Application) 
     .await
 }
 
-/// PostgreSQL and SQLite let an upsert's update read the table through its alias, as Laravel
-/// Classic does. MySQL has no alias on an insert's table.
+/// PostgreSQL and SQLite let an upsert's update read the table through its alias. MySQL has no
+/// alias on an insert's table.
 async fn upserts_read_the_tables_alias(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         let connection = db::default_connection()?;

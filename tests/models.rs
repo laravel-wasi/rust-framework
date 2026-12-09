@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
+use crate::support::statements;
 use laravel::auth::{Access, Authenticatable, RememberToken, UserProvider, policy};
 use laravel::config::database::{ConnectionConfig, Endpoint};
 use laravel::crypt::{Cipher, Encrypted, Encrypter};
@@ -322,26 +323,6 @@ async fn create_tables() -> laravel::Result<()> {
         .await?;
 
     Ok(())
-}
-
-/// The SQL of every query that runs while `run` does.
-async fn statements<T>(run: impl AsyncFnOnce() -> laravel::Result<T>) -> laravel::Result<(T, Vec<String>)> {
-    let statements = Arc::new(Mutex::new(Vec::new()));
-    let listening = Arc::new(Mutex::new(true));
-    db::listen({
-        let statements = Arc::clone(&statements);
-        let listening = Arc::clone(&listening);
-        move |query| {
-            if *listening.lock().unwrap() {
-                statements.lock().unwrap().push(query.sql.clone());
-            }
-        }
-    });
-    let result = run().await?;
-    *listening.lock().unwrap() = false;
-    let statements = statements.lock().unwrap().clone();
-
-    Ok((result, statements))
 }
 
 fn at(time: &str) -> Timestamp {
@@ -925,7 +906,7 @@ async fn passwords_fill_optional_password_columns_with_their_hash() -> laravel::
         let stored = Member::find_or_fail(member.id).await?.password.unwrap();
         assert!(laravel::hash::check("plain-filled-form", &stored).await);
 
-        // ...and for a password column that isn't optional.
+        // ...and for a password column that isn't optional...
         let form = SignUp {
             name: "Taylor".into(),
             email: "taylor@laravel.com".into(),
@@ -1769,7 +1750,6 @@ async fn first_or_create_and_update_or_create_read_from_the_writer() -> laravel:
                 })
                 .await?;
         }
-        // Row present on both with stale replica values.
         db::connection("writer")?
             .table("contestants")
             .insert(db::values! { name: "Primary", email: "stale@laravel.com" })
@@ -1778,7 +1758,6 @@ async fn first_or_create_and_update_or_create_read_from_the_writer() -> laravel:
             .table("contestants")
             .insert(db::values! { name: "Replica", email: "stale@laravel.com" })
             .await?;
-        // Rows present only on the writer, simulating replication lag.
         db::connection("writer")?
             .table("contestants")
             .insert(db::values! { name: "WriterOnly", email: "writer-only@laravel.com" })
@@ -1791,7 +1770,6 @@ async fn first_or_create_and_update_or_create_read_from_the_writer() -> laravel:
     })
     .await?;
 
-    // Confirm ordinary reads hit the replica before any write.
     app.scope(async || {
         let stale = Contestant::query()
             .filter(Contestant::email.eq("stale@laravel.com"))
@@ -1803,7 +1781,6 @@ async fn first_or_create_and_update_or_create_read_from_the_writer() -> laravel:
     })
     .await?;
 
-    // `first_or_create` reads the writer's current row rather than the replica's stale copy.
     app.scope(async || {
         let found = Contestant::first_or_create(
             Contestant::email.eq("stale@laravel.com"),
@@ -1817,7 +1794,6 @@ async fn first_or_create_and_update_or_create_read_from_the_writer() -> laravel:
     })
     .await?;
 
-    // `first_or_create` finds a writer-only row on a non-unique column without inserting a duplicate.
     app.scope(async || {
         let found = Contestant::first_or_create(
             Contestant::name.eq("WriterOnly"),
@@ -1840,8 +1816,7 @@ async fn first_or_create_and_update_or_create_read_from_the_writer() -> laravel:
     })
     .await?;
 
-    // `update_or_create` loads the writer's row so dirty checking does not skip reverting a column
-    // back to the value the lagging replica still holds.
+    // Loading from the writer ensures dirty checking doesn't skip reverting to the replica's value...
     app.scope(async || {
         let updated = Contestant::update_or_create(
             Contestant::email.eq("stale@laravel.com"),
@@ -1861,7 +1836,6 @@ async fn first_or_create_and_update_or_create_read_from_the_writer() -> laravel:
     })
     .await?;
 
-    // `update_or_create` updates a writer-only row instead of inserting a duplicate.
     app.scope(async || {
         let updated = Contestant::update_or_create(
             Contestant::name.eq("UpdateOnly"),
@@ -1884,8 +1858,6 @@ async fn first_or_create_and_update_or_create_read_from_the_writer() -> laravel:
     })
     .await?;
 
-    // Inside a transaction on a replicated connection, both stay on the active transaction and roll
-    // back cleanly.
     app.scope(async || {
         let rollback: laravel::Result<()> = db::transaction(async |_| {
             let in_tx = create!(Contestant {
@@ -2847,8 +2819,7 @@ async fn encrypted_columns_store_ciphertext_as_laravel_classic_does() -> laravel
         .await?;
         let empty = create!(Vault { token: "ghp_other" }).await?;
 
-        // The columns hold ciphertext, which Classic's `encrypted` and `encrypted:array` casts read:
-        // the string's own text, and the list's JSON.
+        // Strings encrypt as raw text; collections and structs encrypt as JSON...
         let (token, codes, hook) = db::table("vaults")
             .filter(db::col("id").eq(vault.id))
             .select(["token", "codes", "hook"])
@@ -2925,7 +2896,7 @@ async fn encrypted_columns_move_to_the_current_key_when_set_again() -> laravel::
         assert_eq!(current.decrypt_string(&codes)?, r#"["7f3a"]"#);
         assert!(!Vault::find_or_fail(vault.id).await?.token.uses_previous_key());
 
-        // ...and once it uses the current key, setting the same value writes nothing.
+        // ...and once it uses the current key, setting the same value writes nothing...
         let (_, unchanged) = statements(async || {
             update!(vault {
                 token: "ghp_old",

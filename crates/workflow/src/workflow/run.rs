@@ -17,6 +17,7 @@ use super::store::{Entry, EntryStatus, Kind, Lease, Waited};
 use super::{RunId, Token};
 use crate::errors::panic;
 use crate::time::Moment;
+use crate::time::MomentInternals as _;
 use crate::{Error, Result};
 
 /// How many times a step runs before it fails for good, unless it sets [`Step::tries`].
@@ -138,10 +139,11 @@ impl Run {
     /// # }
     /// ```
     pub fn set_attribute(&self, name: impl Into<String>, value: impl Into<String>) {
+        let (name, value) = (name.into(), value.into());
         self.attributes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.into(), value.into());
+            .insert(name, value);
     }
 
     /// The run's ID, which [`start`](super::Workflow::start) returned.

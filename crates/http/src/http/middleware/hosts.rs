@@ -1,5 +1,6 @@
 //! The middleware that rejects requests for hosts the application doesn't serve.
 
+use crate::config::Config;
 use crate::config::app::Environment;
 use crate::error::Result;
 use crate::http::{Middleware, Next};
@@ -72,53 +73,52 @@ impl TrustHosts {
         }
     }
 
-    pub(crate) fn check(&self, request: &Request) -> Result<()> {
-        self.check_http(request.parts())
-    }
-
     pub(crate) fn check_http(&self, parts: &http::request::Parts) -> Result<()> {
         use crate::context::Internals as _;
 
-        if let Some(result) = crate::context::Context::with_current(|context| {
+        let checked = crate::context::Context::with_current(|context| {
             let config = context.config();
-            if matches!(config.app.env, Environment::Local | Environment::Testing) || matches!(self.hosts, Hosts::Any) {
+            if self.is_off(config) {
                 return Ok(());
             }
-
-            let origin_owned;
-            let host = if let Some(state) = context.request() {
-                host_of(state.origin_host())
-            } else {
-                origin_owned = crate::http::request::origin(&parts.headers, &parts.uri);
-                host_of(origin_owned.as_str())
-            };
-
-            if !self.trusts(host, &config.app.url) {
-                let host = host.to_ascii_lowercase();
-                return Err(crate::abort_with(400, "Bad request.").context(format!("the host `{host}` isn't trusted")));
+            match context.request() {
+                Some(state) => self.check_host(host_of(state.origin_host()), &config.app.url),
+                None => self.check_host(
+                    host_of(&crate::http::request::origin(&parts.headers, &parts.uri)),
+                    &config.app.url,
+                ),
             }
-            Ok(())
-        }) {
+        });
+        if let Some(result) = checked {
             return result;
         }
 
         let config = crate::config::config_of(&parts.extensions);
-        if matches!(config.app.env, Environment::Local | Environment::Testing) || matches!(self.hosts, Hosts::Any) {
+        if self.is_off(&config) {
             return Ok(());
         }
-        let origin_owned = crate::http::request::origin(&parts.headers, &parts.uri);
-        let host = host_of(origin_owned.as_str());
-        if !self.trusts(host, &config.app.url) {
-            let host = host.to_ascii_lowercase();
-            return Err(crate::abort_with(400, "Bad request.").context(format!("the host `{host}` isn't trusted")));
+        self.check_host(
+            host_of(&crate::http::request::origin(&parts.headers, &parts.uri)),
+            &config.app.url,
+        )
+    }
+
+    fn is_off(&self, config: &Config) -> bool {
+        matches!(config.app.env, Environment::Local | Environment::Testing) || matches!(self.hosts, Hosts::Any)
+    }
+
+    fn check_host(&self, host: &str, app_url: &str) -> Result<()> {
+        if self.trusts(host, app_url) {
+            return Ok(());
         }
-        Ok(())
+        let host = host.to_ascii_lowercase();
+        Err(crate::abort_with(400, "Bad request.").context(format!("the host `{host}` isn't trusted")))
     }
 }
 
 impl Middleware for TrustHosts {
     async fn handle(&self, request: Request, next: Next) -> Result<Response> {
-        self.check(&request)?;
+        self.check_http(request.parts())?;
         Ok(next.run(request).await)
     }
 }

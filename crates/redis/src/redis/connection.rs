@@ -343,7 +343,7 @@ impl std::fmt::Debug for Connection {
 
 impl Connection {
     /// Run `send` in a span for the command, or for a pipeline when there's no command, then fail the span and
-    /// log the command with the error `error_of` finds in the reply...
+    /// log the command with the error `error_of` finds in the reply.
     fn traced<'a, T: Send + 'a>(
         &'a self,
         cmd: Option<&'a Cmd>,
@@ -360,7 +360,7 @@ impl Connection {
             if let Some((summary, _)) = &error {
                 crate::foundation::telemetry::fail(&recorded, summary);
             }
-            self.log(cmd, commands, || error, started);
+            self.log(cmd, commands, error, started);
 
             reply
         };
@@ -391,20 +391,14 @@ impl Connection {
 
     /// Log a command, or a pipeline when there's no command, at `debug`. Arguments are left out, since they may
     /// hold secrets.
-    fn log(
-        &self,
-        cmd: Option<&Cmd>,
-        commands: usize,
-        error: impl FnOnce() -> Option<(Summary, String)>,
-        started: Instant,
-    ) {
+    fn log(&self, cmd: Option<&Cmd>, commands: usize, error: Option<(Summary, String)>, started: Instant) {
         if !tracing::enabled!(target: crate::foundation::telemetry::REDIS_TARGET, tracing::Level::DEBUG) {
             return;
         }
 
         let command = cmd.map_or_else(|| "PIPELINE".to_owned(), command_name);
         let duration_ms = crate::foundation::telemetry::duration_ms(started.elapsed());
-        match error() {
+        match error {
             None => tracing::debug!(
                 target: crate::foundation::telemetry::REDIS_TARGET,
                 connection = %self.0.name,
@@ -571,7 +565,7 @@ impl Server {
     }
 
     /// Send on the shared connection, and forget it when the reply shows it's lost: an unusable socket, or a
-    /// reply that `read_only` says came from a demoted primary...
+    /// reply that `read_only` says came from a demoted primary.
     async fn send<T>(
         &self,
         send: impl AsyncFnOnce(ConnectionManager) -> RedisResult<T>,
@@ -614,9 +608,9 @@ impl Server {
         Arc::clone(shared)
     }
 
-    /// After a lost connection, give the next command a fresh connection, which looks the host up again...
+    /// After a lost connection, give the next command a fresh connection, which looks the host up again.
     /// A demoted primary keeps its socket open but answers writes with `READONLY`, so reconnecting in place
-    /// would stay on it. Only the connection that failed is forgotten, not one another command already replaced...
+    /// would stay on it. Only the connection that failed is forgotten, not one another command already replaced.
     fn forget(&self, used: &Arc<SharedConnection>) {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.as_ref().is_some_and(|current| Arc::ptr_eq(current, used)) {
@@ -665,7 +659,7 @@ impl Cluster {
 
 /// Whether to run a command again on a new connection. A server that a failover demoted to a replica refuses
 /// every write with `READONLY`, so the command never ran. When the socket drops, the command may have run, so
-/// only a read runs again. Server errors arrive as replies, not as `Err`...
+/// only a read runs again. Server errors arrive as replies, not as `Err`.
 fn should_repeat(cmd: &Cmd, reply: &RedisResult<Value>) -> bool {
     match reply {
         Ok(value) => is_read_only(value),

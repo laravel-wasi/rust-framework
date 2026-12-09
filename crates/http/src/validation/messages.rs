@@ -42,8 +42,7 @@ impl Message {
     }
 
     /// A built-in rule's message, worded by the application's override or the rule's default.
-    #[doc(hidden)]
-    pub const fn rule(rule: &'static str) -> Self {
+    pub(crate) const fn rule(rule: &'static str) -> Self {
         Self::from_template(Template::Rule(rule))
     }
 
@@ -109,6 +108,18 @@ impl From<&str> for Message {
 impl From<String> for Message {
     fn from(template: String) -> Self {
         Self::new(template)
+    }
+}
+
+/// Framework-only [`Message`] operations, unexported by `laravel`.
+pub trait MessageInternals {
+    /// Returns a built-in rule's default message.
+    fn rule(rule: &'static str) -> Self;
+}
+
+impl MessageInternals for Message {
+    fn rule(rule: &'static str) -> Self {
+        Self::rule(rule)
     }
 }
 

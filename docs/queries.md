@@ -722,7 +722,7 @@ let popular = db::table("posts").filter(db::raw!("views > {views}") & col("draft
 When you need to construct raw SQL dynamically at runtime, wrap the string in `AssertSqlSafe` after verifying that it contains no untrusted user input. Laravel embeds the string verbatim without parameter bindings:
 
 ```rust
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 
 let latest = true;
 let function = if latest { "max" } else { "min" };

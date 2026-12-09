@@ -137,7 +137,7 @@ impl Summary {
     }
 }
 
-/// Reads the [`Summary`] of a framework error type, such as `sqlx::Error`, from one error in a
+/// Reads the [`Summary`] of a framework error type, such as `DatabaseError`, from one error in a
 /// chain. Each crate registers one for the errors it owns, with `inventory::submit!`.
 #[derive(Debug)]
 pub struct Summarizer(pub fn(&(dyn std::error::Error + 'static)) -> Option<Summary>);

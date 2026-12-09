@@ -1,7 +1,6 @@
 //! Service registration: the bindings that providers and the application declare, and the
 //! discovery of a crate's services.
 
-use crate::schedule::ScheduleInternals as _;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
@@ -21,7 +20,7 @@ use crate::foundation::LogLayers;
 use crate::head::HeadConfig;
 use crate::http::MiddlewareConfig;
 use crate::routing::Routing;
-use crate::schedule::Schedule;
+use crate::schedule::{Schedule, ScheduleInternals as _};
 use crate::session::Drivers;
 use crate::task::Ticks;
 use crate::type_map::TypeMap;

@@ -13,7 +13,20 @@ use crate::http::{Request, Response};
 
 const XSRF_COOKIE: &str = "XSRF-TOKEN";
 
-/// Rejects cross-site requests that change state, with a `419` response.
+/// The `403` error that [`PreventRequestForgery`] returns when a request's CSRF token is missing
+/// or doesn't match the session's. Its response includes the `X-CSRF-Error: token-mismatch`
+/// header so frontend clients can tell it apart from other `403` responses.
+///
+/// Match this type in [`Errors::render`](crate::errors::Errors::render) or
+/// [`Errors::respond`](crate::errors::Errors::respond) to handle expired forms without catching
+/// other `403` responses, such as authorization denials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, laravel_core::errors::Status)]
+#[error("CSRF token mismatch.")]
+#[status(403)]
+pub struct TokenMismatch;
+
+/// Rejects cross-site requests that change state, with a `403` [`TokenMismatch`] response and an
+/// `X-CSRF-Error: token-mismatch` header.
 ///
 /// `GET`, `HEAD`, and `OPTIONS` requests always pass. Any other request passes when the browser
 /// says it comes from the same origin, with `Sec-Fetch-Site: same-origin`. Otherwise, the request
@@ -188,7 +201,7 @@ impl Middleware for PreventRequestForgery {
             || Self::tokens_match(&mut request, &session).await?;
 
         if !allowed {
-            crate::abort!(419, "CSRF token mismatch.");
+            return Err(TokenMismatch.into());
         }
 
         let config = request.shared_config();

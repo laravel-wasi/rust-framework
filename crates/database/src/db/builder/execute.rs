@@ -17,8 +17,8 @@ use super::expr::{
 use super::{Builder, Select};
 use crate::Result;
 use crate::db::identifier::push_quoted;
-use crate::db::sqlx::AssertSqlSafe;
-use crate::db::{AnyConnection, AnyQuery, AnyRow, Decode, Driver, FromRow, RowReader, read};
+use crate::db::{AssertSqlSafe, Connection, Decode, Driver, FromRow, Query, Row, RowReader, read};
+use crate::error::ErrorInternals as _;
 
 /// The error a query returns when it needs a row and no row matches, such as [`Builder::sole`].
 ///
@@ -39,7 +39,7 @@ pub struct MultipleRecordsFound;
 
 /// A query's connection and the application's call site, captured before the first `.await`.
 pub(super) struct Execution {
-    connection: AnyConnection,
+    connection: Connection,
     location: &'static Location<'static>,
     use_write_connection: bool,
 }
@@ -103,10 +103,10 @@ impl Execution {
         Ok(expanded)
     }
 
-    fn query(&self, statement: Statement<'_>) -> AnyQuery<'static> {
+    fn query(&self, statement: Statement<'_>) -> Query<'static> {
         let sql = match compile(self.connection.driver(), statement) {
             Ok(sql) => sql,
-            Err(error) => return AnyQuery::Failed(error.at(self.location)),
+            Err(error) => return Query::failed(error.at(self.location)),
         };
         let mut query = self.connection.query(AssertSqlSafe(sql.text)).at(self.location);
         for value in sql.bindings {
@@ -612,7 +612,7 @@ impl Builder {
                         Direction::Desc => column.clone().lt(after),
                     });
                 }
-                let rows: Vec<AnyRow> = execution.query(Statement::Select(&page)).select().await?;
+                let rows: Vec<Row> = execution.query(Statement::Select(&page)).select().await?;
                 let complete = rows.len() as u64 == page_size;
                 remaining = remaining.map(|remaining| remaining - rows.len() as u64);
                 let Some(last) = rows.last() else { break };
@@ -903,6 +903,7 @@ impl Builder {
                 let update = Statement::Update {
                     query: &matching,
                     values: &values,
+                    returning: false,
                 };
                 execution.query(update).update().await?;
             }
@@ -916,13 +917,13 @@ impl<M> Builder<M> {
     /// Insert one row and return it as the database stored it, with its defaults and generated key.
     /// Only a driver that [returns inserted rows](Driver::returns_inserted_rows) can.
     #[track_caller]
-    pub(crate) fn insert_returning(&self, row: &Values) -> impl Future<Output = Result<(AnyRow, RowReader)>> + use<M> {
+    pub(crate) fn insert_returning(&self, row: &Values) -> impl Future<Output = Result<(Row, RowReader)>> + use<M> {
         let location = Location::caller();
         let query = self.prepare(Statement::Insert {
             table: &self.select.from,
             rows: std::slice::from_ref(row),
             conflict: Conflict::Fail,
-            returning: Returning::Row,
+            returning: Returning::Row(&self.select.columns),
         });
         let reader = query.row_reader();
         async move {
@@ -936,7 +937,7 @@ impl<M> Builder<M> {
 
     /// Run the query and return every row, with what maps them.
     #[track_caller]
-    pub(crate) fn rows(&self) -> impl Future<Output = Result<(Vec<AnyRow>, RowReader)>> + use<M> {
+    pub(crate) fn rows(&self) -> impl Future<Output = Result<(Vec<Row>, RowReader)>> + use<M> {
         let query = self.prepare(Statement::Select(&self.select));
         let reader = query.row_reader();
         async move { Ok((query.select().await?, reader)) }
@@ -944,7 +945,7 @@ impl<M> Builder<M> {
 
     /// Run the query and return its first row, with what maps it.
     #[track_caller]
-    pub(crate) fn first_row(mut self) -> impl Future<Output = Result<Option<(AnyRow, RowReader)>>> + use<M> {
+    pub(crate) fn first_row(mut self) -> impl Future<Output = Result<Option<(Row, RowReader)>>> + use<M> {
         self.select.limit = Some(1);
         let query = self.prepare(Statement::Select(&self.select));
         let reader = query.row_reader();
@@ -959,8 +960,25 @@ impl<M> Builder<M> {
         let query = self.prepare(Statement::Update {
             query: &self.select,
             values: &values,
+            returning: false,
         });
         async move { query.update().await }
+    }
+
+    /// Update matching rows with `values` and return the first updated row as `T`, or `None` when
+    /// no row matched. Only PostgreSQL and SQLite support `UPDATE ... RETURNING`.
+    #[track_caller]
+    pub(super) fn update_returning_first<T: FromRow>(
+        &self,
+        mut values: Values,
+    ) -> impl Future<Output = Result<Option<T>>> + use<M, T> {
+        self.timestamps.updating(&mut values);
+        let query = self.prepare(Statement::Update {
+            query: &self.select,
+            values: &values,
+            returning: true,
+        });
+        async move { query.update_returning_as::<T>().await }
     }
 
     /// Delete matching rows and return how many were deleted.
@@ -1062,13 +1080,13 @@ impl<M> Builder<M> {
         compile(execution.connection.driver(), Statement::Select(&self.select)).map_err(|error| error.at(location))
     }
 
-    /// Return the compiled select as a raw query, for reading [`AnyRow`]s or setting [`AnyQuery`]
+    /// Return the compiled select as a raw query, for reading [`Row`]s or setting [`Query`]
     /// options.
     ///
     /// If the connection can't be resolved or the query can't compile, the returned query fails
     /// with that error when it runs.
     #[track_caller]
-    pub fn into_query(self) -> AnyQuery<'static> {
+    pub fn into_query(self) -> Query<'static> {
         self.prepare(Statement::Select(&self.select))
     }
 
@@ -1089,10 +1107,10 @@ impl<M> Builder<M> {
 
     /// Resolve, compile, and bind. A failure becomes a query that returns the error when it runs.
     #[track_caller]
-    fn prepare(&self, statement: Statement<'_>) -> AnyQuery<'static> {
+    fn prepare(&self, statement: Statement<'_>) -> Query<'static> {
         match self.execution() {
             Ok(execution) => execution.query(statement),
-            Err(error) => AnyQuery::Failed(error),
+            Err(error) => Query::failed(error),
         }
     }
 
@@ -1110,7 +1128,7 @@ impl<M> Builder<M> {
         &self,
         aggregate: Aggregate,
         mut expr: Expr,
-    ) -> impl Future<Output = Result<AnyQuery<'static>>> + 'static + use<M> {
+    ) -> impl Future<Output = Result<Query<'static>>> + 'static + use<M> {
         let mut query = self.select.clone();
         let execution = self.execution();
         let model_table = self.model_table;
@@ -1135,8 +1153,8 @@ impl<M> Builder<M> {
                     query.columns.insert(0, col(format!("{table}.*")).into());
                 }
                 if query.columns.is_empty() && (!query.distinct || !query.group_by.is_empty()) {
-                    // Each group already contributes one row. Repeating a bound grouping expression
-                    // in the select list would give PostgreSQL two different parameters.
+                    // Each group already contributes one row. Repeating a bound grouping expression...
+                    // in the select list would give PostgreSQL two different parameters...
                     query.distinct = false;
                     let value = if matches!(aggregate, Aggregate::Count) {
                         Expr(ExprKind::Null)
@@ -1241,7 +1259,7 @@ fn resolve_output(query: &Select, column: &mut ColumnRef) {
         column.name = ColumnName::Named(name.to_owned());
         column.qualifiers.clear();
     } else if has_wildcard(query) {
-        // Multi-source wildcards have already been expanded; this row has only one source.
+        // Multi-source wildcards have already been expanded; this row has only one source...
         column.qualifiers.clear();
     }
 }
@@ -1323,16 +1341,20 @@ pub trait IntoUpdates {
 
 impl<const N: usize> IntoUpdates for [&str; N] {
     fn into_updates(self) -> Values {
-        self.into_iter().collect::<Vec<_>>().into_updates()
+        updates_from_columns(self)
     }
 }
 
 impl IntoUpdates for Vec<&str> {
     fn into_updates(self) -> Values {
-        self.into_iter().fold(Values::new(), |values, column| {
-            values.set(column, super::excluded(column))
-        })
+        updates_from_columns(self)
     }
+}
+
+fn updates_from_columns<'a>(columns: impl IntoIterator<Item = &'a str>) -> Values {
+    columns.into_iter().fold(Values::new(), |values, column| {
+        values.set(column, super::excluded(column))
+    })
 }
 
 impl IntoUpdates for Values {

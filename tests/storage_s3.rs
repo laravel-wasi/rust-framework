@@ -38,7 +38,7 @@ async fn s3_and_laravel_cloud_buckets_stream_transfer_paginate_and_sign_without_
             .force_path_style(true)
             .build(),
     );
-    // The Laravel Cloud driver signs its own requests, so the server checks its signatures too.
+    // The Laravel Cloud driver signs its own requests, so the server checks its signatures too...
     for laravel_cloud in [false, true] {
         let prefix = format!("laravel-{}", ulid::Ulid::new().to_string().to_lowercase());
         let buckets = [format!("{prefix}-a"), format!("{prefix}-b")];

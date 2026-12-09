@@ -84,7 +84,6 @@ impl TrustProxies {
     /// On Laravel Cloud, an application that doesn't say which proxies to trust trusts the proxy
     /// that calls it, as `*` does, because it can't know the addresses of Laravel Cloud's load
     /// balancers.
-    #[doc(hidden)]
     #[must_use]
     pub fn on_laravel_cloud(self, laravel_cloud: bool) -> Self {
         match self {
@@ -93,7 +92,6 @@ impl TrustProxies {
         }
     }
 
-    #[doc(hidden)]
     pub fn apply<B>(&self, request: &mut http::Request<B>) {
         let peer = request
             .extensions()
@@ -131,6 +129,14 @@ impl TrustProxies {
             request.extensions_mut().insert(TrustedClient(client));
         }
     }
+
+    fn trust(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::Unset => false,
+            Self::All => true,
+            Self::Networks(networks) => networks.iter().any(|network| network.contains(&ip)),
+        }
+    }
 }
 
 /// The address in an `X-Forwarded-For` entry. Proxies such as Azure's Application Gateway add the
@@ -151,16 +157,6 @@ fn forwarded_address(entry: &str) -> Option<IpAddr> {
         .ok()?;
 
     Some(address.to_canonical())
-}
-
-impl TrustProxies {
-    fn trust(&self, ip: IpAddr) -> bool {
-        match self {
-            Self::Unset => false,
-            Self::All => true,
-            Self::Networks(networks) => networks.iter().any(|network| network.contains(&ip)),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -188,7 +184,7 @@ mod tests {
         TrustProxies::at(["10.0.0.0/8"]).apply(&mut untrusted);
 
         assert!(untrusted.headers().get("x-forwarded-proto").is_none());
-        assert!(untrusted.extensions().get::<TrustedClient>().is_none());
+        assert!(reported_client(&untrusted).is_none());
     }
 
     #[test]
@@ -205,10 +201,7 @@ mod tests {
         TrustProxies::at(["10.0.0.0/8"]).apply(&mut trusted);
 
         assert_eq!(trusted.headers()["x-forwarded-proto"], "https");
-        assert_eq!(
-            trusted.extensions().get::<TrustedClient>().unwrap().0.to_string(),
-            "203.0.113.7"
-        );
+        assert_eq!(reported_client(&trusted).as_deref(), Some("203.0.113.7"));
     }
 
     fn reported_client(request: &http::Request<Body>) -> Option<String> {

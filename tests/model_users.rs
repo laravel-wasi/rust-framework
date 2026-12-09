@@ -11,13 +11,14 @@ use laravel::auth::{
 use laravel::config::database::ConnectionConfig;
 use laravel::container::Inject;
 use laravel::event::Event;
+use laravel::foundation::ApplicationBuilder;
 use laravel::hash::{Password, PasswordHash};
 use laravel::mail::{self, Address};
 use laravel::model::{self, Updated, create, model, update};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
-use laravel::validation::{Valid, Validate, ValidatesRequest};
+use laravel::validation::{Valid, Validate};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -47,6 +48,7 @@ impl From<&User> for Address {
 struct Updates(Mutex<Vec<Vec<&'static str>>>);
 
 #[derive(Deserialize, Validate)]
+#[validate(anyone)]
 struct Login {
     #[validate(required)]
     email: String,
@@ -56,22 +58,11 @@ struct Login {
     remember: bool,
 }
 
-impl ValidatesRequest for Login {
-    async fn authorize(_: &Request) -> laravel::Result<bool> {
-        Ok(true)
-    }
-}
-
 #[derive(Deserialize, Validate)]
+#[validate(anyone)]
 struct UpdatePassword {
     #[validate(required)]
     password: Password,
-}
-
-impl ValidatesRequest for UpdatePassword {
-    async fn authorize(_: &Request) -> laravel::Result<bool> {
-        Ok(true)
-    }
 }
 
 #[auth::page(login)]
@@ -140,7 +131,7 @@ fn connection() -> ConnectionConfig {
     connection
 }
 
-fn app() -> Application {
+fn sqlite_app() -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_config(|config, _| {
@@ -148,6 +139,10 @@ fn app() -> Application {
             config.database.default = "app".into();
             config.database.add_connection("app", connection);
         })
+}
+
+fn app() -> Application {
+    sqlite_app()
         .with_services(|app| {
             app.instance(Updates::default());
         })
@@ -387,24 +382,7 @@ async fn member_login(auth: Auth<Member>, Valid(form): Valid<MemberLogin>) -> la
     Ok(member.email)
 }
 
-#[tokio::test]
-async fn the_field_marked_username_finds_users_by_its_column() -> laravel::Result<()> {
-    let app = Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_config(|config, _| {
-            let connection = connection();
-            config.database.default = "app".into();
-            config.database.add_connection("app", connection);
-        })
-        .with_auth(|auth, _| {
-            auth.session::<model::Users<Member>>();
-        })
-        .with_routing(|routing, _| {
-            routing.web(|route| {
-                route.post("/login", member_login);
-            });
-        })
-        .create();
+async fn seed_member(app: &Application) -> laravel::Result<()> {
     app.scope(async || {
         laravel::db::default_connection()?
             .schema()
@@ -422,9 +400,24 @@ async fn the_field_marked_username_finds_users_by_its_column() -> laravel::Resul
             password: "secret-password",
         })
         .await?;
-        Ok::<_, laravel::Error>(())
+        Ok(())
     })
-    .await?;
+    .await
+}
+
+#[tokio::test]
+async fn the_field_marked_username_finds_users_by_its_column() -> laravel::Result<()> {
+    let app = sqlite_app()
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<Member>>();
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.post("/login", member_login);
+            });
+        })
+        .create();
+    seed_member(&app).await?;
 
     app.post("/login")
         .form(json!({ "username": "taylor", "password": "secret-password" }))
@@ -478,13 +471,7 @@ async fn me(member: Authenticated<Member>) -> String {
 
 #[tokio::test]
 async fn remember_tokens_stored_with_update_log_users_back_in() -> laravel::Result<()> {
-    let app = Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_config(|config, _| {
-            let connection = connection();
-            config.database.default = "app".into();
-            config.database.add_connection("app", connection);
-        })
+    let app = sqlite_app()
         .with_services(|app| {
             app.instance(Members);
         })
@@ -500,26 +487,7 @@ async fn remember_tokens_stored_with_update_log_users_back_in() -> laravel::Resu
             });
         })
         .create();
-    app.scope(async || {
-        laravel::db::default_connection()?
-            .schema()
-            .create("members", |table| {
-                table.id();
-                table.string("user_name");
-                table.string("email");
-                table.string("password");
-                table.remember_token();
-            })
-            .await?;
-        create!(Member {
-            username: "taylor",
-            email: "taylor@laravel.com",
-            password: "secret-password",
-        })
-        .await?;
-        Ok::<_, laravel::Error>(())
-    })
-    .await?;
+    seed_member(&app).await?;
 
     let response = app
         .post("/login")
@@ -574,13 +542,7 @@ async fn account_login(auth: Auth<Account>, Valid(form): Valid<Login>) -> larave
 
 #[tokio::test]
 async fn unique_skips_the_users_row_by_the_models_key_column() -> laravel::Result<()> {
-    let app = Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_config(|config, _| {
-            let connection = connection();
-            config.database.default = "app".into();
-            config.database.add_connection("app", connection);
-        })
+    let app = sqlite_app()
         .with_auth(|auth, _| {
             auth.session::<model::Users<Account>>();
         })

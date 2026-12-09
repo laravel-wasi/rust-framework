@@ -37,12 +37,14 @@ pub use self::verification::MustVerifyEmail;
 #[doc(hidden)]
 pub use self::verification::verify_of;
 use crate::container::{Container, Services};
+use crate::context::Internals;
 use crate::crypt::{Encrypter, hmac};
 use crate::error::Result;
-use crate::hash::PasswordHash;
+use crate::hash::{self, Password, PasswordHash};
 use crate::http::Request;
 use crate::http::identity::Identify;
 use crate::routing::{HandlerId, RouteHandler};
+pub use crate::session::USER_ID_KEY;
 pub use laravel_core::auth::RememberToken;
 /// Derives [`Authenticatable`](trait@Authenticatable) from a user's `id`, `password`, and
 /// `remember_token` fields. The trait's docs describe the field types and `#[auth(..)]` markers.
@@ -564,14 +566,24 @@ impl AuthConfig {
     pub fn __page<H: RouteHandler<T>, T>(&mut self, kind: __PageKind, handler: H, location: &'static str) {
         self.marks.mark(kind, HandlerId::of(handler), location);
     }
+}
 
-    /// Builds the registry, along with any problems with the verification pages. Fails with the
-    /// conflicts when two handlers are marked as the same page.
-    #[doc(hidden)]
-    pub fn finish(self) -> std::result::Result<(Registry, Vec<String>), Vec<String>> {
+/// Framework-only helpers on [`AuthConfig`].
+pub trait AuthConfigInternals {
+    /// Builds the registry, along with any problems with the verification pages.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the conflicts when two handlers are marked as the same page.
+    fn finish(self) -> std::result::Result<(Registry, Vec<String>), Vec<String>>;
+}
+
+impl AuthConfigInternals for AuthConfig {
+    fn finish(self) -> std::result::Result<(Registry, Vec<String>), Vec<String>> {
         if !self.marks.conflicts.is_empty() {
             return Err(self.marks.conflicts);
         }
+
         let verifies_emails = self.guard.as_ref().is_some_and(|guard| guard.verifies_emails());
         let problems = self.marks.pages.check_verification(verifies_emails);
 
@@ -599,16 +611,14 @@ pub struct Registry {
     pub pages: Pages,
 }
 
-impl std::fmt::Debug for Registry {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Registry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Registry").finish_non_exhaustive()
     }
 }
 
 /// The session key under which the session guard stores its logged-in user.
 pub(crate) const SESSION_KEY: &str = "_auth.web";
-
-pub use crate::session::USER_ID_KEY;
 
 impl Registry {
     fn find<U: Authenticatable>(&self) -> Option<Arc<guard::Definition<U>>> {
@@ -655,15 +665,11 @@ impl Identify for Registry {
         })
     }
 
-    fn check_password<'a>(
-        &'a self,
-        request: &'a Request,
-        password: &'a crate::hash::Password,
-    ) -> BoxFuture<'a, Result<bool>> {
+    fn check_password<'a>(&'a self, request: &'a Request, password: &'a Password) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             if let Some(user) = request.extension::<ErasedRequestUser>() {
                 return Ok(match &user.password {
-                    Some(hash) => crate::hash::check(password, hash).await,
+                    Some(stored) => hash::check(password, stored).await,
                     None => false,
                 });
             }
@@ -705,11 +711,7 @@ pub(crate) trait ErasedGuard: Any + Send + Sync {
     fn user_id<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<Option<serde_json::Value>>>;
 
     /// Whether the password matches the request's user's, as [`Auth::check_password`] checks it.
-    fn check_password<'a>(
-        &'a self,
-        request: &'a Request,
-        password: &'a crate::hash::Password,
-    ) -> BoxFuture<'a, Result<bool>>;
+    fn check_password<'a>(&'a self, request: &'a Request, password: &'a Password) -> BoxFuture<'a, Result<bool>>;
 
     /// Whether the request's user has verified their email, or `None` for a guest. Users whose type
     /// doesn't derive [`MustVerifyEmail`] count as verified.
@@ -759,13 +761,8 @@ pub async fn __authenticated(request: &Request) -> Result<bool> {
 ///
 /// Fails when neither the request extensions nor the active context carry the application's services.
 pub fn services(extensions: &http::Extensions) -> Result<Services> {
-    if let Some(services) = extensions.get::<Services>() {
-        return Ok(services.clone());
-    }
-    if let Some(context) = crate::context::Context::current() {
-        return Ok(crate::context::Internals::services(&context).clone());
-    }
-    Err(crate::error::fail("authentication needs the application's services"))
+    crate::context::from_request_or_context(extensions, |context| context.services().clone())
+        .ok_or_else(|| crate::error::fail("authentication needs the application's services"))
 }
 
 /// A user's ID as a string, as cache keys and links hold it.

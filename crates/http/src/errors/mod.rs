@@ -19,6 +19,8 @@ use self::report::PendingError;
 use crate::error::{Error, ErrorInternals as _};
 use crate::http::{IntoStatusCode, Request, StatusCode};
 use crate::rate_limit::TooManyAttempts;
+use crate::rate_limit::TooManyAttemptsInternals as _;
+use crate::session::TokenMismatch;
 
 #[cfg(feature = "inertia")]
 pub(crate) use self::boundary::RenderRequest;
@@ -131,6 +133,9 @@ impl Errors {
         errors.respond(|mut response, error, _request| {
             if let Some(limited) = error.downcast_ref::<TooManyAttempts>() {
                 append_missing(&limited.headers(), response.headers_mut(), &[]);
+            }
+            if error.is::<TokenMismatch>() && !response.headers().contains_key("x-csrf-error") {
+                response = response.with_header("x-csrf-error", "token-mismatch");
             }
             response
         });
@@ -422,9 +427,8 @@ impl ErrorHandler {
         request: &Request,
     ) -> Response {
         let is_failure = status.is_server_error();
-        // As in Laravel Classic, an error raised for the user shows its message, and any other failure
-        // doesn't. Context is for developers, so a client error shows the message of the error that set
-        // its status...
+        // An error raised for the user shows its message, and any other failure doesn't...
+        // Context is for developers, so a client error shows the message of the error that set its status...
         let message = match (is_failure, cause) {
             (true, _) if !self.debug && error.is_abort() => error.without_context().to_string(),
             (true, _) if !self.debug => "Server Error".to_owned(),
@@ -456,7 +460,7 @@ impl ErrorHandler {
             return (status, Html(page::debug(error, status, request))).into_response();
         }
 
-        // A page shows the status's reason, as Laravel Classic's error views do, and a `403` its message...
+        // A page shows the status's reason, except that a `403` shows its message...
         let message = if status == StatusCode::FORBIDDEN {
             message
         } else {

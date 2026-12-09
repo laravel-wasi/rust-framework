@@ -216,6 +216,13 @@ pub(crate) fn expand(user: DeriveInput) -> syn::Result<TokenStream> {
 pub(crate) fn expand_must_verify_email(user: DeriveInput) -> syn::Result<TokenStream> {
     let name = &user.ident;
     let fields = UserFields::of(&user, "MustVerifyEmail")?;
+    if !user.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &user.generics,
+            "`MustVerifyEmail` registers the user type with the session guard, so it can't be derived for a \
+             generic struct",
+        ));
+    }
 
     let email = fields.require(Role::Email)?;
     let verified_at = fields.require(Role::EmailVerifiedAt)?;
@@ -231,13 +238,6 @@ pub(crate) fn expand_must_verify_email(user: DeriveInput) -> syn::Result<TokenSt
     let verify = quote_spanned!(verified_at.ty.span()=>
         ::laravel::auth::__private::EmailVerifiedField::verify(&mut __laravel_user.#verified_field)
     );
-    if !user.generics.params.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &user.generics,
-            "`MustVerifyEmail` registers the user type with the session guard, so it can't be derived for a \
-             generic struct",
-        ));
-    }
 
     Ok(quote! {
         #[automatically_derived]

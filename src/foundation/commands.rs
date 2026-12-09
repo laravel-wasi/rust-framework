@@ -1,4 +1,3 @@
-use crate::console::ConsoleInternals as _;
 #[cfg(target_arch = "wasm32")]
 use crate::console::plain::PlainCell as _;
 use std::path::Path;
@@ -6,10 +5,11 @@ use std::path::Path;
 use comfy_table::Cell;
 
 use super::{Application, ServiceProvider};
+use crate::ErrorContext as _;
 use crate::config::dotenv;
 use crate::console::markup::clean;
 use crate::console::theme::Tone;
-use crate::console::{Console, Verbosity, clap};
+use crate::console::{Console, ConsoleInternals as _, Verbosity, clap};
 use crate::container::Registrar;
 use crate::crypt::Encrypter;
 use crate::routing::RouteInfo;
@@ -63,8 +63,6 @@ impl Serve {
 
         let host = self.host.unwrap_or_else(|| app.config().server.host.clone());
         let port = self.port.unwrap_or_else(|| app.config().server.port);
-
-        use crate::ErrorContext as _;
 
         app.clone()
             .serve_with_output((host.as_str(), port), console)
@@ -154,8 +152,6 @@ impl KeyGenerate {
             console.line(key);
             return Ok(0);
         }
-
-        use crate::ErrorContext as _;
 
         let path = Path::new(".env");
         let contents = read_env_file(path, Path::new(".env.example")).context("failed to read `.env`")?;
@@ -353,12 +349,6 @@ fn handler_suffix(handler: &str, depth: usize) -> String {
 mod tests {
     use super::*;
 
-    fn directory(name: &str) -> std::path::PathBuf {
-        let directory = std::env::temp_dir().join(format!("laravel-console-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        directory
-    }
-
     #[test]
     fn keys_are_set_where_theyre_assigned() {
         let contents = with_key("APP_NAME=Laravel\nAPP_KEY=\nAPP_ENV=local\n", "base64:new", false).unwrap();
@@ -397,45 +387,29 @@ mod tests {
 
     #[test]
     fn a_missing_env_file_starts_from_the_example() {
-        let directory = directory("missing");
-        std::fs::write(directory.join(".env.example"), "APP_NAME=Laravel\n").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let (env, example) = (directory.path().join(".env"), directory.path().join(".env.example"));
+        assert_eq!(read_env_file(&env, &example).unwrap(), "");
 
-        let contents = read_env_file(&directory.join(".env"), &directory.join(".env.example")).unwrap();
-
-        assert_eq!(contents, "APP_NAME=Laravel\n");
-        let _ = std::fs::remove_dir_all(directory);
+        std::fs::write(&example, "APP_NAME=Laravel\n").unwrap();
+        assert_eq!(read_env_file(&env, &example).unwrap(), "APP_NAME=Laravel\n");
     }
 
     #[test]
     fn env_and_example_files_that_cant_be_read_are_errors() {
-        for (name, env, example) in [
-            (
-                "unreadable",
-                Some(&b"DB_PASSWORD=secret\n# caf\xe9\n"[..]),
-                &b"APP_KEY=\n"[..],
-            ),
-            ("unreadable-example", None, &b"APP_KEY=\n# caf\xe9\n"[..]),
+        for (env, example) in [
+            (Some(&b"DB_PASSWORD=secret\n# caf\xe9\n"[..]), &b"APP_KEY=\n"[..]),
+            (None, &b"APP_KEY=\n# caf\xe9\n"[..]),
         ] {
-            let directory = directory(name);
+            let directory = tempfile::tempdir().unwrap();
             if let Some(env) = env {
-                std::fs::write(directory.join(".env"), env).unwrap();
+                std::fs::write(directory.path().join(".env"), env).unwrap();
             }
-            std::fs::write(directory.join(".env.example"), example).unwrap();
+            std::fs::write(directory.path().join(".env.example"), example).unwrap();
 
-            let result = read_env_file(&directory.join(".env"), &directory.join(".env.example"));
+            let result = read_env_file(&directory.path().join(".env"), &directory.path().join(".env.example"));
 
-            assert!(result.is_err(), "{name}");
-            let _ = std::fs::remove_dir_all(directory);
+            assert!(result.is_err(), "{env:?}");
         }
-    }
-
-    #[test]
-    fn missing_env_and_example_files_start_empty() {
-        let directory = directory("missing-both");
-
-        let contents = read_env_file(&directory.join(".env"), &directory.join(".env.example")).unwrap();
-
-        assert_eq!(contents, "");
-        let _ = std::fs::remove_dir_all(directory);
     }
 }

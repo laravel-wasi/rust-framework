@@ -283,17 +283,17 @@ impl fmt::Display for JobTimedOut {
 pub trait JobResult: sealed::Result {
     /// Convert the method's return value into a `Result`.
     #[doc(hidden)]
-    fn into_result(self) -> Result<()>;
+    fn __into_result(self) -> Result<()>;
 }
 
 impl JobResult for () {
-    fn into_result(self) -> Result<()> {
+    fn __into_result(self) -> Result<()> {
         Ok(())
     }
 }
 
 impl JobResult for Result<()> {
-    fn into_result(self) -> Result<()> {
+    fn __into_result(self) -> Result<()> {
         self
     }
 }
@@ -313,7 +313,7 @@ type Failed = for<'a> fn(Value, &'a Error, &'a Attempt) -> BoxFuture<'a, Result<
 #[derive(Debug)]
 pub struct __Registration {
     name: &'static str,
-    pub(crate) type_name: fn() -> &'static str,
+    type_name: fn() -> &'static str,
     options: fn() -> JobOptions,
     run: Run,
     failed: Failed,
@@ -330,9 +330,7 @@ impl __Registration {
             failed: failed::<J>,
         }
     }
-}
 
-impl __Registration {
     pub(crate) fn find(name: &str) -> Result<&'static Self> {
         registry().get(name).copied().ok_or_else(|| {
             crate::error::fail(format!(
@@ -404,7 +402,7 @@ fn failed<'a, J: Job>(
     })
 }
 
-pub(crate) async fn restore<J: Job>(data: Value) -> Result<J> {
+async fn restore<J: Job>(data: Value) -> Result<J> {
     J::__restore(data)
         .await
         .map_err(|error| super::queueable::restore_error("job", J::NAME, error))

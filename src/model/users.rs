@@ -6,11 +6,9 @@ use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::Arc;
 
-use super::Changes;
-use super::Model;
 use super::query::{__query, key_is, query_of};
-use super::save;
 use super::write::key_of;
+use super::{Changes, Model, save};
 use crate::Result;
 use crate::auth::__private::DerivedAuthenticatable;
 use crate::auth::{Authenticatable, UserProvider};
@@ -93,10 +91,6 @@ where
         __query::<M>().find(id.clone()).await
     }
 
-    fn __id_column() -> &'static str {
-        M::META.key.name()
-    }
-
     async fn find_for_login(&self, login: &str) -> Result<Option<M>> {
         let field = const {
             match M::USERNAME {
@@ -150,6 +144,10 @@ where
         verify(&mut updated);
 
         save(&mut updated, key_of(user), user.clone(), Vec::new(), Location::caller()).await
+    }
+
+    fn __id_column() -> &'static str {
+        M::META.key.name()
     }
 
     fn __resolve(_: Container) -> impl Future<Output = Result<Arc<Self>>> + Send {

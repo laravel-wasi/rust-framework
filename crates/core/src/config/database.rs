@@ -4,12 +4,19 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
+#[cfg(any(
+    feature = "database-sqlite",
+    feature = "database-postgres",
+    feature = "database-mysql"
+))]
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
 use jiff::ZonedDateTimeArithmetic;
 
 use super::Env;
+use crate::db::{SqlSafeStr, SqlStr};
 use crate::time::ExactDuration;
 
 /// The named database connections, each to SQLite, PostgreSQL, MySQL, or MariaDB.
@@ -182,11 +189,11 @@ fn normalize_cloud_credentials(url: &mut String) {
 /// ```
 #[derive(Clone)]
 pub struct ConnectionConfig {
-    /// What the connection connects to, as a URL or as `SQLx`'s typed options.
+    /// What the connection connects to, as a URL or as typed options for one driver.
     pub source: Source,
     /// Trusted SQL that runs on every new physical connection. Add it with
     /// [`initialize`](Self::initialize).
-    pub init_sql: Vec<sqlx::SqlStr>,
+    pub init_sql: Vec<SqlStr>,
     /// The most physical connections that each host's pool opens. The default is 10, or 2 on
     /// WebAssembly, where an instance serves one request at a time. Use 1 for an in-memory SQLite
     /// database.
@@ -223,14 +230,13 @@ impl ConnectionConfig {
         Self::from_source(Source::Url(url.into()))
     }
 
-    /// Returns a SQLite connection that uses `SQLx`'s typed options.
+    /// Returns a SQLite connection that uses typed options.
     ///
     /// ```
     /// # #[cfg(feature = "database-sqlite")] {
-    /// use laravel::config::database::ConnectionConfig;
-    /// use laravel::db::sqlx::sqlite::SqliteConnectOptions;
+    /// use laravel::config::database::{ConnectionConfig, SqliteOptions};
     ///
-    /// let options = SqliteConnectOptions::new()
+    /// let options = SqliteOptions::new()
     ///     .filename("app.sqlite")
     ///     .create_if_missing(true);
     ///
@@ -239,7 +245,7 @@ impl ConnectionConfig {
     /// ```
     #[cfg(feature = "database-sqlite")]
     #[must_use]
-    pub const fn sqlite(options: sqlx::sqlite::SqliteConnectOptions) -> Self {
+    pub const fn sqlite(options: SqliteOptions) -> Self {
         Self::from_source(Source::Sqlite(options))
     }
 
@@ -264,58 +270,55 @@ impl ConnectionConfig {
         Self::wasi(sqlx_wasi::WasiConnectOptions::in_memory())
     }
 
-    /// Returns a PostgreSQL connection that uses `SQLx`'s typed options.
+    /// Returns a PostgreSQL connection that uses typed options.
     ///
     /// ```
     /// # #[cfg(feature = "database-postgres")] {
-    /// use laravel::config::database::ConnectionConfig;
-    /// use laravel::db::sqlx::postgres::PgConnectOptions;
+    /// use laravel::config::database::{ConnectionConfig, PostgresOptions};
     ///
-    /// let options = PgConnectOptions::new().host("localhost").database("app");
+    /// let options = PostgresOptions::new().host("localhost").database("app");
     ///
     /// let config = ConnectionConfig::postgres(options);
     /// # }
     /// ```
     #[cfg(feature = "database-postgres")]
     #[must_use]
-    pub const fn postgres(options: sqlx::postgres::PgConnectOptions) -> Self {
+    pub const fn postgres(options: PostgresOptions) -> Self {
         Self::from_source(Source::Postgres(options))
     }
 
-    /// Returns a MySQL connection that uses `SQLx`'s typed options. For MariaDB, use
+    /// Returns a MySQL connection that uses typed options. For MariaDB, use
     /// [`Self::mariadb`].
     ///
     /// ```
     /// # #[cfg(feature = "database-mysql")] {
-    /// use laravel::config::database::ConnectionConfig;
-    /// use laravel::db::sqlx::mysql::MySqlConnectOptions;
+    /// use laravel::config::database::{ConnectionConfig, MySqlOptions};
     ///
-    /// let options = MySqlConnectOptions::new().host("localhost").database("app");
+    /// let options = MySqlOptions::new().host("localhost").database("app");
     ///
     /// let config = ConnectionConfig::mysql(options);
     /// # }
     /// ```
     #[cfg(feature = "database-mysql")]
     #[must_use]
-    pub const fn mysql(options: sqlx::mysql::MySqlConnectOptions) -> Self {
+    pub const fn mysql(options: MySqlOptions) -> Self {
         Self::from_source(Source::MySql(options))
     }
 
-    /// Returns a MariaDB connection that uses `SQLx`'s MySQL options, which MariaDB shares.
+    /// Returns a MariaDB connection that uses MySQL options, which MariaDB shares.
     ///
     /// ```
     /// # #[cfg(feature = "database-mysql")] {
-    /// use laravel::config::database::ConnectionConfig;
-    /// use laravel::db::sqlx::mysql::MySqlConnectOptions;
+    /// use laravel::config::database::{ConnectionConfig, MySqlOptions};
     ///
-    /// let options = MySqlConnectOptions::new().host("localhost").database("app");
+    /// let options = MySqlOptions::new().host("localhost").database("app");
     ///
     /// let config = ConnectionConfig::mariadb(options);
     /// # }
     /// ```
     #[cfg(feature = "database-mysql")]
     #[must_use]
-    pub const fn mariadb(options: sqlx::mysql::MySqlConnectOptions) -> Self {
+    pub const fn mariadb(options: MySqlOptions) -> Self {
         Self::from_source(Source::MariaDb(options))
     }
 
@@ -349,8 +352,8 @@ impl ConnectionConfig {
     ///
     /// The SQL runs each time a connection opens, including a connection that replaces a lost
     /// one, but not each time the pool hands out a connection. When initialization fails, the pool
-    /// discards the connection and opens another within the acquire timeout. SQL that isn't a
-    /// string literal needs `sqlx::AssertSqlSafe`. Never build that SQL from user input.
+    /// discards the connection and returns the error. SQL that isn't a string literal needs
+    /// [`AssertSqlSafe`](crate::db::AssertSqlSafe). Never build that SQL from user input.
     ///
     /// ```
     /// use laravel::config::database::ConnectionConfig;
@@ -359,7 +362,7 @@ impl ConnectionConfig {
     ///     .initialize("PRAGMA foreign_keys = ON");
     /// ```
     #[must_use]
-    pub fn initialize(mut self, sql: impl sqlx::SqlSafeStr) -> Self {
+    pub fn initialize(mut self, sql: impl SqlSafeStr) -> Self {
         self.init_sql.push(sql.into_sql_str());
 
         self
@@ -492,7 +495,7 @@ impl fmt::Debug for ConnectionConfig {
     }
 }
 
-/// What a connection connects to, as a URL or as `SQLx`'s typed options for one driver.
+/// What a connection connects to, as a URL or as typed options for one driver.
 ///
 /// A URL's scheme selects its driver: `sqlite:`, `postgres://` or `postgresql://`, `mysql://`, or
 /// `mariadb://`. MySQL and MariaDB share a driver but not every statement, so the scheme also
@@ -515,33 +518,584 @@ impl fmt::Debug for ConnectionConfig {
 pub enum Source {
     /// A URL, such as `postgres://app:secret@localhost/app`, including any credentials.
     Url(String),
-    /// `SQLx`'s typed SQLite options, such as the file, pragmas, and connection settings.
+    /// Typed SQLite options, such as the file, pragmas, and connection settings.
     #[cfg(feature = "database-sqlite")]
-    Sqlite(sqlx::sqlite::SqliteConnectOptions),
-    /// `SQLx`'s typed PostgreSQL options, such as credentials, TLS, and startup settings.
+    Sqlite(SqliteOptions),
+    /// Typed PostgreSQL options, such as credentials, TLS, and startup settings.
     #[cfg(feature = "database-postgres")]
-    Postgres(sqlx::postgres::PgConnectOptions),
-    /// `SQLx`'s typed MySQL options, such as credentials, TLS, charset, and connection settings.
+    Postgres(PostgresOptions),
+    /// Typed MySQL options, such as credentials, TLS, charset, and connection settings.
     #[cfg(feature = "database-mysql")]
-    MySql(sqlx::mysql::MySqlConnectOptions),
-    /// `SQLx`'s typed MySQL options for a MariaDB server.
+    MySql(MySqlOptions),
+    /// Typed MySQL options for a MariaDB server.
     #[cfg(feature = "database-mysql")]
-    MariaDb(sqlx::mysql::MySqlConnectOptions),
+    MariaDb(MySqlOptions),
     /// `sqlx-wasi` typed options for a SQLite-dialect transport connection.
     #[cfg(feature = "database-wasi")]
     Wasi(sqlx_wasi::WasiConnectOptions),
 }
 
-impl Source {
-    /// Returns whether this source names a MariaDB server rather than a MySQL one.
-    #[doc(hidden)]
-    pub fn is_mariadb(&self) -> bool {
-        #[cfg(feature = "database-mysql")]
-        if matches!(self, Self::MariaDb(_)) {
-            return true;
-        }
+/// TLS mode for PostgreSQL and MySQL connections.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SslMode {
+    /// Never use TLS.
+    Disable,
+    /// Use TLS when the server supports it, falling back to plaintext otherwise.
+    #[default]
+    Prefer,
+    /// Require TLS without verifying the server certificate or hostname.
+    Require,
+    /// Require TLS and verify the server certificate chain against trusted CAs.
+    VerifyCa,
+    /// Require TLS and verify both the server certificate chain and hostname.
+    VerifyFull,
+}
 
-        matches!(self, Self::Url(url) if url.starts_with("mariadb:"))
+impl SslMode {
+    /// Returns the libpq-compatible string representation (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
+        }
+    }
+}
+
+impl fmt::Display for SslMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SslMode {
+    type Err = crate::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "disable" | "disabled" => Ok(Self::Disable),
+            "allow" | "prefer" | "preferred" => Ok(Self::Prefer),
+            "require" | "required" => Ok(Self::Require),
+            "verify-ca" | "verify_ca" => Ok(Self::VerifyCa),
+            "verify-full" | "verify_full" | "verify-identity" | "verify_identity" => Ok(Self::VerifyFull),
+            _ => Err(crate::error::fail(format!("unknown SSL mode `{value}`"))),
+        }
+    }
+}
+
+/// Connection options for PostgreSQL.
+///
+/// The `Debug` output redacts the password.
+#[cfg(feature = "database-postgres")]
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct PostgresOptions {
+    /// Server hostname or IP address. Defaults to `"localhost"`.
+    pub host: String,
+    /// Server TCP port. Defaults to `5432`.
+    pub port: u16,
+    /// Optional Unix domain socket directory or path.
+    pub socket: Option<PathBuf>,
+    /// Database user name. Defaults to `"postgres"`.
+    pub username: String,
+    /// Optional password.
+    pub password: Option<String>,
+    /// Database name.
+    pub database: Option<String>,
+    /// TLS mode. Defaults to [`SslMode::Prefer`].
+    pub ssl_mode: SslMode,
+    /// Optional PEM file of trusted root CA certificates.
+    pub ssl_root_cert: Option<PathBuf>,
+    /// Optional client certificate PEM file for mutual TLS.
+    pub ssl_client_cert: Option<PathBuf>,
+    /// Optional client private key PEM file for mutual TLS.
+    pub ssl_client_key: Option<PathBuf>,
+    /// Optional PostgreSQL `application_name`.
+    pub application_name: Option<String>,
+    /// Optional PostgreSQL startup `options` string.
+    pub options: Option<String>,
+    /// Maximum prepared statements cached per physical connection. Defaults to `100`.
+    /// Set to `0` for transaction-mode poolers that don't support named prepared statements.
+    pub statement_cache_capacity: usize,
+}
+
+#[cfg(feature = "database-postgres")]
+impl Default for PostgresOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "database-postgres")]
+impl PostgresOptions {
+    /// Creates PostgreSQL options with defaults (`localhost:5432`, user `postgres`, `Prefer` TLS).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            host: "localhost".into(),
+            port: 5432,
+            socket: None,
+            username: "postgres".into(),
+            password: None,
+            database: None,
+            ssl_mode: SslMode::Prefer,
+            ssl_root_cert: None,
+            ssl_client_cert: None,
+            ssl_client_key: None,
+            application_name: None,
+            options: None,
+            statement_cache_capacity: 100,
+        }
+    }
+
+    #[must_use]
+    pub fn host(mut self, host: impl Into<String>) -> Self {
+        self.host = host.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
+    #[must_use]
+    pub fn socket(mut self, path: impl AsRef<Path>) -> Self {
+        self.socket = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    #[must_use]
+    pub fn username(mut self, username: impl Into<String>) -> Self {
+        self.username = username.into();
+        self
+    }
+
+    #[must_use]
+    pub fn password(mut self, password: impl Into<String>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    #[must_use]
+    pub fn database(mut self, database: impl Into<String>) -> Self {
+        self.database = Some(database.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn ssl_mode(mut self, mode: SslMode) -> Self {
+        self.ssl_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub fn ssl_root_cert(mut self, path: impl AsRef<Path>) -> Self {
+        self.ssl_root_cert = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    #[must_use]
+    pub fn ssl_client_cert(mut self, path: impl AsRef<Path>) -> Self {
+        self.ssl_client_cert = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    #[must_use]
+    pub fn ssl_client_key(mut self, path: impl AsRef<Path>) -> Self {
+        self.ssl_client_key = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    #[must_use]
+    pub fn application_name(mut self, name: impl Into<String>) -> Self {
+        self.application_name = Some(name.into());
+        self
+    }
+
+    #[must_use]
+    pub fn options(mut self, options: impl Into<String>) -> Self {
+        self.options = Some(options.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn statement_cache_capacity(mut self, capacity: usize) -> Self {
+        self.statement_cache_capacity = capacity;
+        self
+    }
+}
+
+#[cfg(feature = "database-postgres")]
+impl fmt::Debug for PostgresOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresOptions")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("socket", &self.socket)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("database", &self.database)
+            .field("ssl_mode", &self.ssl_mode)
+            .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Connection options for MySQL and MariaDB.
+///
+/// The `Debug` output redacts the password.
+#[cfg(feature = "database-mysql")]
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct MySqlOptions {
+    /// Server hostname or IP address. Defaults to `"localhost"`.
+    pub host: String,
+    /// Server TCP port. Defaults to `3306`.
+    pub port: u16,
+    /// Optional Unix domain socket path.
+    pub socket: Option<PathBuf>,
+    /// Database user name. Defaults to `"root"`.
+    pub username: String,
+    /// Optional password.
+    pub password: Option<String>,
+    /// Database name.
+    pub database: Option<String>,
+    /// TLS mode. Defaults to [`SslMode::Prefer`].
+    pub ssl_mode: SslMode,
+    /// Optional PEM file of trusted root CA certificates.
+    pub ssl_root_cert: Option<PathBuf>,
+    /// Optional client certificate PEM file for mutual TLS.
+    pub ssl_client_cert: Option<PathBuf>,
+    /// Optional client private key PEM file for mutual TLS.
+    pub ssl_client_key: Option<PathBuf>,
+    /// Connection character set. Defaults to `"utf8mb4"`.
+    pub charset: String,
+    /// Maximum prepared statements cached per physical connection. Defaults to `100`.
+    pub statement_cache_capacity: usize,
+}
+
+#[cfg(feature = "database-mysql")]
+impl Default for MySqlOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "database-mysql")]
+impl MySqlOptions {
+    /// Creates MySQL options with defaults (`localhost:3306`, user `root`, `utf8mb4`, `Prefer` TLS).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            host: "localhost".into(),
+            port: 3306,
+            socket: None,
+            username: "root".into(),
+            password: None,
+            database: None,
+            ssl_mode: SslMode::Prefer,
+            ssl_root_cert: None,
+            ssl_client_cert: None,
+            ssl_client_key: None,
+            charset: "utf8mb4".into(),
+            statement_cache_capacity: 100,
+        }
+    }
+
+    #[must_use]
+    pub fn host(mut self, host: impl Into<String>) -> Self {
+        self.host = host.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
+    #[must_use]
+    pub fn socket(mut self, path: impl AsRef<Path>) -> Self {
+        self.socket = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    #[must_use]
+    pub fn username(mut self, username: impl Into<String>) -> Self {
+        self.username = username.into();
+        self
+    }
+
+    #[must_use]
+    pub fn password(mut self, password: impl Into<String>) -> Self {
+        self.password = Some(password.into());
+        self
+    }
+
+    #[must_use]
+    pub fn database(mut self, database: impl Into<String>) -> Self {
+        self.database = Some(database.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn ssl_mode(mut self, mode: SslMode) -> Self {
+        self.ssl_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub fn ssl_root_cert(mut self, path: impl AsRef<Path>) -> Self {
+        self.ssl_root_cert = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    #[must_use]
+    pub fn ssl_client_cert(mut self, path: impl AsRef<Path>) -> Self {
+        self.ssl_client_cert = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    #[must_use]
+    pub fn ssl_client_key(mut self, path: impl AsRef<Path>) -> Self {
+        self.ssl_client_key = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    #[must_use]
+    pub fn charset(mut self, charset: impl Into<String>) -> Self {
+        self.charset = charset.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn statement_cache_capacity(mut self, capacity: usize) -> Self {
+        self.statement_cache_capacity = capacity;
+        self
+    }
+}
+
+#[cfg(feature = "database-mysql")]
+impl fmt::Debug for MySqlOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MySqlOptions")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("socket", &self.socket)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .field("database", &self.database)
+            .field("ssl_mode", &self.ssl_mode)
+            .field("charset", &self.charset)
+            .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// SQLite `PRAGMA journal_mode` setting.
+#[cfg(feature = "database-sqlite")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SqliteJournalMode {
+    Delete,
+    Truncate,
+    Persist,
+    Memory,
+    Wal,
+    Off,
+}
+
+#[cfg(feature = "database-sqlite")]
+impl SqliteJournalMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delete => "DELETE",
+            Self::Truncate => "TRUNCATE",
+            Self::Persist => "PERSIST",
+            Self::Memory => "MEMORY",
+            Self::Wal => "WAL",
+            Self::Off => "OFF",
+        }
+    }
+}
+
+#[cfg(feature = "database-sqlite")]
+impl FromStr for SqliteJournalMode {
+    type Err = crate::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "delete" => Ok(Self::Delete),
+            "truncate" => Ok(Self::Truncate),
+            "persist" => Ok(Self::Persist),
+            "memory" => Ok(Self::Memory),
+            "wal" => Ok(Self::Wal),
+            "off" => Ok(Self::Off),
+            _ => Err(crate::error::fail(format!(
+                "unknown value {value:?} for `journal_mode`"
+            ))),
+        }
+    }
+}
+
+/// SQLite `PRAGMA synchronous` setting.
+#[cfg(feature = "database-sqlite")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SqliteSynchronous {
+    Off,
+    Normal,
+    Full,
+    Extra,
+}
+
+#[cfg(feature = "database-sqlite")]
+impl SqliteSynchronous {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Normal => "NORMAL",
+            Self::Full => "FULL",
+            Self::Extra => "EXTRA",
+        }
+    }
+}
+
+#[cfg(feature = "database-sqlite")]
+impl FromStr for SqliteSynchronous {
+    type Err = crate::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "off" | "0" => Ok(Self::Off),
+            "normal" | "1" => Ok(Self::Normal),
+            "full" | "2" => Ok(Self::Full),
+            "extra" | "3" => Ok(Self::Extra),
+            _ => Err(crate::error::fail(format!("unknown value {value:?} for `synchronous`"))),
+        }
+    }
+}
+
+/// Connection options for SQLite.
+#[cfg(feature = "database-sqlite")]
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct SqliteOptions {
+    /// Database file path, relative to the application's base path unless absolute.
+    pub filename: PathBuf,
+    /// Open an in-memory database instead of a file.
+    pub in_memory: bool,
+    /// Create the database file if it doesn't exist. Defaults to `false`.
+    pub create_if_missing: bool,
+    /// Open the database in read-only mode. Defaults to `false`.
+    pub read_only: bool,
+    /// Enable SQLite shared-cache mode (`cache=shared`). Defaults to `false`.
+    pub shared_cache: bool,
+    /// Journal mode applied on open. Defaults to `WAL` for writable file databases.
+    pub journal_mode: Option<SqliteJournalMode>,
+    /// Synchronous mode applied on open.
+    pub synchronous: Option<SqliteSynchronous>,
+    /// How long SQLite waits on a locked database before returning `SQLITE_BUSY`. Defaults to 5 seconds.
+    pub busy_timeout: ExactDuration,
+    /// Whether `PRAGMA foreign_keys` is enforced on open. Defaults to `true`.
+    pub foreign_keys: bool,
+    /// Maximum prepared statements cached per physical connection. Defaults to `100`.
+    pub statement_cache_capacity: usize,
+}
+
+#[cfg(feature = "database-sqlite")]
+impl Default for SqliteOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "database-sqlite")]
+impl SqliteOptions {
+    /// Creates SQLite options with defaults (5-second busy timeout, `foreign_keys = ON`, `WAL` for files).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            filename: PathBuf::from(":memory:"),
+            in_memory: true,
+            create_if_missing: false,
+            read_only: false,
+            shared_cache: false,
+            journal_mode: None,
+            synchronous: None,
+            busy_timeout: ExactDuration::new(Duration::from_secs(5)),
+            foreign_keys: true,
+            statement_cache_capacity: 100,
+        }
+    }
+
+    #[must_use]
+    pub fn filename(mut self, path: impl AsRef<Path>) -> Self {
+        self.filename = path.as_ref().to_path_buf();
+        self.in_memory = self.filename == Path::new(":memory:");
+        self
+    }
+
+    #[must_use]
+    pub fn in_memory(mut self, in_memory: bool) -> Self {
+        self.in_memory = in_memory;
+        if in_memory {
+            self.filename = PathBuf::from(":memory:");
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn create_if_missing(mut self, create: bool) -> Self {
+        self.create_if_missing = create;
+        self
+    }
+
+    #[must_use]
+    pub const fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    #[must_use]
+    pub const fn shared_cache(mut self, shared: bool) -> Self {
+        self.shared_cache = shared;
+        self
+    }
+
+    #[must_use]
+    pub const fn journal_mode(mut self, mode: SqliteJournalMode) -> Self {
+        self.journal_mode = Some(mode);
+        self
+    }
+
+    #[must_use]
+    pub const fn synchronous(mut self, mode: SqliteSynchronous) -> Self {
+        self.synchronous = Some(mode);
+        self
+    }
+
+    #[must_use]
+    pub fn busy_timeout(mut self, timeout: impl Into<ZonedDateTimeArithmetic>) -> Self {
+        self.busy_timeout = crate::clock::exact_duration(timeout).into();
+        self
+    }
+
+    #[must_use]
+    pub const fn foreign_keys(mut self, enabled: bool) -> Self {
+        self.foreign_keys = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn statement_cache_capacity(mut self, capacity: usize) -> Self {
+        self.statement_cache_capacity = capacity;
+        self
     }
 }
 

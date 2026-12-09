@@ -989,7 +989,7 @@ async fn fallbacks_take_route_middleware_and_opt_out_of_their_groups() {
         .assert_see("root")
         .assert_header("x-root", "yes")
         .assert_header("x-group", "yes");
-    app.post("/admin/nowhere")
+    app.get("/admin/nowhere")
         .await
         .assert_see("admin")
         .assert_header_missing("x-group")

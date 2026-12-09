@@ -10,6 +10,7 @@ use serde::de::DeserializeOwned;
 use tracing::Instrument;
 
 use super::lock::Lock;
+use super::memo::Memos;
 use super::store::ErasedStore;
 use crate::clock::exact_duration;
 use crate::context::{Context, Internals};
@@ -121,7 +122,7 @@ impl Repository {
             return Ok(None);
         };
 
-        Ok(Some(self.decode_read(&span, key, &value)?))
+        Ok(Some(self.decode(&span, key, &value)?))
     }
 
     /// Whether a key has a value that hasn't expired.
@@ -165,7 +166,7 @@ impl Repository {
         values
             .into_iter()
             .zip(&keys)
-            .map(|(value, key)| value.map(|value| self.decode_read(&span, key, &value)).transpose())
+            .map(|(value, key)| value.map(|value| self.decode(&span, key, &value)).transpose())
             .collect()
     }
 
@@ -628,7 +629,7 @@ impl Repository {
         let started = Instant::now();
         let span = self.span("cache.flush", None);
         self.trace(&span, self.store.flush()).await?;
-        context.local::<crate::cache::Memos>().clear(self.id);
+        context.local::<Memos>().clear(self.id);
 
         span.in_scope(|| {
             tracing::debug!(
@@ -696,20 +697,13 @@ impl Repository {
     }
 
     /// Decode a value read in `span`, failing the span when the value can't be decoded.
-    fn decode_read<T: DeserializeOwned>(&self, span: &tracing::Span, key: &str, value: &str) -> Result<T> {
-        let decoded = self.decode(key, value);
-        if decoded.is_err() {
+    fn decode<T: DeserializeOwned>(&self, span: &tracing::Span, key: &str, value: &str) -> Result<T> {
+        serde_json::from_str(value).map_err(|error| {
             crate::foundation::telemetry::fail(
                 span,
                 &crate::foundation::telemetry::Summary::new("decode", "cache decode failed"),
             );
-        }
 
-        decoded
-    }
-
-    fn decode<T: DeserializeOwned>(&self, key: &str, value: &str) -> Result<T> {
-        serde_json::from_str(value).map_err(|error| {
             Error::from(error).context(format!(
                 "the cached value of `{key}` in cache store `{}` can't be read",
                 self.name
@@ -775,15 +769,15 @@ impl Repository {
         Ok((values.into_iter().map(Option::flatten).collect(), read_span))
     }
 
-    fn memos(&self) -> Option<Arc<crate::cache::Memos>> {
+    fn memos(&self) -> Option<Arc<Memos>> {
         // Find the context even without a memo, so every read panics outside an application...
         let context = context();
 
-        self.memoized.then(|| context.local::<crate::cache::Memos>())
+        self.memoized.then(|| context.local::<Memos>())
     }
 
     fn forget_memoized<'a>(&self, context: &Context, keys: impl IntoIterator<Item = &'a str>) {
-        context.local::<crate::cache::Memos>().forget(self.id, keys);
+        context.local::<Memos>().forget(self.id, keys);
     }
 
     fn span(&self, operation: &'static str, key: Option<&str>) -> tracing::Span {
@@ -902,7 +896,7 @@ fn milliseconds_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
 
-    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+    milliseconds(elapsed)
 }
 
 fn milliseconds(duration: Duration) -> i64 {

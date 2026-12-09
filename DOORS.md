@@ -8,7 +8,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 
 | | |
 |---|---|
-| Upstream release this branch sits on | `v0.2.0` (`9d3d535`) |
+| Upstream release this branch sits on | `v0.3.0` (`e67594d1`) |
 | Upstream branch | `0.x` |
 
 ## Rules
@@ -67,12 +67,12 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/core/src/config/database.rs` | On WebAssembly a connection's pool holds 2 connections by default, with no idle timeout or maximum lifetime: an instance serves one request at a time |
 | `tests/model_users.rs`, `tests/database_joining.rs` | On WebAssembly the tests of users in a model use PostgreSQL, and the joining tests ask for no second thread |
 | `crates/client/src/http/{client.rs,client/service.rs}` | On WASI the HTTP client resolves host names with `client/resolve.rs` |
-| `crates/database/src/{db.rs,db/backend.rs,db/pools.rs}`, `Cargo.toml` | On WASI a PostgreSQL host name goes through `db/addresses.rs`: its options carry the first address as `hostaddr`, and a pool keeps the others from the same lookup to move to when one refuses, probing at once so a short acquire timeout still gets there. A `hostaddr` of the application's own is used as given. SQLx is 0.9.1, which has `hostaddr` |
+| `crates/database/src/db/driver/{postgres.rs,tls.rs}`, `crates/database/Cargo.toml` | On WebAssembly `tokio-postgres` background tasks spawn via `laravel_rt::spawn` and TLS uses `webpki-roots` without `rustls-native-certs`; `tempfile` is native-only |
 | `tests/http_client.rs`, `tests/fixtures/postgres_proxy.rs` | A request to `localhost`, and the PostgreSQL test proxy resolves its server's name before it connects |
 | `.gitignore` | A vendored crate's own lockfile and build directory |
 | `Cargo.lock` | Regenerated for the above |
 | `src/foundation/mod.rs`, `src/entry.rs` | `mod bridge` on WebAssembly; its config section is discovered from the framework's own crate; the entry's router has the console bridge mounted on it |
-| `crates/database/Cargo.toml`, `crates/database/src/db/{connection.rs,query.rs,schema.rs,transaction.rs,neutral.rs,neutral/{query,row,temporal,transaction,value}.rs}`, `src/db/mod.rs`, `tests/{database_queries,suite_database}.rs` | `database-wasi` backend routing through `sqlx-wasi` (WASI SQLite / Cloudflare D1) |
+| `crates/database/Cargo.toml`, `crates/database/src/db.rs`, `crates/database/src/db/{connection,pools,query,row,schema,temporal,transaction}.rs`, `crates/database/src/db/driver/{mod,options}.rs`, `crates/database/src/db/migrations/{missing_database,refresh,schema_dump}.rs`, `src/db/mod.rs`, `tests/{database_queries,database_wasi,suite_database}.rs` | `database-wasi` driver arm (`driver/wasi.rs`) bridging the internal driver layer to `sqlx-wasi` (`SqlTransport` for WASI SQLite and Cloudflare D1) |
 | `crates/cache/Cargo.toml`, `crates/cache/src/{cache.rs,rate_limit.rs}`, `src/cache/mod.rs`, `tests/cache.rs` | `KvStore` cache driver and `database-wasi` cache/rate-limit support |
 | `crates/queue/Cargo.toml`, `crates/queue/src/queue.rs`, `crates/queue/src/queue/{batch/store,commands/control,database,driver,worker}.rs`, `src/queue.rs`, `tests/suite_queue.rs` | Wasm database queue, `work_tick`, push delivery, and `/__laravel/queue/work` bridge |
 | `crates/schedule/Cargo.toml`, `crates/schedule/src/schedule/{mod,commands,task}.rs`, `src/schedule.rs` | Wasm scheduler tick, overlap locks, and `/__laravel/schedule/run` bridge |
@@ -97,14 +97,14 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `src/entry.rs` | `laravel::main!`: `fn main` natively, the `wasi:http` export on WASI, the `fetch` export on Workers |
 | `crates/workers` | `laravel-workers-entry`, the Workers entry: it serves an Axum router as a `fetch` handler, and has each request wait for the tasks it spawned |
 | `crates/client/src/http/client/resolve.rs` | reqwest's resolver on WASI: it looks a name up on the calling task, where reqwest's default needs a thread from Tokio's blocking pool |
-| `crates/database/src/db/addresses.rs` | A PostgreSQL host name resolved by the guest on WASI, where SQLx's lookup needs a thread from Tokio's blocking pool: the options for each address, keeping the name for TLS, and moving a pool to the next address when one refuses, within its acquire timeout |
 | `crates/client/src/http/client/transport.rs` | Stands in for `reqwest` on Workers until the client sends through `fetch`: the same names, and every request fails to connect |
 | `vendor/vite` | `laravel-vite-rust` 0.1.1 as published, plus `Vite::embed_manifest` and its test: a build manifest compiled into the binary, used when none is on disk. To send upstream, to `laravel/vite-rust` |
 | `src/foundation/appender.rs` | `tracing-appender` for WebAssembly: lines are written as they are logged, and rotating files are refused |
 | `crates/console/src/console/plain.rs` | The table styling calls for WebAssembly, where there is no terminal to style for |
 | `src/foundation/bridge.rs` | The console bridge: `POST /__laravel/console` runs a command in the guest for a signed request, as laravel-wasi's `docs/contracts.md` specifies |
 | `crates/core/tests/` | The discovery suite, run natively, under Wasmtime, Spin and workerd |
-| `crates/sqlx-wasi` | `sqlx-wasi`, the Wasm SQLx driver bridging `database-wasi` to WASI SQLite and Cloudflare D1 |
+| `crates/database/src/db/driver/wasi.rs` | `database-wasi` internal driver adapter (`WasiConn`, `WasiRow`) executing queries, batch-only transactions, and SQLite temporal decoding over `sqlx_wasi::SqlTransport` |
+| `crates/sqlx-wasi` | `sqlx-wasi`, the Wasm SQL transport, options, and in-memory SQLite engine bridging `database-wasi` to WASI SQLite and Cloudflare D1 |
 | `crates/cache/src/cache/kv.rs` | `KvStore` cache backend for WASI key-value and Cloudflare KV |
 | `crates/notifications/src/mail/ses_http.rs` | SigV4-signed AWS SES HTTP mail transport for WASI and Workers |
 | `tests/{cache,d7,database,notifications,queue,schedule,storage}_wasi.rs`, `tests/suite_{cache,d7,notifications,queue,schedule,storage}_wasi.rs` | WASI/Wasm integration test suites for Track C & Track D features |

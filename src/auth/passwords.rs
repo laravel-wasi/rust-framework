@@ -1,4 +1,3 @@
-use crate::session::SessionInternals as _;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -18,7 +17,7 @@ use crate::hash::{self, Password};
 use crate::mail::{self, Address, Mailable, Message};
 use crate::routing::HandlerId;
 use crate::routing::url::route_to;
-use crate::session::Session;
+use crate::session::{Session, SessionInternals as _};
 use crate::validation::InvalidInput;
 use crate::view::{data, view};
 
@@ -109,11 +108,11 @@ impl<U: Authenticatable, S: Send + Sync> FromRequestParts<S> for Passwords<U> {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self> {
-        let services = super::services(&parts.extensions)?.clone();
+        let services = super::services(&parts.extensions)?;
         let registry = services.resolve::<Registry>().await?;
         let definition = registry.definition::<U>()?;
-        let provider = (definition.provider)(services.clone()).await?;
         let cache = services.resolve::<CacheManager>().await?.default_store()?;
+        let provider = (definition.provider)(services).await?;
         let encrypter = crate::crypt::of_request(&parts.extensions)?;
 
         Ok(Self {

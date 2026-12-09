@@ -181,20 +181,14 @@ pub struct Params<'a> {
 
 impl std::fmt::Debug for Params<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let positional: Vec<_> = self.positional.iter().map(|value| value.to_route_param()).collect();
         let named: Vec<_> = self
             .named
             .iter()
             .map(|(name, value)| (name, value.to_route_param()))
             .collect();
         f.debug_struct("Params")
-            .field(
-                "positional",
-                &self
-                    .positional
-                    .iter()
-                    .map(|value| value.to_route_param())
-                    .collect::<Vec<_>>(),
-            )
+            .field("positional", &positional)
             .field("named", &named)
             .finish()
     }

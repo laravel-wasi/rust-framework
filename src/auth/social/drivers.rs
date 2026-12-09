@@ -314,11 +314,7 @@ impl Tokens<'_> {
         }
 
         Ok(Profile {
-            id: match claims.get("sub") {
-                Some(Value::String(id)) => id.clone(),
-                Some(Value::Number(id)) => id.to_string(),
-                _ => String::new(),
-            },
+            id: id(&claims, "sub").unwrap_or_default(),
             name: string(&claims, "name"),
             nickname: string(&claims, "preferred_username"),
             email: email(&claims),
@@ -353,6 +349,14 @@ pub struct Profile {
     pub avatar: Option<String>,
     /// The profile exactly as the provider sent it.
     pub raw: Value,
+}
+
+pub(super) fn id(value: &Value, name: &str) -> Option<String> {
+    match value.get(name) {
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(Value::Number(id)) => Some(id.to_string()),
+        _ => None,
+    }
 }
 
 pub(super) fn string(value: &Value, name: &str) -> Option<String> {

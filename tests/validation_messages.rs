@@ -597,7 +597,6 @@ async fn builtin_messages_display_typed_values_like_classic() {
         );
     }
 
-    // Raw JSON numbers like `-0` and overflowing `1e999` format like classic PHP through Request.
     #[derive(Debug, Deserialize, Validate)]
     #[validate(anyone)]
     struct RawNumberDisplay {

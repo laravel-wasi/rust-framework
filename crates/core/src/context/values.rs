@@ -10,7 +10,6 @@ use crate::context::Internals;
 /// A context's values, both those its log lines carry and hidden ones.
 #[derive(Debug, Clone, Default)]
 pub struct Values {
-    #[doc(hidden)]
     pub logged: Map<String, Value>,
     pub(super) hidden: Map<String, Value>,
 }

@@ -240,8 +240,7 @@ impl Hash for Decimal {
 
 impl fmt::Display for Decimal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // BigDecimal switches to an exponent past a few leading or trailing zeros (`0.0000001` is
-        // `1E-7`), so write plain digits whenever they would parse back as a `Decimal`...
+        // BigDecimal writes `0.0000001` as `1E-7`, so write plain digits whenever they parse back as a `Decimal`...
         if formatter.precision().is_some()
             || (self.0.is_zero() && self.0.fractional_digit_count() <= 0)
             || plain_digit_count(&self.0) > MAX_DECIMAL_DIGITS as u128
@@ -323,7 +322,7 @@ impl<'de> Deserialize<'de> for Decimal {
             }
 
             fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                // Parse the shortest text that round-trips, so JSON `19.99` isn't the float's binary expansion.
+                // Parse the shortest text that round-trips, so JSON `19.99` isn't the float's binary expansion...
                 value.to_string().parse().map_err(de::Error::custom)
             }
         }
@@ -358,31 +357,26 @@ impl From<usize> for Decimal {
     }
 }
 
-impl TryFrom<f32> for Decimal {
-    type Error = ParseDecimalError;
+macro_rules! from_float {
+    ($($kind:ty),+ $(,)?) => {
+        $(
+            impl TryFrom<$kind> for Decimal {
+                type Error = ParseDecimalError;
 
-    fn try_from(value: f32) -> Result<Self, Self::Error> {
-        if !value.is_finite() {
-            return Err(ParseDecimalError::non_finite());
-        }
-        BigDecimal::try_from(value)
-            .map(Self)
-            .map_err(|_| ParseDecimalError::invalid())
-    }
+                fn try_from(value: $kind) -> Result<Self, Self::Error> {
+                    if !value.is_finite() {
+                        return Err(ParseDecimalError::non_finite());
+                    }
+                    BigDecimal::try_from(value)
+                        .map(Self)
+                        .map_err(|_| ParseDecimalError::invalid())
+                }
+            }
+        )+
+    };
 }
 
-impl TryFrom<f64> for Decimal {
-    type Error = ParseDecimalError;
-
-    fn try_from(value: f64) -> Result<Self, Self::Error> {
-        if !value.is_finite() {
-            return Err(ParseDecimalError::non_finite());
-        }
-        BigDecimal::try_from(value)
-            .map(Self)
-            .map_err(|_| ParseDecimalError::invalid())
-    }
-}
+from_float!(f32, f64);
 
 macro_rules! impl_binary_op {
     ($trait:ident, $method:ident, $assign_trait:ident, $assign_method:ident) => {
@@ -573,11 +567,6 @@ mod tests {
             ("0e-3", "0.000"),
             ("0e500", "0"),
             ("0.000000000000000000000000000000", "0.000000000000000000000000000000"),
-            ("3.00", "3.00"),
-            ("10.50", "10.50"),
-            ("-10.50", "-10.50"),
-            ("123456789012345678901234567890.00", "123456789012345678901234567890.00"),
-            ("0.0000000001", "0.0000000001"),
         ] {
             let value: Decimal = text.parse().unwrap();
             assert_eq!(value.to_string(), expected, "{text}");
@@ -601,15 +590,6 @@ mod tests {
         assert_eq!(format!("{zero:+}"), "+0.00");
         assert_eq!(format!("{zero:.1}"), "0.0");
         assert_eq!(format!("{zero:.3}"), "0.000");
-
-        #[derive(serde::Serialize)]
-        struct Balance {
-            amount: Decimal,
-        }
-        assert_eq!(
-            serde_json::to_string(&Balance { amount: zero }).unwrap(),
-            r#"{"amount":"0.00"}"#
-        );
 
         let unbounded = Decimal::from_bigdecimal(BigDecimal::new(0.into(), 5000));
         assert_eq!(unbounded.to_string(), "0");

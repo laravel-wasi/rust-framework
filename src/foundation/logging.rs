@@ -17,7 +17,7 @@ use tracing_subscriber::fmt::format::{DefaultVisitor, JsonVisitor, Writer};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, FormattedFields};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
-use tracing_subscriber::{Layer, Registry};
+use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 use super::Application;
 use super::telemetry::{
@@ -274,16 +274,13 @@ fn channel_layer(
     ansi: bool,
     env: &Environment,
 ) -> BoxedLayer {
-    // Retain work spans at every channel level so warning-only channels keep their fields.
-    // Request metadata is rendered lazily from `Context` inside `WithContext` and `JsonLine`, so
-    // channels exclude the framework's `request` span just like operation spans; when no
-    // OpenTelemetry or custom layer is active, requests pay zero span overhead.
-    let filter = channel
-        .level
-        .as_ref()
-        .unwrap_or(&config.level)
-        .filter()
-        // Work spans are INFO, and the exclusion filter never raises a level: with these hints, `tracing` turns
+    // Retain work spans at every channel level so warning-only channels keep their fields...
+    // Request metadata is rendered lazily from `Context` inside `WithContext` and `JsonLine`, so...
+    // channels exclude the framework's `request` span just like operation spans; when no...
+    // OpenTelemetry or custom layer is active, requests pay zero span overhead...
+    let level = channel.level.as_ref().unwrap_or(&config.level);
+    let filter = EnvFilter::new(level.as_str())
+        // Work spans are INFO, and the exclusion filter never raises a level: with these hints, `tracing` turns...
         // off every callsite above the channels' levels for good, instead of asking the filters on each call...
         .or(
             filter_fn(|metadata| metadata.is_span() && work_span(metadata).is_some())
@@ -367,54 +364,39 @@ where
         let normalized = event.normalized_metadata();
         let metadata = normalized.as_ref().unwrap_or_else(|| event.metadata());
 
+        let ansi = self.ansi;
         let now = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.6fZ");
-        if self.ansi {
-            write!(writer, "\x1b[2m{now}\x1b[0m ")?;
-        } else {
-            write!(writer, "{now} ")?;
-        }
+        styled(&mut writer, ansi, "2", now)?;
+        writer.write_char(' ')?;
 
         let level = *metadata.level();
-        if self.ansi {
-            let color = match level {
-                tracing::Level::TRACE => "35",
-                tracing::Level::DEBUG => "34",
-                tracing::Level::INFO => "32",
-                tracing::Level::WARN => "33",
-                tracing::Level::ERROR => "31",
-            };
-            write!(writer, "\x1b[{color}m{level:>5}\x1b[0m ")?;
-        } else {
-            write!(writer, "{level:>5} ")?;
-        }
+        let color = match level {
+            tracing::Level::TRACE => "35",
+            tracing::Level::DEBUG => "34",
+            tracing::Level::INFO => "32",
+            tracing::Level::WARN => "33",
+            tracing::Level::ERROR => "31",
+        };
+        styled(&mut writer, ansi, color, format_args!("{level:>5}"))?;
+        writer.write_char(' ')?;
 
         let mut saw_span = false;
         if let Some(request) = request {
-            write_request_span(&mut writer, request, self.ansi)?;
+            write_request_span(&mut writer, request, ansi)?;
             saw_span = true;
         }
         if let Some(scope) = ctx.event_scope() {
             for span in scope.from_root() {
-                if self.ansi {
-                    write!(writer, "\x1b[1m{}\x1b[0m", span.name())?;
-                } else {
-                    writer.write_str(span.name())?;
-                }
+                styled(&mut writer, ansi, "1", span.name())?;
                 let ext = span.extensions();
                 if let Some(fields) = ext.get::<FormattedFields<N>>()
                     && !fields.is_empty()
                 {
-                    if self.ansi {
-                        write!(writer, "\x1b[1m{{\x1b[0m{fields}\x1b[1m}}\x1b[0m")?;
-                    } else {
-                        write!(writer, "{{{fields}}}")?;
-                    }
+                    styled(&mut writer, ansi, "1", '{')?;
+                    write!(writer, "{fields}")?;
+                    styled(&mut writer, ansi, "1", '}')?;
                 }
-                if self.ansi {
-                    writer.write_str("\x1b[2m:\x1b[0m")?;
-                } else {
-                    writer.write_str(":")?;
-                }
+                styled(&mut writer, ansi, "2", ':')?;
                 saw_span = true;
             }
         }
@@ -422,11 +404,8 @@ where
             writer.write_char(' ')?;
         }
 
-        if self.ansi {
-            write!(writer, "\x1b[2m{}:\x1b[0m ", metadata.target())?;
-        } else {
-            write!(writer, "{}: ", metadata.target())?;
-        }
+        styled(&mut writer, ansi, "2", format_args!("{}:", metadata.target()))?;
+        writer.write_char(' ')?;
 
         ctx.format_fields(writer.by_ref(), event)?;
 
@@ -437,48 +416,45 @@ where
                 } else {
                     serde_json::to_string(key).map_err(|_| fmt::Error)?
                 };
-                if self.ansi {
-                    write!(writer, " \x1b[3m{key}\x1b[0m\x1b[2m=\x1b[0m{value}")?;
-                } else {
-                    write!(writer, " {key}={value}")?;
-                }
+                writer.write_char(' ')?;
+                write_field(&mut writer, ansi, &key, value)?;
             }
         }
         writeln!(writer)
     }
 }
 
-fn write_request_span(writer: &mut Writer<'_>, request: &RequestState, ansi: bool) -> fmt::Result {
+/// Writes `text` in the ANSI style `code`, such as `2` for dim, when `ansi` is on.
+fn styled(writer: &mut Writer<'_>, ansi: bool, code: &str, text: impl fmt::Display) -> fmt::Result {
     if ansi {
-        writer.write_str("\x1b[1mrequest{\x1b[0m")?;
+        write!(writer, "\x1b[{code}m{text}\x1b[0m")
     } else {
-        writer.write_str("request{")?;
+        write!(writer, "{text}")
     }
-    let mut first = true;
-    let mut write_field = |writer: &mut Writer<'_>, key: &str, value: &str| -> fmt::Result {
-        if !first {
+}
+
+fn write_field(writer: &mut Writer<'_>, ansi: bool, key: &str, value: impl fmt::Display) -> fmt::Result {
+    styled(writer, ansi, "3", key)?;
+    styled(writer, ansi, "2", '=')?;
+    write!(writer, "{value}")
+}
+
+fn write_request_span(writer: &mut Writer<'_>, request: &RequestState, ansi: bool) -> fmt::Result {
+    styled(writer, ansi, "1", "request{")?;
+    let fields = [
+        request.id().map(|id| ("id", id)),
+        Some(("method", request.method().as_str())),
+        Some(("path", request.path())),
+        request.route().map(|route| ("route", route)),
+    ];
+    for (index, (key, value)) in fields.into_iter().flatten().enumerate() {
+        if index > 0 {
             writer.write_char(' ')?;
         }
-        first = false;
-        if ansi {
-            write!(writer, "\x1b[3m{key}\x1b[0m\x1b[2m=\x1b[0m{value:?}")
-        } else {
-            write!(writer, "{key}={value:?}")
-        }
-    };
-    if let Some(id) = request.id() {
-        write_field(writer, "id", id)?;
+        write_field(writer, ansi, key, format_args!("{value:?}"))?;
     }
-    write_field(writer, "method", request.method().as_str())?;
-    write_field(writer, "path", request.path())?;
-    if let Some(route) = request.route() {
-        write_field(writer, "route", route)?;
-    }
-    if ansi {
-        writer.write_str("\x1b[1m}\x1b[0m\x1b[2m:\x1b[0m")
-    } else {
-        writer.write_str("}:")
-    }
+    styled(writer, ansi, "1", '}')?;
+    styled(writer, ansi, "2", ':')
 }
 
 struct RequestMessage(String);
@@ -612,7 +588,7 @@ impl<'writer> FormatFields<'writer> for JsonChannelFields {
             return Ok(());
         }
 
-        let parse = |object: &str| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(object);
+        let parse = |object: &str| serde_json::from_str::<Map<String, Value>>(object);
         let mut object = parse(&current.fields).map_err(|_| fmt::Error)?;
         object.extend(parse(&added).map_err(|_| fmt::Error)?);
         current.fields = serde_json::to_string(&object).map_err(|_| fmt::Error)?;
@@ -837,8 +813,8 @@ where
 fn trace_ids() -> Option<(String, String)> {
     use opentelemetry::trace::TraceContextExt;
 
-    // `tracing_opentelemetry` attaches each entered traced span to OpenTelemetry's current
-    // context, so reading it avoids re-entering `tracing`'s dispatcher and stays on the nearest
+    // `tracing_opentelemetry` attaches each entered traced span to OpenTelemetry's current...
+    // context, so reading it avoids re-entering `tracing`'s dispatcher and stays on the nearest...
     // traced span even inside untraced `trace_span!` scopes...
     let otel = opentelemetry::Context::current();
     if otel.is_telemetry_suppressed() {
@@ -1048,80 +1024,94 @@ mod tests {
         }
     }
 
-    #[test]
-    fn channels_tag_events_in_spans_of_their_own_with_the_work_spans_whatever_their_level() {
+    /// What `channel` writes while `log` runs.
+    fn write(channel: &LogChannel, ansi: bool, log: impl FnOnce()) -> String {
         let lines = Lines::default();
         let (writer, guard) = tracing_appender::non_blocking(lines.clone());
-        let channel = LogChannel::stderr().level("warn").format(LogFormat::Json);
-        let layer = channel_layer(&channel, &Logging::default(), writer, false, &Environment::Production);
+        let layer = channel_layer(channel, &Logging::default(), writer, ansi, &Environment::Production);
+
+        tracing::subscriber::with_default(Registry::default().with(layer), log);
+        drop(guard);
+
+        String::from_utf8(lines.0.lock().unwrap().clone()).unwrap()
+    }
+
+    fn json_lines(output: &str) -> Vec<Value> {
+        output.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    fn request_context(app: &Application, request: &http::Request<()>, id: Option<&'static str>) -> Context {
+        let state = RequestState::new(request, "https://example.com".to_owned());
+        let state = match id {
+            Some(id) => state.with_id(http::HeaderValue::from_static(id)),
+            None => state,
+        };
+
+        Context::new(Arc::clone(&app.shared), Some(state))
+    }
+
+    #[test]
+    fn channels_tag_events_in_spans_of_their_own_with_the_work_spans_whatever_their_level() {
         let app = Application::configure()
             .replace_env(crate::config::Env::default())
             .create();
         let request = http::Request::builder().uri("/orders").body(()).unwrap();
-        let request_context = Context::new(
-            std::sync::Arc::clone(&app.shared),
-            Some(
-                RequestState::new(&request, "https://example.com".to_owned())
-                    .with_id(http::HeaderValue::from_static("abc")),
-            ),
+        let request_context = request_context(&app, &request, Some("abc"));
+
+        let output = write(
+            &LogChannel::stderr().level("warn").format(LogFormat::Json),
+            false,
+            || {
+                request_context.sync_scope(|| {
+                    let span = tracing::info_span!(target: REQUEST_TARGET, "request", id = "abc");
+                    assert!(
+                        span.is_disabled(),
+                        "built-in channels shouldn't activate the request span"
+                    );
+                    let _charge = tracing::info_span!("charge", cents = 500).entered();
+
+                    tracing::info!("charging");
+                    tracing::warn!("the card was declined");
+                });
+                {
+                    let _tick = tracing::info_span!(target: TICK_TARGET, "tick", tick = "flush-view-counts").entered();
+                    tracing::warn!("the flush failed");
+                }
+                {
+                    let _job = tracing::info_span!(
+                        target: QUEUE_TARGET,
+                        "job",
+                        id = "job-1",
+                        job = "podcasts.process",
+                        queue = "podcasts",
+                        attempt = 2,
+                    )
+                    .entered();
+                    tracing::warn!("the podcast timed out");
+                }
+                {
+                    let _workflow = tracing::info_span!(
+                        target: WORKFLOW_TARGET,
+                        "workflow",
+                        workflow.run = "run-1",
+                        workflow.name = "orders.fulfil",
+                    )
+                    .entered();
+                    tracing::warn!("advancing failed");
+                    let _step = tracing::info_span!(
+                        target: WORKFLOW_TARGET,
+                        "step",
+                        workflow.run = "run-1",
+                        workflow.name = "orders.fulfil",
+                        workflow.step = "charge",
+                        workflow.attempt = 2,
+                    )
+                    .entered();
+                    tracing::warn!("step failed");
+                }
+            },
         );
-
-        tracing::subscriber::with_default(Registry::default().with(layer), || {
-            request_context.sync_scope(|| {
-                let span = tracing::info_span!(target: REQUEST_TARGET, "request", id = "abc");
-                assert!(
-                    span.is_disabled(),
-                    "built-in channels shouldn't activate the request span"
-                );
-                let _charge = tracing::info_span!("charge", cents = 500).entered();
-
-                tracing::info!("charging");
-                tracing::warn!("the card was declined");
-            });
-            {
-                let _tick = tracing::info_span!(target: TICK_TARGET, "tick", tick = "flush-view-counts").entered();
-                tracing::warn!("the flush failed");
-            }
-            {
-                let _job = tracing::info_span!(
-                    target: QUEUE_TARGET,
-                    "job",
-                    id = "job-1",
-                    job = "podcasts.process",
-                    queue = "podcasts",
-                    attempt = 2,
-                )
-                .entered();
-                tracing::warn!("the podcast timed out");
-            }
-            {
-                let _workflow = tracing::info_span!(
-                    target: WORKFLOW_TARGET,
-                    "workflow",
-                    workflow.run = "run-1",
-                    workflow.name = "orders.fulfil",
-                )
-                .entered();
-                tracing::warn!("advancing failed");
-                let _step = tracing::info_span!(
-                    target: WORKFLOW_TARGET,
-                    "step",
-                    workflow.run = "run-1",
-                    workflow.name = "orders.fulfil",
-                    workflow.step = "charge",
-                    workflow.attempt = 2,
-                )
-                .entered();
-                tracing::warn!("step failed");
-            }
-        });
-        drop(guard);
-
-        let bytes = lines.0.lock().unwrap();
-        let lines: Vec<Value> = String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let lines = json_lines(&output);
 
         assert_eq!(lines.len(), 5, "{lines:?}");
         assert_eq!(lines[0]["message"], "the card was declined");
@@ -1162,10 +1152,6 @@ mod tests {
 
     #[test]
     fn user_spans_named_like_work_spans_stay_in_spans_without_clobbering_the_request() {
-        let lines = Lines::default();
-        let (writer, guard) = tracing_appender::non_blocking(lines.clone());
-        let channel = LogChannel::stderr().format(LogFormat::Json);
-        let layer = channel_layer(&channel, &Logging::default(), writer, false, &Environment::Production);
         let app = Application::configure()
             .replace_env(crate::config::Env::default())
             .create();
@@ -1175,24 +1161,17 @@ mod tests {
             .header("Cloud-Request-ID", "cloud-req-42")
             .body(())
             .unwrap();
-        let with_id = Context::new(
-            std::sync::Arc::clone(&app.shared),
-            Some(
-                RequestState::new(&post, "https://example.com".to_owned())
-                    .with_id(http::HeaderValue::from_static("req-1")),
-            ),
-        );
         let get = http::Request::builder()
             .uri("/orders")
             .header("Cloud-Request-ID", "cloud-req-42")
             .body(())
             .unwrap();
-        let without_id = Context::new(
-            std::sync::Arc::clone(&app.shared),
-            Some(RequestState::new(&get, "https://example.com".to_owned())),
+        let (with_id, without_id) = (
+            request_context(&app, &post, Some("req-1")),
+            request_context(&app, &get, None),
         );
 
-        tracing::subscriber::with_default(Registry::default().with(layer), || {
+        let output = write(&LogChannel::stderr().format(LogFormat::Json), false, || {
             with_id.sync_scope(|| {
                 let _user_request = tracing::info_span!("request", upstream = "stripe").entered();
                 let _charge = tracing::info_span!("charge", cents = 500).entered();
@@ -1202,13 +1181,7 @@ mod tests {
                 tracing::info!("without request id");
             });
         });
-        drop(guard);
-
-        let bytes = lines.0.lock().unwrap();
-        let lines: Vec<Value> = String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let lines = json_lines(&output);
 
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert_eq!(
@@ -1240,24 +1213,17 @@ mod tests {
 
     #[test]
     fn laravel_cloud_socket_always_writes_json_including_command_errors() {
-        let lines = Lines::default();
-        let (writer, guard) = tracing_appender::non_blocking(lines.clone());
-        let channel = LogChannel::laravel_cloud_socket().format(LogFormat::Text);
-        let layer = channel_layer(&channel, &Logging::default(), writer, false, &Environment::Production);
-
-        tracing::subscriber::with_default(Registry::default().with(layer), || {
-            let _command = tracing::info_span!(target: COMMAND_TARGET, "command", command = "migrate").entered();
-            let _task = tracing::info_span!(target: SCHEDULE_TARGET, "scheduled_task", task = "prune").entered();
-            let error = crate::Error::from(std::io::Error::other("connection refused")).context("migration failed");
-            crate::errors::report::Reporter::default().report_for_console(&error);
-        });
-        drop(guard);
-
-        let bytes = lines.0.lock().unwrap();
-        let lines: Vec<Value> = String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let output = write(
+            &LogChannel::laravel_cloud_socket().format(LogFormat::Text),
+            false,
+            || {
+                let _command = tracing::info_span!(target: COMMAND_TARGET, "command", command = "migrate").entered();
+                let _task = tracing::info_span!(target: SCHEDULE_TARGET, "scheduled_task", task = "prune").entered();
+                let error = crate::Error::from(std::io::Error::other("connection refused")).context("migration failed");
+                crate::errors::report::Reporter::default().report_for_console(&error);
+            },
+        );
+        let lines = json_lines(&output);
 
         assert_eq!(lines.len(), 1, "{lines:?}");
         let line = &lines[0];
@@ -1313,17 +1279,7 @@ mod tests {
     #[test]
     fn channels_leave_out_opentelemetry_fields_and_operation_spans() {
         let write = |format| {
-            let lines = Lines::default();
-            let (writer, guard) = tracing_appender::non_blocking(lines.clone());
-            let layer = channel_layer(
-                &LogChannel::stderr().format(format),
-                &Logging::default(),
-                writer,
-                false,
-                &Environment::Production,
-            );
-
-            tracing::subscriber::with_default(Registry::default().with(layer), || {
+            write(&LogChannel::stderr().format(format), false, || {
                 let job = tracing::info_span!(
                     target: QUEUE_TARGET,
                     "job",
@@ -1340,10 +1296,7 @@ mod tests {
                 job.record("attempt", 2);
                 let _query = tracing::info_span!(target: DB_TARGET, "db_query", db.query.text = "select 1").entered();
                 tracing::info!("found");
-            });
-            drop(guard);
-
-            String::from_utf8(lines.0.lock().unwrap().clone()).unwrap()
+            })
         };
 
         let text = write(LogFormat::Text);
@@ -1359,16 +1312,12 @@ mod tests {
     }
 
     fn lines_in_context(format: LogFormat, ansi: bool) -> String {
-        let lines = Lines::default();
-        let (writer, guard) = tracing_appender::non_blocking(lines.clone());
-        let channel = LogChannel::stderr().format(format);
-        let layer = channel_layer(&channel, &Logging::default(), writer, ansi, &Environment::Production);
         let app = Application::configure()
             .replace_env(crate::config::Env::default())
             .create();
-        let context = Context::new(std::sync::Arc::clone(&app.shared), None);
+        let context = Context::new(Arc::clone(&app.shared), None);
 
-        tracing::subscriber::with_default(Registry::default().with(layer), || {
+        write(&LogChannel::stderr().format(format), ansi, || {
             tracing::info!("before");
             context.sync_scope(|| {
                 tracing::info!("no values yet");
@@ -1378,10 +1327,7 @@ mod tests {
                 crate::context::add_hidden("token", "secret");
                 tracing::info!(cents = 500, "charged");
             });
-        });
-        drop(guard);
-
-        String::from_utf8(lines.0.lock().unwrap().clone()).unwrap()
+        })
     }
 
     #[test]
@@ -1409,7 +1355,7 @@ mod tests {
     #[test]
     fn json_lines_carry_the_contexts_values_as_context() {
         let output = lines_in_context(LogFormat::Json, false);
-        let lines: Vec<Value> = output.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let lines = json_lines(&output);
 
         assert_eq!(lines.len(), 3, "{output}");
         assert!(lines[1].get("context").is_none(), "{output}");
@@ -1463,10 +1409,7 @@ mod tests {
         let _ = provider.shutdown();
         let request_span = exported.iter().find(|span| span.name == "request").unwrap();
         let bytes = lines.0.lock().unwrap();
-        let lines: Vec<Value> = String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let lines = json_lines(&String::from_utf8_lossy(&bytes));
 
         assert_eq!(lines.len(), 4, "{lines:?}");
         assert_eq!(lines[0]["message"], "inside traced request");
@@ -1481,7 +1424,6 @@ mod tests {
         assert_eq!(lines[3]["message"], "outside traced spans");
         assert!(lines[3].get("trace_id").is_none(), "{}", lines[3]);
         assert!(lines[3].get("span_id").is_none(), "{}", lines[3]);
-        // The request span is excluded from the JSON channel even while OpenTelemetry traces it.
         assert!(
             lines[0].get("spans").and_then(|s| s.get("request")).is_none(),
             "{}",
@@ -1492,34 +1434,33 @@ mod tests {
 
     #[test]
     fn text_channels_render_request_metadata_lazily_without_enabling_request_spans() {
-        let lines = Lines::default();
-        let (writer, guard) = tracing_appender::non_blocking(lines.clone());
-        let channel = LogChannel::stderr().level("warn").format(LogFormat::Text);
-        let layer = channel_layer(&channel, &Logging::default(), writer, false, &Environment::Production);
         let app = Application::configure()
             .replace_env(crate::config::Env::default())
             .create();
         let request = http::Request::builder().uri("/orders/7").body(()).unwrap();
-        let state = RequestState::new(&request, "https://example.com".to_owned())
-            .with_id(http::HeaderValue::from_static("req-1"));
-        state.set_route(std::sync::Arc::from("/orders/{order}"));
-        let request_context = Context::new(std::sync::Arc::clone(&app.shared), Some(state));
+        let request_context = request_context(&app, &request, Some("req-1"));
+        request_context
+            .request()
+            .unwrap()
+            .set_route(Arc::from("/orders/{order}"));
 
-        tracing::subscriber::with_default(Registry::default().with(layer), || {
-            request_context.sync_scope(|| {
-                let span = tracing::info_span!(target: REQUEST_TARGET, "request", id = "req-1");
-                assert!(
-                    span.is_disabled(),
-                    "built-in text channels shouldn't activate the request span"
-                );
-                let _charge = tracing::warn_span!("charge", cents = 500).entered();
-                crate::context::add("tenant", "acme");
-                tracing::warn!("the card was declined");
-            });
-        });
-        drop(guard);
+        let output = write(
+            &LogChannel::stderr().level("warn").format(LogFormat::Text),
+            false,
+            || {
+                request_context.sync_scope(|| {
+                    let span = tracing::info_span!(target: REQUEST_TARGET, "request", id = "req-1");
+                    assert!(
+                        span.is_disabled(),
+                        "built-in text channels shouldn't activate the request span"
+                    );
+                    let _charge = tracing::warn_span!("charge", cents = 500).entered();
+                    crate::context::add("tenant", "acme");
+                    tracing::warn!("the card was declined");
+                });
+            },
+        );
 
-        let output = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
         assert!(
             output.contains(
                 r#" request{id="req-1" method="GET" path="/orders/7" route="/orders/{order}"}:charge{cents=500}: "#

@@ -438,7 +438,7 @@ async fn convenience_route_keeps_web_sessions_and_csrf_protection() {
         if let Some(given) = given {
             request = request.header("x-csrf-token", given);
         }
-        request.await.assert_status(419);
+        request.await.assert_status(403);
     }
     let flashed = app.get("/flash").with_cookies_from(&page).await;
     let grant = app

@@ -20,24 +20,22 @@ mod commands;
 mod connections;
 mod console;
 mod inspiring;
-pub(crate) use crate::console::signals::shutdown_signal;
 mod kernel;
 pub(crate) mod logging;
 #[cfg(feature = "opentelemetry")]
 pub(crate) mod opentelemetry;
 mod provider;
 mod providers;
-pub(crate) use laravel_core::foundation::{cloud, shutdown, telemetry};
 
-use crate::cache::CacheManagerInternals as _;
-use crate::console::ConsoleInternals as _;
-use crate::schedule::ScheduleInternals as _;
 use std::future::Future;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, Weak};
 
 use futures_util::FutureExt;
+
+pub(crate) use crate::console::signals::shutdown_signal;
+pub(crate) use laravel_core::foundation::{cloud, shutdown, telemetry};
 
 pub(crate) use self::boot::Boot;
 pub use self::inspiring::Inspiring;
@@ -46,10 +44,10 @@ pub(crate) use self::kernel::RecordRoot;
 pub use self::logging::{LogGuard, LogLayers, LoggingError};
 pub use self::provider::{Providers, ServiceProvider};
 pub(crate) use self::shutdown::Shutdown;
-use crate::cache::CacheManager;
+use crate::cache::{CacheManager, CacheManagerInternals as _};
 use crate::clock::Clock;
-use crate::config::{Config, Env, EnvInternals as _, InvalidEnv};
-use crate::console::{Commands, CommandsInternals as _};
+use crate::config::{Config, ConfigInternals as _, Env, EnvInternals as _, InvalidEnv};
+use crate::console::{Commands, CommandsInternals as _, ConsoleInternals as _};
 use crate::container::{CallbackResult, Container, Inject, Registrar, Services};
 use crate::context::{App, Context, Internals};
 use crate::crypt::{Cipher, Encrypter, KeyError};
@@ -61,11 +59,18 @@ use crate::http::MiddlewareConfig;
 use crate::queue::QueueManagerInternals as _;
 use crate::routing::assets::Assets;
 use crate::routing::{RouteTable, Routing, table};
-use crate::schedule::Schedule;
+use crate::schedule::{Schedule, ScheduleInternals as _};
 use crate::task::Ticks;
 use crate::view::{ViewConfig, ViewConfigInternals as _};
+use laravel_cache::cache::DriversInternals as _;
 #[doc(inline)]
 pub use laravel_core::foundation::Host;
+use laravel_feature::feature::DriversInternals as _;
+use laravel_http::auth::AuthConfigInternals as _;
+use laravel_http::session::DriversInternals as _;
+use laravel_notifications::mail::DriversInternals as _;
+use laravel_queue::queue::DriversInternals as _;
+use laravel_workflow::workflow::DriversInternals as _;
 
 /// Returns the kind of process that runs the application.
 ///
@@ -268,7 +273,7 @@ impl Application {
 
     async fn boot_or_panic(&self) {
         if let Err(error) = self.boot().await {
-            panic!("the application failed to boot: {error:#}");
+            panic!("{error:#}");
         }
     }
 
@@ -330,7 +335,8 @@ impl Application {
 
     /// Convert the application into its Axum router, to serve the application yourself.
     ///
-    /// Call [`boot`](Self::boot) before serving the router.
+    /// Call [`boot`](Self::boot) before serving the router. A router you serve yourself has neither
+    /// the connection limit nor the idle timeout.
     pub fn into_router(self) -> axum::Router {
         self.router
     }
@@ -1042,8 +1048,14 @@ fn read_config(
     }
 
     config.validate_env(&env)?;
-    if let Some(destination) = config.logging.duplicate_destination() {
-        return Err(StartupError::DuplicateLogChannel(destination.name()));
+    let channels = &config.logging.channels;
+    for (index, channel) in channels.iter().enumerate() {
+        if channels[..index]
+            .iter()
+            .any(|earlier| earlier.destination == channel.destination)
+        {
+            return Err(StartupError::DuplicateLogChannel(channel.destination.name()));
+        }
     }
 
     Ok((Arc::new(config), env.take_dotenv().into()))
@@ -1121,7 +1133,7 @@ fn register(
     registrar.commands.validate().map_err(StartupError::Commands)?;
     let schedule = std::mem::take(&mut registrar.schedule);
     registrar.instance(schedule);
-    registrar.ticks.validate().map_err(StartupError::Ticks)?;
+    crate::task::ticks::validate(&registrar.ticks).map_err(StartupError::Ticks)?;
     let ticks = std::mem::take(&mut registrar.ticks);
     registrar.instance(ticks);
     #[cfg(feature = "database")]
@@ -1239,19 +1251,19 @@ fn assemble(
         parts.insert(crate::task::ticks::Ticking::default());
         parts.insert(AuthProblems(auth_problems));
 
+        let reporter = Arc::clone(handler.reporter());
+        parts.insert_shared(handler);
+
         App {
             services: Services::new(Weak::clone(shared), Arc::clone(&config), bindings),
-            reporter: Arc::clone(handler.reporter()),
+            reporter,
             encrypter,
             config,
             shutdown: Shutdown::default(),
             clock: Clock::default(),
             lottery_draws: crate::lottery::Draws::default(),
             host: std::sync::OnceLock::new(),
-            parts: {
-                parts.insert_shared(handler);
-                parts
-            },
+            parts,
         }
     });
     if let Some(factories) = cache {
@@ -1283,9 +1295,16 @@ fn assemble(
         .expect("the application registers its schedule")
         .check(&shared)
         .map_err(StartupError::Schedule)?;
-    let (router, global_chain) = match crate::http::MiddlewareGroupInternals::fast_chain(&middleware.global) {
+    let global = middleware.global;
+    #[cfg(feature = "inertia")]
+    let global = if shared.config.app.env.is_local() && shared.config.inertia.devtools {
+        global.with(laravel_http::inertia::DevToolsRecorder::default())
+    } else {
+        global
+    };
+    let (router, global_chain) = match crate::http::MiddlewareGroupInternals::fast_chain(&global) {
         Some(chain) => (axum::Router::new().fallback_service(router), Some(chain)),
-        None => (middleware.global.apply_to_router(router), None),
+        None => (global.apply_to_router(router), None),
     };
     let kernel = Kernel {
         app: Arc::clone(&shared),
