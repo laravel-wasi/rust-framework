@@ -125,6 +125,7 @@ pub(crate) mod sqlite {
         Ok(Date::constant(1970, 1, 1).checked_add(days)?.to_datetime(time))
     }
 
+    #[cfg(feature = "database-wasi")]
     pub(crate) fn decode_datetime_julian(day: f64) -> Result<DateTime> {
         let (seconds, nanos) = julian(day)?;
         decode_datetime_unix(seconds, nanos)
@@ -136,6 +137,7 @@ pub(crate) mod sqlite {
             .ok_or_else(|| invalid("datetime", text))
     }
 
+    #[cfg(feature = "database-wasi")]
     pub(crate) fn decode_timestamp_julian(day: f64) -> Result<Timestamp> {
         let (seconds, nanos) = julian(day)?;
         Ok(Timestamp::new(seconds, nanos as i32)?)

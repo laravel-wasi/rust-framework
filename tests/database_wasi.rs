@@ -785,6 +785,17 @@ async fn wasi_batch_only_nested_savepoint_rollback_preserves_outer_transaction()
             .map(|row| row.try_get("name"))
             .collect::<laravel::Result<_>>()?;
         assert_eq!(names, vec!["outer_before", "outer_after"]);
+
+        // Toggling PRAGMA foreign_keys via statement() (execute path) must also be rejected on
+        // batch-only transports, matching unprepared() (execute_simple path).
+        let pragma_err = db::query!("PRAGMA foreign_keys = OFF")
+            .statement()
+            .await
+            .expect_err("batch-only transport must reject PRAGMA foreign_keys = OFF via statement()");
+        assert!(
+            pragma_err.to_string().contains("PRAGMA foreign_keys"),
+            "unexpected error: {pragma_err}"
+        );
         Ok(())
     })
     .await

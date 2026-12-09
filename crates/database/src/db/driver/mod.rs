@@ -326,6 +326,7 @@ impl DriverConn {
         })
     }
 
+    #[cfg(feature = "database-wasi")]
     pub(crate) fn supports_interactive_transactions(&self) -> bool {
         match self {
             #[cfg(feature = "database-wasi")]

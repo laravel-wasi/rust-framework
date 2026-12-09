@@ -334,19 +334,13 @@ impl Connection {
     }
 
     /// Whether this connection is backed by a `database-wasi` SQL transport.
+    #[cfg(feature = "database-wasi")]
     #[must_use]
     pub(crate) fn is_wasi(&self) -> bool {
-        #[cfg(feature = "database-wasi")]
-        {
-            matches!(
-                super::driver::DriverOptions::resolve(&self.entry.config.source, &self.entry.base_path, None),
-                Ok(super::driver::DriverOptions::Wasi(_))
-            )
-        }
-        #[cfg(not(feature = "database-wasi"))]
-        {
-            false
-        }
+        matches!(
+            super::driver::DriverOptions::resolve(&self.entry.config.source, &self.entry.base_path, None),
+            Ok(super::driver::DriverOptions::Wasi(_))
+        )
     }
 
     /// Whether this connection's underlying transport supports interactive `BEGIN`/`COMMIT`

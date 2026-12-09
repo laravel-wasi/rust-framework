@@ -78,17 +78,9 @@ impl WasiConn {
         let interactive = self.transport.supports_interactive_transactions();
         let mut last = DriverResult::default();
         for stmt in split_sql_statements(trimmed) {
-            if !interactive {
-                if let Some(result) = self.handle_batch_tx_lifecycle(stmt).await? {
-                    last = result;
-                    continue;
-                }
-                let lower = stmt.to_ascii_lowercase();
-                if lower.starts_with("pragma foreign_keys") && lower.contains('=') {
-                    return Err(DatabaseError::Protocol(
-                        "batch-only WASI SQL transports cannot toggle `PRAGMA foreign_keys` across round-trips".into(),
-                    ));
-                }
+            if !interactive && let Some(result) = self.handle_batch_tx_lifecycle(stmt).await? {
+                last = result;
+                continue;
             }
             let res = self.run_statement(stmt, &[]).await?;
             if interactive {
@@ -103,7 +95,7 @@ impl WasiConn {
     }
 
     pub(crate) async fn column_names(&mut self, sql: &str) -> Result<Vec<String>, DatabaseError> {
-        let res = self.transport.execute(sql, &[]).await.map_err(map_sql_error)?;
+        let res = self.run_statement(sql, &[]).await?;
         Ok(res.columns)
     }
 
@@ -213,31 +205,39 @@ impl WasiConn {
     }
 
     async fn run_statement(&mut self, sql: &str, params: &[SqlValue]) -> Result<SqlQueryResult, DatabaseError> {
-        if !self.transport.supports_interactive_transactions() && self.transaction_depth > 0 {
-            match classify_batch_tx_statement(sql) {
-                BatchTxStmt::BufferableWrite => {
-                    self.pending_batch.push(SqlStatement {
-                        sql: sql.to_owned(),
-                        params: params.to_vec(),
-                    });
-                    return Ok(SqlQueryResult::default());
-                }
-                BatchTxStmt::ReturningWrite => {
-                    return Err(DatabaseError::Protocol(
-                        "batch-only WASI SQL transports do not support write statements with \
-                         RETURNING inside a transaction because results are unavailable until \
-                         commit and immediate execution would escape rollback"
-                            .into(),
-                    ));
-                }
-                BatchTxStmt::Read => {
-                    if !self.pending_batch.is_empty() {
+        if !self.transport.supports_interactive_transactions() {
+            let lower = sql.trim().to_ascii_lowercase();
+            if lower.starts_with("pragma foreign_keys") && lower.contains('=') {
+                return Err(DatabaseError::Protocol(
+                    "batch-only WASI SQL transports cannot toggle `PRAGMA foreign_keys` across round-trips".into(),
+                ));
+            }
+            if self.transaction_depth > 0 {
+                match classify_batch_tx_statement(sql) {
+                    BatchTxStmt::BufferableWrite => {
+                        self.pending_batch.push(SqlStatement {
+                            sql: sql.to_owned(),
+                            params: params.to_vec(),
+                        });
+                        return Ok(SqlQueryResult::default());
+                    }
+                    BatchTxStmt::ReturningWrite => {
                         return Err(DatabaseError::Protocol(
-                            "batch-only WASI SQL transports cannot run reads after buffered \
-                             writes inside a transaction because uncommitted writes are not \
-                             visible until commit"
+                            "batch-only WASI SQL transports do not support write statements with \
+                             RETURNING inside a transaction because results are unavailable until \
+                             commit and immediate execution would escape rollback"
                                 .into(),
                         ));
+                    }
+                    BatchTxStmt::Read => {
+                        if !self.pending_batch.is_empty() {
+                            return Err(DatabaseError::Protocol(
+                                "batch-only WASI SQL transports cannot run reads after buffered \
+                                 writes inside a transaction because uncommitted writes are not \
+                                 visible until commit"
+                                    .into(),
+                            ));
+                        }
                     }
                 }
             }
