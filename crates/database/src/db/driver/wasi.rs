@@ -75,23 +75,25 @@ impl WasiConn {
             return Ok(DriverResult::default());
         }
 
-        if !self.transport.supports_interactive_transactions() {
-            if let Some(result) = self.handle_batch_tx_lifecycle(trimmed).await? {
-                return Ok(result);
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.starts_with("pragma foreign_keys") && lower.contains('=') {
-                return Err(DatabaseError::Protocol(
-                    "batch-only WASI SQL transports cannot toggle `PRAGMA foreign_keys` across round-trips".into(),
-                ));
-            }
-        } else {
-            self.track_interactive_tx(trimmed);
-        }
-
+        let interactive = self.transport.supports_interactive_transactions();
         let mut last = DriverResult::default();
         for stmt in split_sql_statements(trimmed) {
+            if !interactive {
+                if let Some(result) = self.handle_batch_tx_lifecycle(stmt).await? {
+                    last = result;
+                    continue;
+                }
+                let lower = stmt.to_ascii_lowercase();
+                if lower.starts_with("pragma foreign_keys") && lower.contains('=') {
+                    return Err(DatabaseError::Protocol(
+                        "batch-only WASI SQL transports cannot toggle `PRAGMA foreign_keys` across round-trips".into(),
+                    ));
+                }
+            }
             let res = self.run_statement(stmt, &[]).await?;
+            if interactive {
+                self.track_interactive_tx(stmt);
+            }
             last = DriverResult {
                 rows_affected: res.rows_affected,
                 last_insert_id: res.last_insert_rowid.map(LastInsertId::Signed),
@@ -275,10 +277,9 @@ impl WasiConn {
             return Ok(Some(DriverResult::default()));
         }
         if upper.starts_with("ROLLBACK TO SAVEPOINT ") {
-            if let Some(cp) = self.batch_checkpoints.pop() {
+            if let Some(&cp) = self.batch_checkpoints.last() {
                 self.pending_batch.truncate(cp);
             }
-            self.transaction_depth = self.transaction_depth.saturating_sub(1);
             return Ok(Some(DriverResult::default()));
         }
         Ok(None)
@@ -290,7 +291,7 @@ impl WasiConn {
             self.transaction_depth += 1;
         } else if upper == "COMMIT" || upper == "ROLLBACK" {
             self.transaction_depth = 0;
-        } else if upper.starts_with("RELEASE SAVEPOINT ") || upper.starts_with("ROLLBACK TO SAVEPOINT ") {
+        } else if upper.starts_with("RELEASE SAVEPOINT ") {
             self.transaction_depth = self.transaction_depth.saturating_sub(1);
         }
     }

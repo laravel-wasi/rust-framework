@@ -737,3 +737,55 @@ async fn wasi_batch_only_rejects_dropping_referenced_parent_table_under_enforced
     })
     .await
 }
+
+#[tokio::test]
+async fn wasi_batch_only_nested_savepoint_rollback_preserves_outer_transaction() -> laravel::Result<()> {
+    let transport: Arc<dyn SqlTransport> = Arc::new(MemorySqlTransport::batch_only());
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.database.default = "d1".into();
+            config.database.connections.insert(
+                "d1".into(),
+                ConnectionConfig::wasi_transport("d1-savepoint", Arc::clone(&transport)),
+            );
+        })
+        .create();
+
+    app.scope(async || {
+        db::query!("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+            .statement()
+            .await?;
+
+        db::transaction(async |tx| {
+            db::query!(tx, "INSERT INTO items (id, name) VALUES (1, 'outer_before')")
+                .insert()
+                .await?;
+
+            let inner: laravel::Result<()> = db::transaction(async |inner_tx| {
+                db::query!(inner_tx, "INSERT INTO items (id, name) VALUES (2, 'inner_rolled_back')")
+                    .insert()
+                    .await?;
+                Err(anyhow::anyhow!("abort inner savepoint").into())
+            })
+            .await;
+            assert!(inner.is_err());
+
+            db::query!(tx, "INSERT INTO items (id, name) VALUES (3, 'outer_after')")
+                .insert()
+                .await?;
+            Ok(())
+        })
+        .await?;
+
+        let names: Vec<String> = db::query!("SELECT name FROM items ORDER BY id")
+            .select()
+            .await?
+            .into_iter()
+            .map(|row| row.try_get("name"))
+            .collect::<laravel::Result<_>>()?;
+        assert_eq!(names, vec!["outer_before", "outer_after"]);
+        Ok(())
+    })
+    .await
+}

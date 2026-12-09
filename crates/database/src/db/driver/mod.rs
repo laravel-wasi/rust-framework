@@ -301,7 +301,7 @@ impl DriverConn {
     // and `Query::cursor` already provide a single outer box.
     pub(crate) fn connect<'a>(
         options: &'a DriverOptions,
-        deadline: tokio::time::Instant,
+        deadline: laravel_rt::Instant,
     ) -> BoxFuture<'a, Result<Self, DatabaseError>> {
         Box::pin(async move {
             match options {

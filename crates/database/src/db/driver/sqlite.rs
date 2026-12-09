@@ -106,10 +106,7 @@ impl Drop for CancelGuard<'_> {
 }
 
 impl SqliteConn {
-    pub(crate) async fn connect(
-        options: &SqliteOptions,
-        deadline: tokio::time::Instant,
-    ) -> Result<Self, DatabaseError> {
+    pub(crate) async fn connect(options: &SqliteOptions, deadline: laravel_rt::Instant) -> Result<Self, DatabaseError> {
         let options = options.clone();
         let (init_tx, init_rx) = oneshot::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
@@ -137,7 +134,7 @@ impl SqliteConn {
             })
             .map_err(DatabaseError::Io)?;
 
-        let interrupt = match tokio::time::timeout_at(deadline, init_rx).await {
+        let interrupt = match laravel_rt::timeout_at(deadline, init_rx).await {
             Ok(Ok(Ok(interrupt))) => interrupt,
             Ok(Ok(Err(error))) => {
                 let _ = worker.join();

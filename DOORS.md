@@ -97,7 +97,6 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `src/entry.rs` | `laravel::main!`: `fn main` natively, the `wasi:http` export on WASI, the `fetch` export on Workers |
 | `crates/workers` | `laravel-workers-entry`, the Workers entry: it serves an Axum router as a `fetch` handler, and has each request wait for the tasks it spawned |
 | `crates/client/src/http/client/resolve.rs` | reqwest's resolver on WASI: it looks a name up on the calling task, where reqwest's default needs a thread from Tokio's blocking pool |
-| `crates/database/src/db/addresses.rs` | A PostgreSQL host name resolved by the guest on WASI, where SQLx's lookup needs a thread from Tokio's blocking pool: the options for each address, keeping the name for TLS, and moving a pool to the next address when one refuses, within its acquire timeout |
 | `crates/client/src/http/client/transport.rs` | Stands in for `reqwest` on Workers until the client sends through `fetch`: the same names, and every request fails to connect |
 | `vendor/vite` | `laravel-vite-rust` 0.1.1 as published, plus `Vite::embed_manifest` and its test: a build manifest compiled into the binary, used when none is on disk. To send upstream, to `laravel/vite-rust` |
 | `src/foundation/appender.rs` | `tracing-appender` for WebAssembly: lines are written as they are logged, and rotating files are refused |

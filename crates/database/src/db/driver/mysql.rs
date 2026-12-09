@@ -29,13 +29,10 @@ pub(crate) struct MySqlConn {
 }
 
 impl MySqlConn {
-    pub(crate) async fn connect(options: &MySqlOptions, deadline: tokio::time::Instant) -> Result<Self, DatabaseError> {
+    pub(crate) async fn connect(options: &MySqlOptions, deadline: laravel_rt::Instant) -> Result<Self, DatabaseError> {
         crate::tls::install_crypto_provider();
 
-        if deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .is_zero()
-        {
+        if deadline.saturating_duration_since(laravel_rt::Instant::now()).is_zero() {
             return Err(DatabaseError::PoolTimedOut);
         }
 
@@ -43,7 +40,7 @@ impl MySqlConn {
             SslMode::Disable => connect_with_timeout(build_opts(options, None), deadline).await?,
             SslMode::Prefer => {
                 let ssl = build_ssl_opts(options, SslMode::Prefer)?;
-                match tokio::time::timeout_at(deadline, Conn::new(build_opts(options, Some(ssl))))
+                match laravel_rt::timeout_at(deadline, Conn::new(build_opts(options, Some(ssl))))
                     .await
                     .map_err(|_| DatabaseError::PoolTimedOut)?
                 {
@@ -337,8 +334,8 @@ impl MySqlConn {
     }
 }
 
-async fn connect_with_timeout(opts: OptsBuilder, deadline: tokio::time::Instant) -> Result<Conn, DatabaseError> {
-    tokio::time::timeout_at(deadline, Conn::new(opts))
+async fn connect_with_timeout(opts: OptsBuilder, deadline: laravel_rt::Instant) -> Result<Conn, DatabaseError> {
+    laravel_rt::timeout_at(deadline, Conn::new(opts))
         .await
         .map_err(|_| DatabaseError::PoolTimedOut)?
         .map_err(map_mysql_error)

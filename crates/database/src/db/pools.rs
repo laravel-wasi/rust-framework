@@ -239,12 +239,12 @@ impl Pool {
         expired
     }
 
-    async fn acquire(self: &Arc<Self>, deadline: tokio::time::Instant) -> std::result::Result<Lease, DatabaseError> {
+    async fn acquire(self: &Arc<Self>, deadline: Instant) -> std::result::Result<Lease, DatabaseError> {
         if self.is_closed() {
             return Err(DatabaseError::PoolClosed);
         }
 
-        let permit = tokio::time::timeout_at(deadline, Arc::clone(&self.permits).acquire_owned())
+        let permit = laravel_rt::timeout_at(deadline, Arc::clone(&self.permits).acquire_owned())
             .await
             .map_err(|_| DatabaseError::PoolTimedOut)?
             .map_err(|_| DatabaseError::PoolClosed)?;
@@ -365,7 +365,7 @@ async fn reap_idle(pool: Weak<Pool>) {
                 .unwrap_or(Duration::from_secs(30));
             (base / 2).clamp(Duration::from_secs(1), Duration::from_secs(30))
         };
-        tokio::time::sleep(interval).await;
+        laravel_rt::sleep(interval).await;
         let Some(pool) = pool.upgrade() else {
             return;
         };
@@ -709,7 +709,7 @@ impl Group {
         for offset in 0..pools.len() {
             let index = (start + offset) % pools.len();
             let timeout = pools[index].acquire_timeout;
-            let deadline = tokio::time::Instant::now() + timeout;
+            let deadline = Instant::now() + timeout;
             match pools[index].acquire(deadline).await {
                 Ok(lease) => {
                     if let Some(state) = state {

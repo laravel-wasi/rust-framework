@@ -38,7 +38,7 @@ fn oid_unspecified() -> Type {
 async fn connect_with<T>(
     config: &tokio_postgres::Config,
     tls: T,
-    deadline: tokio::time::Instant,
+    deadline: laravel_rt::Instant,
     conn_error: &Arc<Mutex<Option<DatabaseError>>>,
 ) -> Result<(Client, JoinHandle<()>), DatabaseError>
 where
@@ -47,7 +47,7 @@ where
     T::Stream: Send,
     <T::TlsConnect as tokio_postgres::tls::TlsConnect<tokio_postgres::Socket>>::Future: Send,
 {
-    let (client, connection) = tokio::time::timeout_at(deadline, config.connect(tls))
+    let (client, connection) = laravel_rt::timeout_at(deadline, config.connect(tls))
         .await
         .map_err(|_| DatabaseError::PoolTimedOut)?
         .map_err(|error| map_pg_error(&error, None))?;
@@ -70,7 +70,7 @@ pub(crate) struct PgConn {
 impl PgConn {
     pub(crate) async fn connect(
         options: &PostgresOptions,
-        deadline: tokio::time::Instant,
+        deadline: laravel_rt::Instant,
     ) -> Result<Self, DatabaseError> {
         let mut config = tokio_postgres::Config::new();
         if let Some(socket) = &options.socket {
@@ -103,7 +103,7 @@ impl PgConn {
             config.options(pg_options);
         }
 
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(laravel_rt::Instant::now());
         if remaining.is_zero() {
             return Err(DatabaseError::PoolTimedOut);
         }
@@ -156,7 +156,7 @@ impl PgConn {
         let task = self.task.take();
         drop(self.client);
         if let Some(task) = task {
-            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+            let _ = laravel_rt::timeout(Duration::from_secs(2), task).await;
         }
     }
 
