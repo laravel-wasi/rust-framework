@@ -1,13 +1,14 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use axum::extract::ConnectInfo;
 use http::{HeaderMap, Method, StatusCode, header};
 use serde_json::{Map, Value, json};
 
+use crate::http::connect_info::ConnectInfo;
 use crate::http::{Middleware, Next, Request, Response};
+use crate::rt::Instant;
 
 const ENTRIES: &str = "/_inertia/devtools/entries/";
 const ID: &str = "x-inertia-devtools-id";
