@@ -43,6 +43,10 @@ url.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 
+# hyper-util 0.1.22 gated HttpConnector behind `not(target_family = "wasm")`, breaking hyper-rustls on wasip2.
+[target.'cfg(all(target_os = "wasi", target_env = "p2"))'.dependencies]
+hyper-util = ">=0.1, <0.1.22"
+
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = "0.3"
 send_wrapper = "0.6"
