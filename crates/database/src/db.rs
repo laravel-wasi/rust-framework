@@ -208,6 +208,21 @@ impl Entry {
         }
     }
 
+    /// The writer's effective source and optional address-only host override, matching pool resolution.
+    #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+    fn writer_target(&self) -> (crate::config::database::Source, Option<String>) {
+        use crate::config::database::{Host, Source};
+
+        if let Some(database) = self.pools().mode().database() {
+            return (database.clone(), None);
+        }
+        match self.config.write.as_ref().and_then(|write| write.hosts.first()) {
+            Some(Host::Url(url)) => (Source::Url(url.clone()), None),
+            Some(Host::Address(address)) => (self.config.source.clone(), Some(address.clone())),
+            None => (self.config.source.clone(), None),
+        }
+    }
+
     fn disconnect(&self) {
         self.connect_with(self.pools().mode().clone());
     }

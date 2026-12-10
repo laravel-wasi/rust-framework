@@ -91,6 +91,12 @@ impl Connection {
         self.entry.writer_source()
     }
 
+    /// Where writes go, including any address-only writer host override, matching pool resolution.
+    #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+    pub(crate) fn writer_target(&self) -> (crate::config::database::Source, Option<String>) {
+        self.entry.writer_target()
+    }
+
     /// The application's base path, which a relative SQLite file is in.
     pub(crate) fn base_path(&self) -> std::path::PathBuf {
         self.entry.base_path.clone()
