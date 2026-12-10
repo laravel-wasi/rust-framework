@@ -80,6 +80,7 @@ impl DriverOptions {
                 };
                 if let Some(address) = host {
                     apply_host_override(address, &mut options.host, &mut options.port, &mut options.socket)?;
+                    options.hostaddr = None;
                 }
                 Ok(Self::Postgres(options))
             }
@@ -456,4 +457,41 @@ pub(crate) fn parse_sqlite_url(raw: &str) -> Result<SqliteOptions> {
     }
 
     Ok(options)
+}
+
+#[cfg(all(test, feature = "database-postgres"))]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::path::Path;
+
+    use crate::config::database::Source;
+
+    use super::DriverOptions;
+
+    #[test]
+    fn postgres_hostaddr_preserved_on_base_and_full_url_and_cleared_on_host_override() {
+        let base = Source::Url("postgres://user:pass@primary.internal:5432/app?hostaddr=192.0.2.10".into());
+        let DriverOptions::Postgres(primary) = DriverOptions::resolve(&base, Path::new(""), None).unwrap() else {
+            panic!("expected postgres options");
+        };
+        assert_eq!(primary.host, "primary.internal");
+        assert_eq!(primary.hostaddr, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))));
+
+        let DriverOptions::Postgres(replica) =
+            DriverOptions::resolve(&base, Path::new(""), Some("replica.internal:5433")).unwrap()
+        else {
+            panic!("expected postgres options");
+        };
+        assert_eq!(replica.host, "replica.internal");
+        assert_eq!(replica.port, 5433);
+        assert_eq!(replica.hostaddr, None);
+
+        let full_replica = Source::Url("postgres://user:pass@replica.internal:5433/app?hostaddr=192.0.2.20".into());
+        let DriverOptions::Postgres(explicit) = DriverOptions::resolve(&full_replica, Path::new(""), None).unwrap()
+        else {
+            panic!("expected postgres options");
+        };
+        assert_eq!(explicit.host, "replica.internal");
+        assert_eq!(explicit.hostaddr, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20))));
+    }
 }
