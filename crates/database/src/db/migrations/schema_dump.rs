@@ -384,6 +384,11 @@ impl Client {
             None => options.host.clone(),
         };
         let mut env = Vec::new();
+        if options.socket.is_none()
+            && let Some(hostaddr) = options.hostaddr
+        {
+            env.push(("PGHOSTADDR", OsString::from(hostaddr.to_string())));
+        }
         if let Some(password) = &options.password {
             env.push(("PGPASSWORD", OsString::from(password)));
         }
@@ -603,5 +608,38 @@ fn package(program: &str) -> (&'static str, &'static str) {
         "pg_dump" | "psql" | "pg_restore" => ("PostgreSQL's client", "postgresql-client"),
         "mysqldump" | "mysql" => ("MySQL's client", "mysql-client"),
         _ => ("SQLite's command-line shell", "sqlite3"),
+    }
+}
+
+#[cfg(all(test, feature = "database-postgres", not(target_arch = "wasm32")))]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    use crate::config::database::{ConnectionConfig, Database};
+    use crate::db::DatabaseManager;
+
+    use super::Client;
+
+    #[test]
+    fn postgres_client_passes_pghostaddr_for_tcp_and_omits_it_for_socket() {
+        let tcp = DatabaseManager::new(&Database::default(), Path::new("/tmp"))
+            .connect(ConnectionConfig::new(
+                "postgres://app:secret@db.internal:5432/mydb?hostaddr=192.0.2.10&sslmode=verify-full",
+            ))
+            .unwrap();
+        let client = Client::postgres(&tcp).unwrap();
+        assert!(client.connect.contains(&OsString::from("--host=db.internal")));
+        assert!(client.env.contains(&("PGHOSTADDR", OsString::from("192.0.2.10"))));
+        assert!(client.env.contains(&("PGSSLMODE", OsString::from("verify-full"))));
+
+        let socket = DatabaseManager::new(&Database::default(), Path::new("/tmp"))
+            .connect(ConnectionConfig::new(
+                "postgres://app:secret@db.internal:5432/mydb?host=/var/run/postgresql&hostaddr=192.0.2.10",
+            ))
+            .unwrap();
+        let client = Client::postgres(&socket).unwrap();
+        assert!(client.connect.contains(&OsString::from("--host=/var/run/postgresql")));
+        assert!(!client.env.iter().any(|(k, _)| *k == "PGHOSTADDR"));
     }
 }
