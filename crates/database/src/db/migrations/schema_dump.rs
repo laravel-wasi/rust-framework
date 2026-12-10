@@ -666,5 +666,14 @@ mod tests {
         let client = Client::postgres(&url_writer).unwrap();
         assert!(client.connect.contains(&OsString::from("--host=writer.internal")));
         assert!(client.env.contains(&("PGHOSTADDR", OsString::from("192.0.2.30"))));
+
+        let mut mixed_writer_cfg = ConnectionConfig::new("postgres://app@db-a");
+        mixed_writer_cfg.write = Some("db-a,postgres://app@db-b/app".parse().unwrap());
+        let mixed_writer = DatabaseManager::new(&Database::default(), Path::new("/tmp"))
+            .connect(mixed_writer_cfg)
+            .unwrap();
+        let client = Client::postgres(&mixed_writer).unwrap();
+        assert!(client.connect.contains(&OsString::from("--host=db-b")));
+        assert!(client.connect.contains(&OsString::from("--dbname=app")));
     }
 }
