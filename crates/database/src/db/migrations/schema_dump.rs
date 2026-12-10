@@ -371,7 +371,7 @@ impl Client {
     }
 
     /// `pg_dump`, `psql`, and `pg_restore` take the password from `PGPASSWORD` and the TLS mode
-    /// from `PGSSLMODE`.
+    /// and certificate paths from `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, and `PGSSLKEY`.
     #[cfg(feature = "database-postgres")]
     fn postgres(connection: &Connection) -> Result<Self> {
         let (source, host_override) = connection.writer_target();
@@ -401,10 +401,17 @@ impl Client {
             SslMode::VerifyFull => "verify-full",
         };
         env.push(("PGSSLMODE", OsString::from(ssl_mode)));
-        let database = options
-            .database
-            .as_deref()
-            .ok_or_else(|| crate::error::fail("the database connection doesn't name a database to dump or load"))?;
+        for (name, path) in [
+            ("PGSSLROOTCERT", &options.ssl_root_cert),
+            ("PGSSLCERT", &options.ssl_client_cert),
+            ("PGSSLKEY", &options.ssl_client_key),
+        ] {
+            if let Some(path) = path {
+                env.push((name, path.clone().into_os_string()));
+            }
+        }
+        // PostgreSQL defaults the database to the login role's name, as the pool does.
+        let database = options.database.as_deref().unwrap_or(&options.username);
         let connect = vec![
             format!("--host={host}").into(),
             format!("--port={}", options.port).into(),
@@ -675,5 +682,22 @@ mod tests {
         let client = Client::postgres(&mixed_writer).unwrap();
         assert!(client.connect.contains(&OsString::from("--host=db-b")));
         assert!(client.connect.contains(&OsString::from("--dbname=app")));
+
+        let mut implicit_db_cfg = ConnectionConfig::new("postgres://app@db-a/app");
+        implicit_db_cfg.write = Some(
+            "db-a,postgres://app@db-b?sslmode=verify-full&sslrootcert=/ca.pem&sslcert=/client.pem&sslkey=/client.key"
+                .parse()
+                .unwrap(),
+        );
+        let implicit_db = DatabaseManager::new(&Database::default(), Path::new("/tmp"))
+            .connect(implicit_db_cfg)
+            .unwrap();
+        let client = Client::postgres(&implicit_db).unwrap();
+        assert!(client.connect.contains(&OsString::from("--host=db-b")));
+        assert!(client.connect.contains(&OsString::from("--dbname=app")));
+        assert!(client.env.contains(&("PGSSLMODE", OsString::from("verify-full"))));
+        assert!(client.env.contains(&("PGSSLROOTCERT", OsString::from("/ca.pem"))));
+        assert!(client.env.contains(&("PGSSLCERT", OsString::from("/client.pem"))));
+        assert!(client.env.contains(&("PGSSLKEY", OsString::from("/client.key"))));
     }
 }
