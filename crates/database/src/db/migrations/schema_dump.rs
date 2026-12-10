@@ -374,7 +374,8 @@ impl Client {
     /// from `PGSSLMODE`.
     #[cfg(feature = "database-postgres")]
     fn postgres(connection: &Connection) -> Result<Self> {
-        let options = match DriverOptions::resolve(&connection.writer_source(), Path::new(""), None)? {
+        let (source, host_override) = connection.writer_target();
+        let options = match DriverOptions::resolve(&source, Path::new(""), host_override.as_deref())? {
             DriverOptions::Postgres(options) => options,
             #[cfg(any(feature = "database-mysql", feature = "database-sqlite", feature = "database-wasi"))]
             _ => return Err(crate::error::fail("database connection doesn't use PostgreSQL")),
@@ -416,7 +417,8 @@ impl Client {
     /// `mysqldump` and `mysql` read the password from a private option file, named first.
     #[cfg(feature = "database-mysql")]
     fn mysql(connection: &Connection) -> Result<Self> {
-        let options = match DriverOptions::resolve(&connection.writer_source(), Path::new(""), None)? {
+        let (source, host_override) = connection.writer_target();
+        let options = match DriverOptions::resolve(&source, Path::new(""), host_override.as_deref())? {
             DriverOptions::MySql { options, .. } => options,
             #[cfg(any(
                 feature = "database-postgres",
@@ -641,5 +643,28 @@ mod tests {
         let client = Client::postgres(&socket).unwrap();
         assert!(client.connect.contains(&OsString::from("--host=/var/run/postgresql")));
         assert!(!client.env.iter().any(|(k, _)| *k == "PGHOSTADDR"));
+
+        let mut addr_writer_cfg =
+            ConnectionConfig::new("postgres://app:secret@base.invalid:5432/mydb?hostaddr=192.0.2.10");
+        addr_writer_cfg.write = Some(crate::config::database::Endpoint::hosts(["192.0.2.20:5433"]));
+        let addr_writer = DatabaseManager::new(&Database::default(), Path::new("/tmp"))
+            .connect(addr_writer_cfg)
+            .unwrap();
+        let client = Client::postgres(&addr_writer).unwrap();
+        assert!(client.connect.contains(&OsString::from("--host=192.0.2.20")));
+        assert!(client.connect.contains(&OsString::from("--port=5433")));
+        assert!(!client.env.iter().any(|(k, _)| *k == "PGHOSTADDR"));
+
+        let mut url_writer_cfg =
+            ConnectionConfig::new("postgres://app:secret@base.invalid:5432/mydb?hostaddr=192.0.2.10");
+        url_writer_cfg.write = Some(crate::config::database::Endpoint::new(
+            "postgres://app:secret@writer.internal:5432/mydb?hostaddr=192.0.2.30",
+        ));
+        let url_writer = DatabaseManager::new(&Database::default(), Path::new("/tmp"))
+            .connect(url_writer_cfg)
+            .unwrap();
+        let client = Client::postgres(&url_writer).unwrap();
+        assert!(client.connect.contains(&OsString::from("--host=writer.internal")));
+        assert!(client.env.contains(&("PGHOSTADDR", OsString::from("192.0.2.30"))));
     }
 }
