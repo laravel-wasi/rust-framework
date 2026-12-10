@@ -342,6 +342,10 @@ struct Client {
     /// Arguments before the command's own, such as `--host=127.0.0.1`.
     connect: Vec<OsString>,
     env: Vec<(&'static str, OsString)>,
+    /// Empty private directory whose missing `root.crt` disables libpq's fallback CA check in
+    /// `prefer`/`require` mode, kept alive as long as the client.
+    #[cfg(all(feature = "database-postgres", not(target_arch = "wasm32")))]
+    _no_root_cert: Option<tempfile::TempDir>,
     /// MySQL's option file with the password, which lives as long as the client.
     #[cfg(feature = "database-mysql")]
     _defaults: Option<tempfile::NamedTempFile>,
@@ -359,6 +363,8 @@ impl Client {
         Self {
             connect,
             env,
+            #[cfg(all(feature = "database-postgres", not(target_arch = "wasm32")))]
+            _no_root_cert: None,
             #[cfg(feature = "database-mysql")]
             _defaults: None,
             #[cfg(feature = "database-mysql")]
@@ -371,9 +377,10 @@ impl Client {
     }
 
     /// `pg_dump`, `psql`, and `pg_restore` take the password from `PGPASSWORD` and the TLS mode
-    /// and certificate paths from `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, and `PGSSLKEY`. The root
-    /// certificate is only forwarded when verifying, since libpq turns `require` into `verify-ca`
-    /// when it finds one, while the pool ignores it.
+    /// and certificate paths from `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, and `PGSSLKEY`. In
+    /// `prefer`/`require` mode, `PGSSLROOTCERT` points to a nonexistent path inside a private
+    /// temporary directory so libpq doesn't upgrade to CA verification via an inherited
+    /// `PGSSLROOTCERT` or `~/.postgresql/root.crt`, matching the pool's `NoCertificateVerification`.
     #[cfg(feature = "database-postgres")]
     fn postgres(connection: &Connection) -> Result<Self> {
         let (source, host_override) = connection.writer_target();
@@ -403,10 +410,28 @@ impl Client {
             SslMode::VerifyFull => "verify-full",
         };
         env.push(("PGSSLMODE", OsString::from(ssl_mode)));
-        let verifies = matches!(options.ssl_mode, SslMode::VerifyCa | SslMode::VerifyFull);
-        let root_cert = options.ssl_root_cert.as_ref().filter(|_| verifies);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut no_root_cert = None;
+        match options.ssl_mode {
+            SslMode::VerifyCa | SslMode::VerifyFull => {
+                if let Some(path) = &options.ssl_root_cert {
+                    env.push(("PGSSLROOTCERT", path.clone().into_os_string()));
+                }
+            }
+            SslMode::Prefer | SslMode::Require => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let dir = tempfile::TempDir::new()?;
+                    env.push((
+                        "PGSSLROOTCERT",
+                        dir.path().join("nonexistent-root.crt").into_os_string(),
+                    ));
+                    no_root_cert = Some(dir);
+                }
+            }
+            SslMode::Disable => {}
+        }
         for (name, path) in [
-            ("PGSSLROOTCERT", root_cert),
             ("PGSSLCERT", options.ssl_client_cert.as_ref()),
             ("PGSSLKEY", options.ssl_client_key.as_ref()),
         ] {
@@ -422,7 +447,15 @@ impl Client {
             format!("--username={}", options.username).into(),
             format!("--dbname={database}").into(),
         ];
-        Ok(Self::new(connect, env))
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut client = Self::new(connect, env);
+        #[cfg(target_arch = "wasm32")]
+        let client = Self::new(connect, env);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            client._no_root_cert = no_root_cert;
+        }
+        Ok(client)
     }
 
     /// `mysqldump` and `mysql` read the password from a private option file, named first.
@@ -711,8 +744,31 @@ mod tests {
             .unwrap();
         let client = Client::postgres(&require).unwrap();
         assert!(client.env.contains(&("PGSSLMODE", OsString::from("require"))));
-        assert!(!client.env.iter().any(|(k, _)| *k == "PGSSLROOTCERT"));
+        let root_cert = client
+            .env
+            .iter()
+            .find_map(|(k, v)| (*k == "PGSSLROOTCERT").then_some(Path::new(v)))
+            .expect("require mode sets PGSSLROOTCERT to block libpq fallback");
+        assert!(!root_cert.exists());
+        assert!(root_cert.parent().is_some_and(Path::is_dir));
         assert!(client.env.contains(&("PGSSLCERT", OsString::from("/client.pem"))));
         assert!(client.env.contains(&("PGSSLKEY", OsString::from("/client.key"))));
+
+        // Subprocess check: overrides an inherited PGSSLROOTCERT and a default ~/.postgresql/root.crt.
+        let fake_home = tempfile::TempDir::new().unwrap();
+        let pg_dir = fake_home.path().join(".postgresql");
+        std::fs::create_dir_all(&pg_dir).unwrap();
+        std::fs::write(pg_dir.join("root.crt"), b"staging ca").unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", "printf '%s' \"$PGSSLROOTCERT\""])
+            .env("HOME", fake_home.path())
+            .env("PGSSLROOTCERT", "/inherited/ca.pem")
+            .envs(client.env.iter().map(|(k, v)| (*k, v)))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let child_root = Path::new(std::str::from_utf8(&output.stdout).unwrap());
+        assert_eq!(child_root, root_cert);
+        assert!(!child_root.exists());
     }
 }
