@@ -342,10 +342,6 @@ struct Client {
     /// Arguments before the command's own, such as `--host=127.0.0.1`.
     connect: Vec<OsString>,
     env: Vec<(&'static str, OsString)>,
-    /// Empty private directory whose missing `root.crt` disables libpq's fallback CA check in
-    /// `prefer`/`require` mode, kept alive as long as the client.
-    #[cfg(all(feature = "database-postgres", not(target_arch = "wasm32")))]
-    _no_root_cert: Option<tempfile::TempDir>,
     /// MySQL's option file with the password, which lives as long as the client.
     #[cfg(feature = "database-mysql")]
     _defaults: Option<tempfile::NamedTempFile>,
@@ -363,8 +359,6 @@ impl Client {
         Self {
             connect,
             env,
-            #[cfg(all(feature = "database-postgres", not(target_arch = "wasm32")))]
-            _no_root_cert: None,
             #[cfg(feature = "database-mysql")]
             _defaults: None,
             #[cfg(feature = "database-mysql")]
@@ -378,11 +372,19 @@ impl Client {
 
     /// `pg_dump`, `psql`, and `pg_restore` take the password from `PGPASSWORD` and the TLS mode
     /// and certificate paths from `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, and `PGSSLKEY`. In
-    /// `prefer`/`require` mode, `PGSSLROOTCERT` points to a nonexistent path inside a private
-    /// temporary directory so libpq doesn't upgrade to CA verification via an inherited
-    /// `PGSSLROOTCERT` or `~/.postgresql/root.crt`, matching the pool's `NoCertificateVerification`.
+    /// `prefer`/`require` mode, `PGSSLROOTCERT` points to a static nonexistent path under the null
+    /// device so libpq doesn't upgrade to CA verification via an inherited `PGSSLROOTCERT` or
+    /// `~/.postgresql/root.crt` without touching the filesystem, matching the pool's
+    /// `NoCertificateVerification`.
     #[cfg(feature = "database-postgres")]
     fn postgres(connection: &Connection) -> Result<Self> {
+        // A child of the null device can never exist as a file on Unix or Windows, so libpq's
+        // `stat` fails without requiring writable temporary storage.
+        #[cfg(windows)]
+        const NONEXISTENT_ROOT_CERT: &str = r"\\.\NUL\nonexistent-root.crt";
+        #[cfg(not(windows))]
+        const NONEXISTENT_ROOT_CERT: &str = "/dev/null/nonexistent-root.crt";
+
         let (source, host_override) = connection.writer_target();
         let options = match DriverOptions::resolve(&source, Path::new(""), host_override.as_deref())? {
             DriverOptions::Postgres(options) => options,
@@ -410,8 +412,6 @@ impl Client {
             SslMode::VerifyFull => "verify-full",
         };
         env.push(("PGSSLMODE", OsString::from(ssl_mode)));
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut no_root_cert = None;
         match options.ssl_mode {
             SslMode::VerifyCa | SslMode::VerifyFull => {
                 if let Some(path) = &options.ssl_root_cert {
@@ -419,15 +419,7 @@ impl Client {
                 }
             }
             SslMode::Prefer | SslMode::Require => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let dir = tempfile::TempDir::new()?;
-                    env.push((
-                        "PGSSLROOTCERT",
-                        dir.path().join("nonexistent-root.crt").into_os_string(),
-                    ));
-                    no_root_cert = Some(dir);
-                }
+                env.push(("PGSSLROOTCERT", OsString::from(NONEXISTENT_ROOT_CERT)));
             }
             SslMode::Disable => {}
         }
@@ -447,15 +439,7 @@ impl Client {
             format!("--username={}", options.username).into(),
             format!("--dbname={database}").into(),
         ];
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut client = Self::new(connect, env);
-        #[cfg(target_arch = "wasm32")]
-        let client = Self::new(connect, env);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            client._no_root_cert = no_root_cert;
-        }
-        Ok(client)
+        Ok(Self::new(connect, env))
     }
 
     /// `mysqldump` and `mysql` read the password from a private option file, named first.
@@ -750,7 +734,7 @@ mod tests {
             .find_map(|(k, v)| (*k == "PGSSLROOTCERT").then_some(Path::new(v)))
             .expect("require mode sets PGSSLROOTCERT to block libpq fallback");
         assert!(!root_cert.exists());
-        assert!(root_cert.parent().is_some_and(Path::is_dir));
+        assert!(std::fs::metadata(root_cert).is_err());
         assert!(client.env.contains(&("PGSSLCERT", OsString::from("/client.pem"))));
         assert!(client.env.contains(&("PGSSLKEY", OsString::from("/client.key"))));
 
