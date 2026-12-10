@@ -338,7 +338,7 @@ fn disposable(url: &str, purpose: &str) -> (String, String) {
     let (server, _) = url.rsplit_once('/').expect("the URL should name a database");
     (
         server.to_owned(),
-        format!("laravel_refresh_{purpose}_{}", std::process::id()),
+        format!("laravel_refresh_{purpose}_{}", crate::support::process_id()),
     )
 }
 

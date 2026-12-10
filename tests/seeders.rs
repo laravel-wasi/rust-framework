@@ -428,7 +428,7 @@ fn postgres_seed_once_shortens_long_seeder_names() -> laravel::Result<()> {
 fn postgres_seed_once(seed: impl Fn(ApplicationBuilder) -> ApplicationBuilder) -> laravel::Result<(String, String)> {
     let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
     let (server, _) = url.rsplit_once('/').expect("the URL should name a database");
-    let name = format!("laravel_seed_once_{}", std::process::id());
+    let name = format!("laravel_seed_once_{}", crate::support::process_id());
     let configured = format!("{server}/{name}");
     let application = || {
         seed(

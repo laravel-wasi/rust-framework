@@ -313,8 +313,8 @@ async fn with_user(url: &str, user: &str, connection: &str, create: &str) -> lar
 #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 async fn round_trip(url: &str, connection: &'static str, setup: &str, expected: &[&str]) -> laravel::Result<()> {
     let (server, _) = url.rsplit_once('/').expect("the URL should name a database");
-    let source = format!("laravel_dump_{}", std::process::id());
-    let target = format!("laravel_load_{}", std::process::id());
+    let source = format!("laravel_dump_{}", crate::support::process_id());
+    let target = format!("laravel_load_{}", crate::support::process_id());
     let root = TempDir::new("schema-round-trip");
     let on = |database: &str, migrations: Migrations| {
         let url = format!("{server}/{database}");
@@ -448,7 +448,7 @@ async fn round_trip(url: &str, connection: &'static str, setup: &str, expected: 
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL and PostgreSQL's client"]
 async fn postgres_dumps_and_loads_a_schema() -> laravel::Result<()> {
     let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
-    let role = format!("laravel_quote_{}", std::process::id());
+    let role = format!("laravel_quote_{}", crate::support::process_id());
     let url = with_user(
         &url,
         &role,
@@ -483,7 +483,7 @@ async fn postgres_dumps_and_loads_a_schema() -> laravel::Result<()> {
 #[cfg(feature = "database-postgres")]
 async fn postgres_leftovers(url: &str) -> laravel::Result<()> {
     let (server, _) = url.rsplit_once('/').expect("the URL should name a database");
-    let name = format!("laravel_leftovers_{}", std::process::id());
+    let name = format!("laravel_leftovers_{}", crate::support::process_id());
     let root = TempDir::new("schema-leftovers");
     let app = Application::configure()
         .replace_env(Env::from_iter([
@@ -539,7 +539,7 @@ async fn postgres_leftovers(url: &str) -> laravel::Result<()> {
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL and MySQL's client"]
 async fn mysql_dumps_and_loads_a_schema() -> laravel::Result<()> {
     let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
-    let user = format!("laravel_quote_{}", std::process::id());
+    let user = format!("laravel_quote_{}", crate::support::process_id());
     let create = format!("CREATE USER '{user}'@'%' IDENTIFIED BY 'p\"#\\\\w'; GRANT ALL ON *.* TO '{user}'@'%'");
     let url = with_user(&url, &user, "mysql", &create).await?;
     round_trip(

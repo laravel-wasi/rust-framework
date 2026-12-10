@@ -122,6 +122,8 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/database/src/db/migrations/refresh.rs`, `tests/refresh_database.rs` | A test database's slot unlocks its lock file when dropped, so a process another test is spawning can't keep the slot taken |
 | `crates/database/src/db/pools.rs`, `tests/refresh_database.rs` | SQLite takes the writer lock when starting a slot transaction, so claims can wait for the previous connection to close |
 | `crates/schedule/src/process/{mod,driver}.rs`, `tests/processes.rs` | Dropping a started process kills its process group even when its driver task hasn't run yet |
+| `crates/database/src/db/driver/options.rs` | Parses PostgreSQL `hostaddr` URL query parameter into `PostgresOptions::hostaddr` for `tokio-postgres` |
+| `tests/migrations.rs`, `tests/schema_dump.rs`, `tests/seeders.rs` | Uses `crate::support::process_id()` instead of `std::process::id()`, which panics on WASI |
 
 ## Moving to a new upstream release
 

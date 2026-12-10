@@ -595,6 +595,9 @@ impl FromStr for SslMode {
 pub struct PostgresOptions {
     /// Server hostname or IP address. Defaults to `"localhost"`.
     pub host: String,
+    /// Optional numeric IP address to connect to directly without DNS lookup while keeping `host`
+    /// for TLS server name verification (libpq `hostaddr`).
+    pub hostaddr: Option<std::net::IpAddr>,
     /// Server TCP port. Defaults to `5432`.
     pub port: u16,
     /// Optional Unix domain socket directory or path.
@@ -636,6 +639,7 @@ impl PostgresOptions {
     pub fn new() -> Self {
         Self {
             host: "localhost".into(),
+            hostaddr: None,
             port: 5432,
             socket: None,
             username: "postgres".into(),
@@ -654,6 +658,12 @@ impl PostgresOptions {
     #[must_use]
     pub fn host(mut self, host: impl Into<String>) -> Self {
         self.host = host.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn hostaddr(mut self, hostaddr: std::net::IpAddr) -> Self {
+        self.hostaddr = Some(hostaddr);
         self
     }
 
@@ -735,6 +745,7 @@ impl fmt::Debug for PostgresOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PostgresOptions")
             .field("host", &self.host)
+            .field("hostaddr", &self.hostaddr)
             .field("port", &self.port)
             .field("socket", &self.socket)
             .field("username", &self.username)
