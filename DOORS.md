@@ -37,6 +37,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/http/src/{session/store.rs,http/file.rs,http/upload.rs}`, `src/foundation/kernel.rs`, `crates/core/src/rt.rs` | `tokio::fs` calls go through `laravel_core::rt::fs` |
 | `crates/http/src/{session/store.rs,view/reload.rs,http/upload.rs}`, `crates/core/src/rt.rs` | The process id and the temporary directory come from `laravel_core::rt`, since asking the standard library panics on WASI |
 | `crates/http/src/http/{file.rs,request.rs,middleware/proxies.rs}`, `crates/http/src/routing/table.rs` | `ServeFile` and `ServeDir` are imported from the stand-ins on WebAssembly, and `ConnectInfo` on Workers |
+| `crates/http/src/routing/router.rs` | Adds `Router::fallback_on` so integrations such as Topcoat can register a multi-method fallback (e.g. `GET`/`HEAD`/`POST`) without claiming `GET /` or a catch-all wildcard ahead of static files and `/api` fallbacks |
 | `crates/http/src/{http/sse.rs,view/reload.rs}` | No keep-alive timer on Workers, where Axum's needs Tokio's |
 | `tests/workspace_layout.rs`, `tests/module_layers.rs` | Register `crates/rt`, `crates/wasi` and `vendor/vite` |
 | `src/lib.rs`, `Cargo.toml` | Declare `entry`, which holds `laravel::main!`, and link `laravel-wasi-entry`. `storage` is the HTTP crate's WebAssembly module, public there, and `host-blob` turns on its host disks. Axum's `http1` and `tokio`, which `axum::serve` needs, are named for the facade; `tracing-appender` is native-only |
