@@ -301,8 +301,18 @@ impl Router {
         H: Handler<T>,
         T: 'static,
     {
+        self.fallback_on(&[Method::GET, Method::HEAD], handler)
+    }
+
+    /// Register a fallback route for the given HTTP methods, used when no explicit route matches.
+    #[track_caller]
+    pub fn fallback_on<H, T>(&mut self, methods: &[Method], handler: H) -> &mut Route
+    where
+        H: Handler<T>,
+        T: 'static,
+    {
         let fallback = self.route(
-            &[Method::GET, Method::HEAD],
+            methods,
             "{fallback}",
             handler,
             Target::Fallback(HandlerId::of_type::<H>()),
@@ -711,5 +721,19 @@ mod tests {
     #[case::adds_slashes_between("admin", "users", "/admin/users")]
     fn joins_prefixes_and_uris(#[case] prefix: &str, #[case] uri: &str, #[case] expected: &str) {
         assert_eq!(join(prefix, uri), expected);
+    }
+
+    #[test]
+    fn fallback_on_records_requested_methods_without_changing_default_fallback() {
+        let mut router = Router::default();
+        router.fallback(|| async { "default" });
+        router.fallback_on(&[Method::GET, Method::HEAD, Method::POST], || async { "multi" });
+
+        assert_eq!(router.fallbacks.len(), 2);
+        assert_eq!(router.fallbacks[0].methods, vec![Method::GET, Method::HEAD]);
+        assert_eq!(
+            router.fallbacks[1].methods,
+            vec![Method::GET, Method::HEAD, Method::POST]
+        );
     }
 }
