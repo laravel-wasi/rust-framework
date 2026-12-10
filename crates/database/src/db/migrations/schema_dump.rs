@@ -371,7 +371,9 @@ impl Client {
     }
 
     /// `pg_dump`, `psql`, and `pg_restore` take the password from `PGPASSWORD` and the TLS mode
-    /// and certificate paths from `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, and `PGSSLKEY`.
+    /// and certificate paths from `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, and `PGSSLKEY`. The root
+    /// certificate is only forwarded when verifying, since libpq turns `require` into `verify-ca`
+    /// when it finds one, while the pool ignores it.
     #[cfg(feature = "database-postgres")]
     fn postgres(connection: &Connection) -> Result<Self> {
         let (source, host_override) = connection.writer_target();
@@ -401,10 +403,12 @@ impl Client {
             SslMode::VerifyFull => "verify-full",
         };
         env.push(("PGSSLMODE", OsString::from(ssl_mode)));
+        let verifies = matches!(options.ssl_mode, SslMode::VerifyCa | SslMode::VerifyFull);
+        let root_cert = options.ssl_root_cert.as_ref().filter(|_| verifies);
         for (name, path) in [
-            ("PGSSLROOTCERT", &options.ssl_root_cert),
-            ("PGSSLCERT", &options.ssl_client_cert),
-            ("PGSSLKEY", &options.ssl_client_key),
+            ("PGSSLROOTCERT", root_cert),
+            ("PGSSLCERT", options.ssl_client_cert.as_ref()),
+            ("PGSSLKEY", options.ssl_client_key.as_ref()),
         ] {
             if let Some(path) = path {
                 env.push((name, path.clone().into_os_string()));
@@ -697,6 +701,17 @@ mod tests {
         assert!(client.connect.contains(&OsString::from("--dbname=app")));
         assert!(client.env.contains(&("PGSSLMODE", OsString::from("verify-full"))));
         assert!(client.env.contains(&("PGSSLROOTCERT", OsString::from("/ca.pem"))));
+        assert!(client.env.contains(&("PGSSLCERT", OsString::from("/client.pem"))));
+        assert!(client.env.contains(&("PGSSLKEY", OsString::from("/client.key"))));
+
+        let require = DatabaseManager::new(&Database::default(), Path::new("/tmp"))
+            .connect(ConnectionConfig::new(
+                "postgres://app@db/app?sslmode=require&sslrootcert=/ca.pem&sslcert=/client.pem&sslkey=/client.key",
+            ))
+            .unwrap();
+        let client = Client::postgres(&require).unwrap();
+        assert!(client.env.contains(&("PGSSLMODE", OsString::from("require"))));
+        assert!(!client.env.iter().any(|(k, _)| *k == "PGSSLROOTCERT"));
         assert!(client.env.contains(&("PGSSLCERT", OsString::from("/client.pem"))));
         assert!(client.env.contains(&("PGSSLKEY", OsString::from("/client.key"))));
     }
