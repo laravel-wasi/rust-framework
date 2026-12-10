@@ -303,6 +303,13 @@ pub(crate) fn parse_postgres_url(raw: &str) -> Result<PostgresOptions> {
                     options.host = value.into_owned();
                 }
             }
+            "hostaddr" if !value.is_empty() => {
+                options.hostaddr = Some(
+                    value
+                        .parse()
+                        .map_err(|_| crate::error::fail(format!("invalid PostgreSQL hostaddr `{value}`")))?,
+                );
+            }
             "port" => {
                 options.port = value
                     .parse()

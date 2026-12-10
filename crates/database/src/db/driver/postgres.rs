@@ -87,6 +87,9 @@ impl PgConn {
             )));
         } else {
             config.host(&options.host);
+            if let Some(hostaddr) = options.hostaddr {
+                config.hostaddr(hostaddr);
+            }
         }
         config.port(options.port);
         config.user(&options.username);

@@ -485,7 +485,7 @@ async fn postgres_runs_transaction_steps_atomically_and_connection_steps_outside
 /// A URL for a database that doesn't exist yet, on the same server as `url`.
 #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 fn missing_database(url: &str, prefix: &str) -> (String, String) {
-    let name = format!("{prefix}_{}", std::process::id());
+    let name = format!("{prefix}_{}", crate::support::process_id());
     let (server, _) = url.rsplit_once('/').expect("the URL should name a database");
     (format!("{server}/{name}"), name)
 }
