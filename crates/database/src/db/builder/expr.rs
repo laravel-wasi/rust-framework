@@ -1,6 +1,7 @@
 //! The columns, values, expressions, and conditions that you pass to a query.
 
 use std::any::Any;
+use std::borrow::Borrow;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -309,6 +310,26 @@ pub fn any(conditions: impl IntoIterator<Item: IntoCondition>) -> Condition {
         })
 }
 
+/// Combine the supplied conditions with `or`, skipping `None`. Unlike [`any`], this returns
+/// `None` when no conditions remain, so `filter` skips the whole group.
+///
+/// ```
+/// use laravel::db::{self, col};
+///
+/// let name = Some("Taylor");
+/// let email: Option<String> = None;
+/// let users = db::table("users").filter(db::any_present([
+///     col("name").contains_if_some(name),
+///     col("email").contains_if_some(email),
+/// ]));
+/// ```
+pub fn any_present(conditions: impl IntoIterator<Item: IntoCondition>) -> Option<Condition> {
+    conditions
+        .into_iter()
+        .filter_map(IntoCondition::into_condition)
+        .reduce(|a, b| a | b)
+}
+
 /// Return a condition that holds when every one of `conditions` holds. It skips `None` items, and
 /// a list with no conditions matches every row.
 ///
@@ -517,6 +538,12 @@ impl Requalify<'_> {
                 self.expr(left);
                 self.expr(right);
             }
+            ConditionKind::CompareRow(pairs, _) => {
+                for (left, right) in pairs {
+                    self.expr(left);
+                    self.expr(right);
+                }
+            }
             ConditionKind::In(expr, list) => {
                 self.expr(expr);
                 match list {
@@ -711,6 +738,18 @@ impl Expr {
         self.compare(Operator::Eq, other)
     }
 
+    /// Compare with [`eq`](Self::eq) when `value` is `Some`. For `None`, skip the filter
+    /// instead of matching NULL.
+    ///
+    /// ```
+    /// use laravel::db::{self, col};
+    ///
+    /// let users = db::table("users").filter(col("active").eq_if_some(Some(false)));
+    /// ```
+    pub fn eq_if_some(self, value: Option<impl IntoExpr>) -> Option<Condition> {
+        value.map(|value| self.eq(value))
+    }
+
     /// Compare with `<>`, which holds when this expression doesn't equal `other`. Comparing with a
     /// NULL value, such as `None::<i64>`, matches the rows where this expression isn't NULL.
     pub fn ne(self, other: impl IntoExpr) -> Condition {
@@ -888,6 +927,18 @@ impl Expr {
     /// ```
     pub fn contains(self, text: impl AsRef<str>) -> Condition {
         self.like_text("%", text.as_ref(), "%")
+    }
+
+    /// Match literal text with [`contains`](Self::contains) when supplied, or skip the filter for `None`.
+    ///
+    /// ```
+    /// use laravel::db::{self, col};
+    ///
+    /// let search = Some(String::from("100%"));
+    /// let posts = db::table("posts").filter(col("title").contains_if_some(&search));
+    /// ```
+    pub fn contains_if_some<S: AsRef<str>>(self, text: impl Borrow<Option<S>>) -> Option<Condition> {
+        text.borrow().as_ref().map(|text| self.contains(text))
     }
 
     /// A `like` match of `prefix`, `text`, and `suffix`, where `%` and `_` in `text` match only themselves.
@@ -1231,6 +1282,7 @@ pub(crate) enum ConditionKind {
     Any(Vec<Condition>),
     Not(Box<Condition>),
     Compare(Expr, Operator, Expr),
+    CompareRow(Vec<(Expr, Expr)>, Operator),
     In(Expr, List),
     Null(Expr),
     Distinct(Expr, Expr),
@@ -1301,6 +1353,9 @@ impl Condition {
             ConditionKind::Compare(left, _, right)
             | ConditionKind::Distinct(left, right)
             | ConditionKind::Like(left, right, ..) => left.has_subquery() || right.has_subquery(),
+            ConditionKind::CompareRow(pairs, _) => pairs
+                .iter()
+                .any(|(left, right)| left.has_subquery() || right.has_subquery()),
             ConditionKind::In(expr, List::Items(items)) => expr.has_subquery() || items.iter().any(Expr::has_subquery),
             ConditionKind::Between(expr, low, high) => expr.has_subquery() || low.has_subquery() || high.has_subquery(),
             ConditionKind::Null(expr)
@@ -1353,6 +1408,11 @@ impl Condition {
     /// A condition that no row meets.
     pub(crate) const fn never() -> Self {
         Self(ConditionKind::Any(Vec::new()))
+    }
+
+    /// Compare two equal-length tuples lexicographically, as in `(a, b) < (?, ?)`.
+    pub(crate) const fn compare_row(pairs: Vec<(Expr, Expr)>, operator: Operator) -> Self {
+        Self(ConditionKind::CompareRow(pairs, operator))
     }
 }
 

@@ -167,8 +167,8 @@ fn app() -> Application {
                     route.get("/no-content-with-body", || async {
                         (http::StatusCode::NO_CONTENT, "unexpected")
                     });
-                    route.get("/download", || async {
-                        laravel::http::Download::new("Résumé 2026.pdf", "%PDF")
+                    route.post("/download", || async {
+                        laravel::http::Download::new("Résumé 2026.pdf", &b"%PDF-1.7\n%\xff\x80\0"[..])
                     });
                     route.get("/report", || async {
                         laravel::http::Download::new("report; final.csv", "total\n42")
@@ -825,11 +825,14 @@ async fn session_validation_failures_show_the_errors() {
 
 #[tokio::test]
 async fn named_form_errors_are_asserted_in_their_form() {
-    let response = app().post("/invalid/login").await;
+    let response = app().post("/invalid/login").from("/").await;
 
     response.assert_invalid_in("login", &["email"]);
     let message = failure(|| {
         response.assert_invalid(&["email"]);
+    });
+    let without_errors = failure(|| {
+        response.assert_redirect_back_without_errors();
     });
 
     assert!(
@@ -837,6 +840,10 @@ async fn named_form_errors_are_asserted_in_their_form() {
             "expected validation errors, but the `login` form has some: use `assert_invalid_in(\"login\", ..)`"
         ),
         "{message}"
+    );
+    assert!(
+        without_errors.contains("unexpected validation errors in the `login` form"),
+        "{without_errors}"
     );
 }
 
@@ -953,6 +960,114 @@ async fn seen_text_matches_escaped_values_and_a_templates_own_text() {
         response.assert_see_in_order(&["Don't", "O'Reilly"]);
     });
     assert!(message.contains("not `O'Reilly` after those before it"), "{message}");
+}
+
+fn page(markup: &'static str) -> Application {
+    Application::configure()
+        .replace_env(Env::default())
+        .with_routing(move |routing, _| {
+            routing.routes(move |route| {
+                route.get("/", move || async move { laravel::axum::response::Html(markup) });
+            });
+        })
+        .create()
+}
+
+const TEAM_PAGE: &str = concat!(
+    "<?xml version=\"1.0\"?>\n",
+    "<!DOCTYPE html>\n",
+    "<title>Team</title>\n",
+    "<h1>Taylor\n    <em>Otwell</em></h1>\n",
+    "<p>O&#039;Reilly&nbsp;&amp; Sons</p>\n",
+    "<p>1 < 2 and a <3 b</p>\n",
+    "<!-- Draft > hidden -->\n",
+    "<a title=\"a > b\">Link</a>\n",
+    "<p>&lt;b&gt;bold&lt;/b&gt;</p>\n",
+    "<p>One</p><p>Two</p>\n",
+    "<script>let total = 1;</script>\n",
+);
+
+#[tokio::test]
+async fn seen_text_ignores_tags_and_reads_references_and_whitespace_as_a_browser_shows_them() {
+    let response = page(TEAM_PAGE).get("/").await;
+
+    response
+        .assert_see_text("Taylor Otwell")
+        .assert_see_text("Taylor   Otwell")
+        .assert_see_text("O'Reilly & Sons")
+        .assert_see_text("1 < 2 and a <3 b")
+        .assert_see_text("Link")
+        .assert_see_text("<b>bold</b>")
+        .assert_see_text("OneTwo")
+        .assert_see_text("Team")
+        .assert_see_text("let total = 1;")
+        .assert_see_text("");
+
+    let missing = failure(|| {
+        response.assert_see_text("Taylor Swift");
+    });
+    assert!(
+        missing.starts_with("expected the response to contain the text `Taylor Swift`\n\n200 OK"),
+        "{missing}"
+    );
+    let joined = failure(|| {
+        response.assert_see_text("One Two");
+    });
+    assert!(joined.contains("the text `One Two`"), "{joined}");
+}
+
+#[tokio::test]
+async fn unseen_text_is_text_the_body_doesnt_show() {
+    let response = page(TEAM_PAGE).get("/").await;
+
+    response
+        .assert_dont_see_text("Taylor Swift")
+        .assert_dont_see_text("Draft")
+        .assert_dont_see_text("hidden")
+        .assert_dont_see_text("DOCTYPE")
+        .assert_dont_see_text("xml version")
+        .assert_dont_see_text("a > b")
+        .assert_dont_see_text("b\">")
+        .assert_dont_see_text("<em>")
+        .assert_dont_see_text(" ");
+
+    let shown = failure(|| {
+        response.assert_dont_see_text("Taylor Otwell");
+    });
+    assert!(
+        shown.starts_with("expected the response not to contain the text `Taylor Otwell`\n\n200 OK"),
+        "{shown}"
+    );
+
+    page("<p>Shown</p><!-- never closed <p>Hidden</p>")
+        .get("/")
+        .await
+        .assert_see_text("Shown")
+        .assert_dont_see_text("Hidden");
+    page("<p>Shown</p><a title=\"never closed>Hidden</a>")
+        .get("/")
+        .await
+        .assert_see_text("Shown")
+        .assert_dont_see_text("Hidden");
+}
+
+#[tokio::test]
+async fn text_seen_in_order_is_sought_after_the_text_before_it() {
+    let response = page(TEAM_PAGE).get("/").await;
+
+    response.assert_see_text_in_order(&["Taylor Otwell", "", "O'Reilly", "Link"]);
+
+    let out_of_order = failure(|| {
+        response.assert_see_text_in_order(&["Link", "Taylor Otwell"]);
+    });
+    assert!(
+        out_of_order.contains("not `Taylor Otwell` after those before it"),
+        "{out_of_order}"
+    );
+    let once = failure(|| {
+        response.assert_see_text_in_order(&["Taylor", "Taylor"]);
+    });
+    assert!(once.contains("not `Taylor` after those before it"), "{once}");
 }
 
 #[track_caller]
@@ -1351,11 +1466,47 @@ async fn headers_are_asserted_by_value_presence_or_part_of_their_value() {
 }
 
 #[tokio::test]
-async fn downloads_are_asserted_by_their_exact_file_name() {
+async fn header_contains_checks_every_value_of_a_repeated_header() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get("/", || async {
+                    laravel::axum::http::Response::builder()
+                        .header("vary", "Origin")
+                        .header("vary", "Accept")
+                        .body(Body::empty())
+                        .unwrap()
+                });
+            });
+        })
+        .create();
+    let response = app.get("/").await;
+
+    response
+        .assert_header_contains("vary", "Origin")
+        .assert_header_contains("vary", "Accept");
+    let neither = failure(|| {
+        response.assert_header_contains("vary", "Cookie");
+    });
+    let across = failure(|| {
+        response.assert_header_contains("vary", "Origin, Accept");
+    });
+
+    assert!(
+        neither.starts_with("expected the `vary` header to contain `Cookie`, but it's `Origin` and `Accept`\n\n200 OK"),
+        "{neither}"
+    );
+    assert!(across.contains("to contain `Origin, Accept`"), "{across}");
+}
+
+#[tokio::test]
+async fn downloads_preserve_their_bytes_and_match_the_exact_file_name() {
     let app = app();
 
-    let download = app.get("/download").await;
+    let download = app.post("/download").await;
     download.assert_ok().assert_download("Résumé 2026.pdf");
+    assert_eq!(download.bytes().as_ref(), b"%PDF-1.7\n%\xff\x80\0");
     app.get("/report").await.assert_download("report; final.csv");
     let other_name = failure(|| {
         download.assert_download("Resume 2026.pdf");

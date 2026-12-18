@@ -286,26 +286,49 @@ A [service provider](packages.md#service-providers) may also register a layer vi
 <a name="sentry"></a>
 ### Sentry
 
-To send errors to [Sentry](https://sentry.io), add the `sentry` crate (with its `tracing` feature) and `tracing-subscriber` to your `Cargo.toml`. Then register Sentry's `tracing` layer for errors and initialize Sentry in a boot hook in `src/app.rs`:
+To send errors, traces, and logs to [Sentry](https://sentry.io), add the `sentry` crate (with its `tracing` feature) and `tracing-subscriber` to your `Cargo.toml`:
+
+```toml
+[dependencies]
+sentry = { version = "0.49", features = ["tracing"] }
+tracing-subscriber = "0.3"
+```
+
+Then register Sentry's `tracing` layers and initialize Sentry in a boot hook in `src/app.rs`:
 
 ```rust
 // src/app.rs
 use laravel::prelude::*;
+use sentry::integrations::tracing::{LogLayer, SpanLayer};
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::LevelFilter;
 
 Application::configure()
     .with_logging(|logging, _| {
-        logging.layer(
-            sentry::integrations::tracing::layer().with_filter(LevelFilter::ERROR),
-        );
+        logging
+            .layer(SpanLayer::new().with_filter(LevelFilter::DEBUG))
+            .layer(LogLayer::new().with_filter(LevelFilter::INFO));
     })
     .with_services(|app| {
-        app.singleton(|_| async { Ok(sentry::init(sentry::ClientOptions::new())) });
+        app.singleton(|_| async {
+            Ok(sentry::init(
+                sentry::ClientOptions::new()
+                    // Set the release to your crate's name and version, like `my-app@0.1.0`...
+                    .maybe_release(sentry::release_name!())
+                    .traces_sample_rate(1.0),
+            ))
+        });
     })
     .booted(|app| async move { app.resolve::<sentry::ClientInitGuard>().await.map(drop) })
 ```
 
+Each layer handles a different signal:
+
+- `SpanLayer` records each request, console command, and queued job as a trace (named by route, like `GET /users/{user}`), with database queries, cache operations, and outgoing HTTP requests as child spans. The `DEBUG` filter includes database, cache, and Redis spans.
+- `LogLayer` forwards log lines at `info` and above to Sentry's logs, linked to the active trace.
+
+A `traces_sample_rate` of `1.0` captures every trace; in production, lower it (for example, `0.1` for 10%) to control volume.
+
 Initialize Sentry in the boot hook rather than in `main`. Laravel loads `.env` into the process environment right before booting, so `sentry::init` picks up the `SENTRY_DSN` defined there. Storing the `ClientInitGuard` in the container ensures Sentry flushes any pending events when your application exits, which keeps errors from short-lived console commands from being dropped.
 
-Because the error handler logs every server failure at the `error` level, failures arrive in Sentry alongside errors you log yourself. Note that Sentry's tracing layer doesn't automatically include values you [added to the request context](#adding-context). To include those context values (or forward failures to a service without a tracing layer), register an error [reporter](errors.md#reporting-errors) and read them with `context::all()`.
+Note that Sentry's layers don't automatically include values you [added to the request context](#adding-context). To include those context values (or forward failures to a service without a tracing layer), register an error [reporter](errors.md#reporting-errors) and read them with `context::all()`.

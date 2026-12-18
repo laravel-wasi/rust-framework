@@ -148,6 +148,7 @@ The schema builder provides methods for adding every common column type to your 
 | `timestamp` | A moment in time, which Laravel writes in UTC: `timestamp` on PostgreSQL, and `datetime` on MySQL, MariaDB, and SQLite |
 | `timestamps()` | Nullable `created_at` and `updated_at` timestamps |
 | `soft_deletes()` | A nullable `deleted_at` timestamp |
+| `timestamp_tz`, `timestamps_tz()`, `soft_deletes_tz()` | The same columns with a time zone: `timestamp with time zone` on PostgreSQL, and the same as `timestamp` on other databases |
 | `year` | A year |
 | `binary` | Binary data |
 | `uuid`, `ulid` | A UUID or ULID |
@@ -170,7 +171,7 @@ Each column decodes into the same Rust type across every supported database, whe
 | `json`, `jsonb` | `serde_json::Value`, or your own type in `db::Json<T>` |
 | `date` | `laravel::time::civil::Date` |
 | `time`, `time_tz` | `laravel::time::civil::Time` |
-| `timestamps()`, `soft_deletes()`, and the other date and time types | `laravel::time::Timestamp`, or `civil::DateTime` for a wall-clock time |
+| `timestamps()`, `soft_deletes()`, their `_tz` forms, and the other date and time types | `laravel::time::Timestamp`, or `civil::DateTime` for a wall-clock time |
 | `year` | `i32` |
 | `binary` | `Vec<u8>` |
 | `uuid`, `foreign_uuid` | `laravel::str::Uuid` |

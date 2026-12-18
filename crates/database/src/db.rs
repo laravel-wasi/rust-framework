@@ -47,17 +47,19 @@ pub use laravel_core::db::{AssertSqlSafe, SqlSafeStr, SqlStr};
 pub use self::builder::{
     Builder, Condition, Direction, Expr, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows,
     IntoSelections, IntoUpdates, MultipleRecordsFound, Order, OrderColumn, Raw, RecordNotFound, Search, Selection,
-    Source, Sql, Values, Vector, all, any, col, excluded, exists, expr, random, search, sub, table, union, union_all,
-    vector,
+    Source, Sql, Values, Vector, all, any, any_present, col, excluded, exists, expr, random, search, sub, table, union,
+    union_all, vector,
 };
 /// What the framework's search crate reads from conditions, orders, and queries. `laravel`
 /// doesn't export them.
 pub use self::builder::{
     BuilderInternals, ColumnTest, ConditionInternals, ExprInternals, Operator, OrderInternals, Test,
 };
-pub(crate) use self::builder::{ColumnName, ExprKind, On, Requalify, SourceKind, row_number};
+pub(crate) use self::builder::{ColumnName, ExprKind, On, Requalify, Select, SourceKind, row_number};
 pub(crate) use self::builder::{Creates, Entries, InlineColumn, Loader, Timestamps};
-pub use self::callbacks::{AfterCommitError, after_commit};
+pub use self::callbacks::{
+    AfterCommitError, TransactionObserver, TransactionOutcome, after_commit, observe_transaction,
+};
 pub use self::connection::Connection;
 pub use self::diagnostics::{
     Binding, QueryError, QueryInfo, is_check_violation, is_foreign_key_violation, is_lost_connection,
@@ -573,6 +575,22 @@ pub fn connection(name: &str) -> Result<Connection> {
     manager().connection(name)
 }
 
+/// Return whether queries on the default connection join a transaction open in the current task.
+/// Inside [`using_connection`], this checks the connection that call names. For another
+/// connection, call [`Connection::in_transaction`].
+///
+/// # Errors
+///
+/// Returns an error when the default connection can't be resolved.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
+pub fn in_transaction() -> Result<bool> {
+    Ok(default_connection()?.in_transaction())
+}
+
 /// Begin a transaction on the default connection's writer, which you commit or roll back yourself.
 ///
 /// # Errors
@@ -645,4 +663,36 @@ pub fn listen(callback: impl Fn(&QueryInfo) + Send + Sync + 'static) {
 /// Panics outside an application context.
 pub async fn using_connection<F: Future>(name: impl Into<String>, future: F) -> F::Output {
     manager().using_connection(name, future).await
+}
+
+/// Run pending migrations on the default connection and return how many ran.
+///
+/// If no migration has run yet, Laravel loads the connection's schema dump first. Migrations
+/// already in the dump don't count toward the total. Use [`using_connection`] to migrate a
+/// named connection.
+///
+/// ```no_run
+/// # async fn start(app: laravel::Application) -> laravel::Result<()> {
+/// app.scope(laravel::db::migrate).await?;
+/// app.serve("0.0.0.0:8000").await?;
+/// # Ok(()) }
+/// ```
+///
+/// Unlike the `migrate` command, this function never prompts for confirmation or creates a
+/// missing PostgreSQL or MySQL database. Only one process should run migrations at a time.
+///
+/// # Errors
+///
+/// Returns an error if Laravel can't resolve the connection, load the dump, or run a migration.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+pub async fn migrate() -> Result<usize> {
+    let migrations = crate::container::built::<Migrations>("laravel::db::migrate()");
+    let connection = default_connection()?;
+    let dumps = crate::resolve::<SchemaDumps>().await?;
+    let dump = dumps.for_connection(connection.name(), &connection.base_path())?;
+
+    migrations.apply(connection, dump.as_ref()).await
 }

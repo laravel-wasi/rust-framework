@@ -20,25 +20,32 @@ async fn initialization_runs_on_each_physical_connection_and_replacement() -> la
             .initialize("INSERT INTO session_policy VALUES (42)"),
     )?;
     let mut first = connection.begin().await?;
-    let mut second = connection.begin().await?;
-    for tx in [&mut first, &mut second] {
-        assert_eq!(
-            tx.query("SELECT value FROM session_policy").scalar::<i64>().await?,
-            Some(42)
-        );
-    }
-    // Drop `first` without committing so the pool closes that physical connection and creates a fresh one.
-    drop(first);
-    second.commit().await?;
-    let mut replacement = connection.begin().await?;
     assert_eq!(
-        replacement
+        first.query("SELECT value FROM session_policy").scalar::<i64>().await?,
+        Some(42)
+    );
+    assert_eq!(
+        connection
             .query("SELECT value FROM session_policy")
             .scalar::<i64>()
             .await?,
         Some(42)
     );
-    replacement.commit().await?;
+
+    drop(first);
+    let mut second = connection.begin().await?;
+    assert_eq!(
+        second.query("SELECT value FROM session_policy").scalar::<i64>().await?,
+        Some(42)
+    );
+    assert_eq!(
+        connection
+            .query("SELECT value FROM session_policy")
+            .scalar::<i64>()
+            .await?,
+        Some(42)
+    );
+    second.commit().await?;
     Ok(())
 }
 
@@ -342,4 +349,100 @@ async fn postgres_replicas_and_writer_follow_the_environment() -> laravel::Resul
 async fn mysql_replicas_and_writer_follow_the_environment() -> laravel::Result<()> {
     let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
     replicas_and_writer_follow_the_environment(&url, "information_schema", "SELECT DATABASE()").await
+}
+
+#[tokio::test]
+async fn sqlite_connections_refuse_a_password_provider() -> laravel::Result<()> {
+    let config = ConnectionConfig::new("sqlite::memory:").password_provider(|_| async { Ok("secret".to_owned()) });
+    let error = manager().connect(config)?.query("SELECT 1").select().await.unwrap_err();
+    assert!(error.to_string().contains("SQLite"), "{error}");
+    Ok(())
+}
+
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+const ROTATING_USER: &str = "laravel_rotating_password";
+
+/// Logs in to the server at `server_url` as a user whose password the test rotates between new
+/// physical connections, as an RDS IAM token or a rotated secret changes, and checks each new
+/// connection asks the provider for the current one.
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+async fn new_connections_log_in_with_the_provided_password(
+    server_url: &str,
+    database: &str,
+    create_user: &str,
+    set_password: fn(&str) -> String,
+) -> laravel::Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    use laravel::config::database::PasswordRequest;
+    use laravel::db::AssertSqlSafe;
+
+    let admin = manager().connect(ConnectionConfig::new(server_url))?;
+    admin.query(AssertSqlSafe(create_user.to_owned())).unprepared().await?;
+
+    let server = reqwest::Url::parse(server_url)?;
+    let mut url = server.clone();
+    url.set_username(ROTATING_USER).unwrap();
+    url.set_password(None).unwrap();
+    url.set_path(database);
+
+    let current = Arc::new(Mutex::new(String::new()));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let rotate = async |password: &str| {
+        admin.query(AssertSqlSafe(set_password(password))).unprepared().await?;
+        *current.lock().unwrap() = password.to_owned();
+        Ok::<_, laravel::Error>(())
+    };
+    let config = ConnectionConfig::new(url.to_string()).password_provider({
+        let current = Arc::clone(&current);
+        let requests = Arc::clone(&requests);
+        move |request| {
+            requests.lock().unwrap().push(request);
+            let password = current.lock().unwrap().clone();
+            async move { Ok(password) }
+        }
+    });
+    let connection = manager().connect(config)?;
+
+    rotate("first-token").await?;
+    let first = connection.begin().await?;
+    // The first password no longer logs in, so the second physical connection needs the new one.
+    rotate("second-token").await?;
+    let mut second = connection.begin().await?;
+    assert_eq!(second.query("SELECT 1").scalar::<i64>().await?, Some(1));
+    second.commit().await?;
+    first.commit().await?;
+
+    // An open connection is reused without asking again.
+    assert_eq!(connection.query("SELECT 1").scalar::<i64>().await?, Some(1));
+    let requests = requests.lock().unwrap().clone();
+    let expected = PasswordRequest::new(server.host_str().unwrap(), server.port().unwrap(), ROTATING_USER);
+    assert_eq!(requests, [expected.clone(), expected]);
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_new_connections_log_in_with_the_provided_password() -> laravel::Result<()> {
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let database = reqwest::Url::parse(&url)?.path().to_owned();
+    let create_user =
+        format!("DO $$ BEGIN CREATE ROLE {ROTATING_USER} LOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$");
+    new_connections_log_in_with_the_provided_password(&url, &database, &create_user, |password| {
+        format!("ALTER ROLE {ROTATING_USER} PASSWORD '{password}'")
+    })
+    .await
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn mysql_new_connections_log_in_with_the_provided_password() -> laravel::Result<()> {
+    let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
+    let create_user = format!("CREATE USER IF NOT EXISTS '{ROTATING_USER}'@'%'");
+    new_connections_log_in_with_the_provided_password(&url, "information_schema", &create_user, |password| {
+        format!("ALTER USER '{ROTATING_USER}'@'%' IDENTIFIED BY '{password}'")
+    })
+    .await
 }

@@ -14,10 +14,10 @@ use super::expr::{
     Aggregate, ColumnName, ColumnRef, Direction, Expr, ExprKind, IntoColumn, IntoExpr, Order, Selection, Source,
     SourceKind, Values, col,
 };
-use super::{Builder, Select};
+use super::{Builder, On, Select, Timestamps};
 use crate::Result;
 use crate::db::identifier::push_quoted;
-use crate::db::{AssertSqlSafe, Connection, Decode, Driver, FromRow, Query, Row, RowReader, read};
+use crate::db::{AssertSqlSafe, Connection, Decode, Driver, FromRow, Query, Row, RowReader, Value, read};
 use crate::error::ErrorInternals as _;
 
 /// The error a query returns when it needs a row and no row matches, such as [`Builder::sole`].
@@ -120,6 +120,16 @@ impl Execution {
     }
 }
 
+#[track_caller]
+fn require_row<T>(query: impl Future<Output = Result<Option<T>>>) -> impl Future<Output = Result<T>> {
+    let location = Location::caller();
+    async move {
+        query
+            .await?
+            .ok_or_else(|| crate::Error::from(RecordNotFound).at(location))
+    }
+}
+
 impl Builder {
     /// Run the query and map every row with [`FromRow`].
     ///
@@ -158,6 +168,23 @@ impl Builder {
         async move { query.select_one_as::<T>().await }
     }
 
+    /// Return the first matching row or a 404 error.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// # use laravel::db::{self, col};
+    /// # #[derive(db::FromRow)] struct User { id: i64 }
+    /// let user: User = db::table("users").filter(col("active").eq(true)).first_or_fail().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    /// Fails with [`RecordNotFound`] when no row matches. Propagates errors from [`first`](Self::first).
+    #[track_caller]
+    pub fn first_or_fail<T: FromRow>(&self) -> impl Future<Output = Result<T>> + use<T> {
+        require_row(self.first())
+    }
+
     /// Run the query and return the row whose `id` column equals `id`, or `None` when no row has
     /// that `id`.
     ///
@@ -178,6 +205,26 @@ impl Builder {
         query.filter.push(col("id").eq(id));
         let query = self.prepare(Statement::Select(&query));
         Box::pin(async move { query.select_one_as::<T>().await })
+    }
+
+    /// Return the matching row with the given `id` or a 404 error.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// # use laravel::db;
+    /// # #[derive(db::FromRow)] struct User { id: i64 }
+    /// let user: User = db::table("users").find_or_fail(42).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    /// Fails with [`RecordNotFound`] when no row matches. Propagates errors from [`find`](Self::find).
+    #[track_caller]
+    pub fn find_or_fail<T: FromRow + Send + 'static>(
+        &self,
+        id: impl IntoExpr,
+    ) -> impl Future<Output = Result<T>> + 'static {
+        require_row(self.find(id))
     }
 
     /// Run the query and return the only matching row.
@@ -297,9 +344,35 @@ impl Builder {
     }
 }
 
-impl<M> Builder<M> {
-    /// Locate a qualified paging key without adding columns to the rows passed to `FromRow`.
-    pub(crate) fn page_key_position(&self, key: &Expr) -> BoxFuture<'static, Result<Option<usize>>> {
+/// Non-generic borrowed view of `Builder<M>`'s model-independent fields, so every SQL preparation
+/// and execution routine compiles once in `laravel-rust-database` instead of once per model `M`.
+#[derive(Clone, Copy)]
+struct QueryRef<'a> {
+    on: &'a On,
+    select: &'a Select,
+    use_write_connection: bool,
+    location: &'static Location<'static>,
+    timestamps: Timestamps,
+    model_table: Option<&'static str>,
+}
+
+impl QueryRef<'_> {
+    fn execution(&self) -> Result<Execution> {
+        Ok(Execution {
+            connection: self.on.connection()?,
+            location: self.location,
+            use_write_connection: self.use_write_connection,
+        })
+    }
+
+    fn prepare(&self, statement: Statement<'_>) -> Query<'static> {
+        match self.execution() {
+            Ok(execution) => execution.query(statement),
+            Err(error) => Query::failed(error),
+        }
+    }
+
+    fn page_key_position(&self, key: &Expr) -> BoxFuture<'static, Result<Option<usize>>> {
         let ExprKind::Column(key) = &key.0 else {
             return Box::pin(async { Ok(None) });
         };
@@ -335,12 +408,7 @@ impl<M> Builder<M> {
         })
     }
 
-    /// Return whether any row matches the query.
-    ///
-    /// # Errors
-    /// Fails when the query's connection can't be resolved or when the query fails.
-    #[track_caller]
-    pub fn exists(&self) -> impl Future<Output = Result<bool>> + use<M> {
+    fn exists(&self) -> impl Future<Output = Result<bool>> + use<> {
         let mut query = self.select.clone();
         query.order_by.clear();
         // A grouped `select *` names ungrouped columns, which PostgreSQL and MySQL reject...
@@ -351,6 +419,227 @@ impl<M> Builder<M> {
         async move { Ok(query.scalar::<bool>().await?.unwrap_or(false)) }
     }
 
+    fn count(&self) -> impl Future<Output = Result<u64>> + use<> {
+        let query = self.aggregate(Aggregate::Count, col("*"));
+        async move { Ok(query.await?.scalar::<u64>().await?.unwrap_or(0)) }
+    }
+
+    fn insert_returning(&self, row: &Values) -> impl Future<Output = Result<(Row, RowReader)>> + use<> {
+        let location = self.location;
+        let query = self.prepare(Statement::Insert {
+            table: &self.select.from,
+            rows: std::slice::from_ref(row),
+            conflict: Conflict::Fail,
+            returning: Returning::Row(&self.select.columns),
+        });
+        let reader = query.row_reader();
+        async move {
+            let row = query
+                .insert_returning()
+                .await?
+                .ok_or_else(|| crate::error::fail("the insert returned no row").at(location))?;
+            Ok((row, reader))
+        }
+    }
+
+    fn rows(&self) -> impl Future<Output = Result<(Vec<Row>, RowReader)>> + use<> {
+        let query = self.prepare(Statement::Select(self.select));
+        let reader = query.row_reader();
+        async move { Ok((query.select().await?, reader)) }
+    }
+
+    fn first_row(&self) -> impl Future<Output = Result<Option<(Row, RowReader)>>> + use<> {
+        let query = self.prepare(Statement::Select(self.select));
+        let reader = query.row_reader();
+        async move { Ok(query.select_one().await?.map(|row| (row, reader))) }
+    }
+
+    fn update_rows(&self, mut values: Values) -> impl Future<Output = Result<u64>> + use<> {
+        self.timestamps.updating(&mut values);
+        let query = self.prepare(Statement::Update {
+            query: self.select,
+            values: &values,
+            returning: false,
+        });
+        async move { query.update().await }
+    }
+
+    fn prepare_update_returning(&self, mut values: Values) -> Query<'static> {
+        self.timestamps.updating(&mut values);
+        self.prepare(Statement::Update {
+            query: self.select,
+            values: &values,
+            returning: true,
+        })
+    }
+
+    fn delete_rows(&self) -> impl Future<Output = Result<u64>> + use<> {
+        let query = self.prepare(Statement::Delete(self.select));
+        async move { query.delete().await }
+    }
+
+    fn truncate(&self) -> impl Future<Output = Result<()>> + use<> {
+        let execution = self.execution();
+        let query = self.select.clone();
+        async move {
+            let execution = execution?;
+            whole_table(&query).map_err(|error| error.at(execution.location))?;
+            let truncate = || execution.query(Statement::Truncate(&query.from));
+            if execution.connection.driver() == Driver::Sqlite
+                && let SourceKind::Table { name, .. } = &query.from.0
+            {
+                return execution
+                    .connection
+                    .transaction(async |tx| {
+                        truncate().statement().await?;
+                        // Resolve unqualified names in SQLite's order: temp, main, then attached databases...
+                        let schema = tx
+                            .query(
+                                "select target.schema from ( \
+                             select t.schema from pragma_table_list t join pragma_database_list d on d.name = t.schema \
+                             where t.name = ? collate nocase and (? is null or t.schema = ? collate nocase) \
+                             order by case t.schema when 'temp' then -1 else d.seq end limit 1 \
+                             ) target where exists ( \
+                             select 1 from pragma_table_list where schema = target.schema and name = 'sqlite_sequence' \
+                             )",
+                            )
+                            .at(execution.location)
+                            .bind(name.name.as_str())
+                            .bind(name.schema.as_deref())
+                            .bind(name.schema.as_deref())
+                            .scalar::<String>()
+                            .await?;
+                        if let Some(schema) = schema {
+                            let mut sql = String::from("delete from ");
+                            push_quoted(&mut sql, Driver::Sqlite, &schema);
+                            sql.push_str(".sqlite_sequence where name = ? collate nocase");
+                            tx.query(AssertSqlSafe(sql))
+                                .at(execution.location)
+                                .bind(name.name.as_str())
+                                .delete()
+                                .await?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+            }
+
+            truncate().statement().await?;
+            Ok(())
+        }
+    }
+
+    fn to_sql(self) -> Result<Sql> {
+        let execution = self.execution()?;
+        compile(execution.connection.driver(), Statement::Select(self.select)).map_err(|error| error.at(self.location))
+    }
+
+    fn aggregate(
+        &self,
+        aggregate: Aggregate,
+        mut expr: Expr,
+    ) -> impl Future<Output = Result<Query<'static>>> + 'static + use<> {
+        let mut query = self.select.clone();
+        let execution = self.execution();
+        let model_table = self.model_table;
+        async move {
+            let execution = execution?;
+            let derived = query.distinct
+                || !query.group_by.is_empty()
+                || !query.having.is_empty()
+                || query.limit.is_some()
+                || query.offset.is_some();
+            let lock_subquery = !derived && query.lock.is_some() && execution.connection.driver() != Driver::Sqlite;
+            resolve_union_columns(&execution, &mut query, &mut expr).await?;
+            if derived || lock_subquery {
+                if lock_subquery {
+                    query.columns.clear();
+                }
+                // A model query returns its table's columns, so distinct rows are distinct models...
+                if query.distinct
+                    && query.group_by.is_empty()
+                    && let Some(table) = model_table
+                {
+                    query.columns.insert(0, col(format!("{table}.*")).into());
+                }
+                if query.columns.is_empty() && (!query.distinct || !query.group_by.is_empty()) {
+                    // Each group already contributes one row. Repeating a bound grouping expression...
+                    // in the select list would give PostgreSQL two different parameters...
+                    query.distinct = false;
+                    let value = if matches!(aggregate, Aggregate::Count) {
+                        Expr(ExprKind::Null)
+                    } else {
+                        expr.clone()
+                    };
+                    query.columns.push(value.alias("aggregate_value"));
+                    if !matches!(aggregate, Aggregate::Count) {
+                        expr = col("aggregate_value");
+                    }
+                } else {
+                    if has_wildcard(&query) && (!query.joins.is_empty() || query.columns.len() > 1) {
+                        query.columns = execution.expanded_columns(&query).await?;
+                    }
+                    unique_output_names(&mut query.columns);
+                    map_columns(&mut expr, &|column| resolve_output(&query, column));
+                }
+                if query.limit.is_none() && query.offset.is_none() {
+                    query.order_by.clear();
+                }
+                query = Select::new(Source(SourceKind::Subquery {
+                    query: Arc::new(query),
+                    alias: "aggregate_table".into(),
+                }));
+            }
+            query.columns = vec![Expr(ExprKind::Aggregate(aggregate, Box::new(expr))).alias("aggregate")];
+            query.order_by.clear();
+            Ok(execution.query(Statement::Select(&query)))
+        }
+    }
+}
+
+fn aggregate_value_inner<T: Decode + Send + 'static>(
+    query_ref: QueryRef<'_>,
+    aggregate: Aggregate,
+    expr: Expr,
+) -> BoxFuture<'static, Result<Option<T>>> {
+    if !query_ref.select.group_by.is_empty() {
+        let error = crate::error::fail(format!(
+            "`{}` can't aggregate a grouped query; select the aggregate and `get` each group instead",
+            aggregate.name()
+        ))
+        .at(query_ref.location);
+        return Box::pin(async move { Err(error) });
+    }
+    let query = query_ref.aggregate(aggregate, expr);
+    Box::pin(async move { Ok(query.await?.scalar::<Option<T>>().await?.flatten()) })
+}
+
+impl<M> Builder<M> {
+    fn query_ref(&self, location: &'static Location<'static>) -> QueryRef<'_> {
+        QueryRef {
+            on: &self.on,
+            select: &self.select,
+            use_write_connection: self.uses_write_connection(),
+            location,
+            timestamps: self.timestamps,
+            model_table: self.model_table,
+        }
+    }
+
+    /// Locate a qualified paging key without adding columns to the rows passed to `FromRow`.
+    pub(crate) fn page_key_position(&self, key: &Expr) -> BoxFuture<'static, Result<Option<usize>>> {
+        self.query_ref(self.call_site()).page_key_position(key)
+    }
+
+    /// Return whether any row matches the query.
+    ///
+    /// # Errors
+    /// Fails when the query's connection can't be resolved or when the query fails.
+    #[track_caller]
+    pub fn exists(&self) -> impl Future<Output = Result<bool>> + use<M> {
+        self.query_ref(self.call_site()).exists()
+    }
+
     /// Return the number of matching rows. When the query has `distinct`, grouping, `having`, a
     /// limit, or an offset, `count` counts the rows that the query returns.
     ///
@@ -358,8 +647,7 @@ impl<M> Builder<M> {
     /// Fails when the query's connection can't be resolved or when the query fails.
     #[track_caller]
     pub fn count(&self) -> impl Future<Output = Result<u64>> + use<M> {
-        let query = self.aggregate(Aggregate::Count, col("*"));
-        async move { Ok(query.await?.scalar::<u64>().await?.unwrap_or(0)) }
+        self.query_ref(self.call_site()).count()
     }
 
     /// Return the smallest value of a column, or `None` when no row matches.
@@ -428,16 +716,7 @@ impl<M> Builder<M> {
         aggregate: Aggregate,
         expr: Expr,
     ) -> BoxFuture<'static, Result<Option<T>>> {
-        if !self.select.group_by.is_empty() {
-            let error = crate::error::fail(format!(
-                "`{}` can't aggregate a grouped query; select the aggregate and `get` each group instead",
-                aggregate.name()
-            ))
-            .at(self.call_site());
-            return Box::pin(async move { Err(error) });
-        }
-        let query = self.aggregate(aggregate, expr);
-        Box::pin(async move { Ok(query.await?.scalar::<Option<T>>().await?.flatten()) })
+        aggregate_value_inner(self.query_ref(self.call_site()), aggregate, expr)
     }
 }
 
@@ -526,9 +805,9 @@ impl Builder {
         })
     }
 
-    /// Stream pages of `size` rows ordered by an integer key column. Each page starts after the
-    /// last key of the previous page, so the pages stay correct when the loop body updates or
-    /// deletes rows.
+    /// Stream pages of `size` rows ordered by a key column, such as an integer, UUID, or ULID. Each
+    /// page starts after the last key of the previous page, so the pages stay correct when the loop
+    /// body updates or deletes rows.
     ///
     /// Pass the column name for ascending keys, or `col("id").desc()` for descending keys. The
     /// selected columns must include the key column, and `chunk_by_id` replaces the query's
@@ -561,8 +840,8 @@ impl Builder {
     ///
     /// # Errors
     /// When `size` is 0 or the key isn't a column name, the stream's first item is an error and no
-    /// query runs. The stream ends after the first error from a query, from decoding a key, or
-    /// from mapping a row.
+    /// query runs. The stream ends with an error if a page's last key is NULL, a query fails,
+    /// or a key or row can't be decoded.
     #[track_caller]
     pub fn chunk_by_id<T: FromRow + Send + 'static>(
         &self,
@@ -595,7 +874,7 @@ impl Builder {
                 Err(crate::error::fail("the `chunk_by_id` key must be a column name, such as `\"id\"`").at(location))?;
                 return;
             };
-            let mut after: Option<i64> = None;
+            let mut after: Option<Value<'static>> = None;
             let position = position.await?;
             loop {
                 let page_size = remaining.map_or(size, |remaining| remaining.min(size));
@@ -606,10 +885,10 @@ impl Builder {
                 page.limit = Some(page_size);
                 // The query's offset skips rows before the first page only...
                 page.offset = offset.take();
-                if let Some(after) = after {
+                if let Some(after) = &after {
                     page.filter.push(match direction {
-                        Direction::Asc => column.clone().gt(after),
-                        Direction::Desc => column.clone().lt(after),
+                        Direction::Asc => column.clone().gt(after.clone()),
+                        Direction::Desc => column.clone().lt(after.clone()),
                     });
                 }
                 let rows: Vec<Row> = execution.query(Statement::Select(&page)).select().await?;
@@ -617,7 +896,11 @@ impl Builder {
                 remaining = remaining.map(|remaining| remaining - rows.len() as u64);
                 let Some(last) = rows.last() else { break };
                 let index = position.map_or_else(|| key.as_str().into(), crate::db::ColumnIndex::Position);
-                after = Some(last.try_get::<i64>(index).map_err(|error| error.at(location))?);
+                let value = last.value(&index).map_err(|error| error.at(location))?;
+                if value.is_null() {
+                    Err(crate::error::fail(format!("`chunk_by_id` found NULL in `{key}`; use a non-null key column")).at(location))?;
+                }
+                after = Some(value);
                 let rows = rows
                     .iter()
                     .map(|row| read(row, Some(&connection)).map_err(|error| error.at(location)))
@@ -918,51 +1201,27 @@ impl<M> Builder<M> {
     /// Only a driver that [returns inserted rows](Driver::returns_inserted_rows) can.
     #[track_caller]
     pub(crate) fn insert_returning(&self, row: &Values) -> impl Future<Output = Result<(Row, RowReader)>> + use<M> {
-        let location = Location::caller();
-        let query = self.prepare(Statement::Insert {
-            table: &self.select.from,
-            rows: std::slice::from_ref(row),
-            conflict: Conflict::Fail,
-            returning: Returning::Row(&self.select.columns),
-        });
-        let reader = query.row_reader();
-        async move {
-            let row = query
-                .insert_returning()
-                .await?
-                .ok_or_else(|| crate::error::fail("the insert returned no row").at(location))?;
-            Ok((row, reader))
-        }
+        self.query_ref(self.call_site()).insert_returning(row)
     }
 
     /// Run the query and return every row, with what maps them.
     #[track_caller]
     pub(crate) fn rows(&self) -> impl Future<Output = Result<(Vec<Row>, RowReader)>> + use<M> {
-        let query = self.prepare(Statement::Select(&self.select));
-        let reader = query.row_reader();
-        async move { Ok((query.select().await?, reader)) }
+        self.query_ref(self.call_site()).rows()
     }
 
     /// Run the query and return its first row, with what maps it.
     #[track_caller]
     pub(crate) fn first_row(mut self) -> impl Future<Output = Result<Option<(Row, RowReader)>>> + use<M> {
         self.select.limit = Some(1);
-        let query = self.prepare(Statement::Select(&self.select));
-        let reader = query.row_reader();
-        async move { Ok(query.select_one().await?.map(|row| (row, reader))) }
+        self.query_ref(self.call_site()).first_row()
     }
 
     /// Update matching rows with `values`, and a model query's `updated_at` unless `values` sets
     /// it, and return how many changed.
     #[track_caller]
-    pub(crate) fn update_rows(&self, mut values: Values) -> impl Future<Output = Result<u64>> + use<M> {
-        self.timestamps.updating(&mut values);
-        let query = self.prepare(Statement::Update {
-            query: &self.select,
-            values: &values,
-            returning: false,
-        });
-        async move { query.update().await }
+    pub(crate) fn update_rows(&self, values: Values) -> impl Future<Output = Result<u64>> + use<M> {
+        self.query_ref(self.call_site()).update_rows(values)
     }
 
     /// Update matching rows with `values` and return the first updated row as `T`, or `None` when
@@ -970,22 +1229,16 @@ impl<M> Builder<M> {
     #[track_caller]
     pub(super) fn update_returning_first<T: FromRow>(
         &self,
-        mut values: Values,
+        values: Values,
     ) -> impl Future<Output = Result<Option<T>>> + use<M, T> {
-        self.timestamps.updating(&mut values);
-        let query = self.prepare(Statement::Update {
-            query: &self.select,
-            values: &values,
-            returning: true,
-        });
+        let query = self.query_ref(self.call_site()).prepare_update_returning(values);
         async move { query.update_returning_as::<T>().await }
     }
 
     /// Delete matching rows and return how many were deleted.
     #[track_caller]
     pub(crate) fn delete_rows(&self) -> impl Future<Output = Result<u64>> + use<M> {
-        let query = self.prepare(Statement::Delete(&self.select));
-        async move { query.delete().await }
+        self.query_ref(self.call_site()).delete_rows()
     }
 
     /// Delete every row of the table and reset its auto-increment counter. On PostgreSQL,
@@ -998,54 +1251,7 @@ impl<M> Builder<M> {
     /// transaction cannot start or a transaction guard rejects it.
     #[track_caller]
     pub fn truncate(&self) -> impl Future<Output = Result<()>> + use<M> {
-        let execution = self.execution();
-        let query = self.select.clone();
-        async move {
-            let execution = execution?;
-            whole_table(&query).map_err(|error| error.at(execution.location))?;
-            let truncate = || execution.query(Statement::Truncate(&query.from));
-            if execution.connection.driver() == Driver::Sqlite
-                && let SourceKind::Table { name, .. } = &query.from.0
-            {
-                return execution
-                    .connection
-                    .transaction(async |tx| {
-                        truncate().statement().await?;
-                        // Resolve unqualified names in SQLite's order: temp, main, then attached databases...
-                        let schema = tx
-                            .query(
-                                "select target.schema from ( \
-                             select t.schema from pragma_table_list t join pragma_database_list d on d.name = t.schema \
-                             where t.name = ? collate nocase and (? is null or t.schema = ? collate nocase) \
-                             order by case t.schema when 'temp' then -1 else d.seq end limit 1 \
-                             ) target where exists ( \
-                             select 1 from pragma_table_list where schema = target.schema and name = 'sqlite_sequence' \
-                             )",
-                            )
-                            .at(execution.location)
-                            .bind(name.name.as_str())
-                            .bind(name.schema.as_deref())
-                            .bind(name.schema.as_deref())
-                            .scalar::<String>()
-                            .await?;
-                        if let Some(schema) = schema {
-                            let mut sql = String::from("delete from ");
-                            push_quoted(&mut sql, Driver::Sqlite, &schema);
-                            sql.push_str(".sqlite_sequence where name = ? collate nocase");
-                            tx.query(AssertSqlSafe(sql))
-                                .at(execution.location)
-                                .bind(name.name.as_str())
-                                .delete()
-                                .await?;
-                        }
-                        Ok(())
-                    })
-                    .await;
-            }
-
-            truncate().statement().await?;
-            Ok(())
-        }
+        self.query_ref(self.call_site()).truncate()
     }
 
     /// Return the SQL and bindings that this query runs as a select on its connection, for
@@ -1075,9 +1281,7 @@ impl<M> Builder<M> {
     /// Fails when the query's connection can't be resolved or when the query can't compile.
     #[track_caller]
     pub fn to_sql(&self) -> Result<Sql> {
-        let location = Location::caller();
-        let execution = self.execution()?;
-        compile(execution.connection.driver(), Statement::Select(&self.select)).map_err(|error| error.at(location))
+        self.query_ref(Location::caller()).to_sql()
     }
 
     /// Return the compiled select as a raw query, for reading [`Row`]s or setting [`Query`]
@@ -1087,7 +1291,8 @@ impl<M> Builder<M> {
     /// with that error when it runs.
     #[track_caller]
     pub fn into_query(self) -> Query<'static> {
-        self.prepare(Statement::Select(&self.select))
+        self.query_ref(self.call_site())
+            .prepare(Statement::Select(&self.select))
     }
 
     /// The name of the connection the query runs on, when it resolves, for the models it reads.
@@ -1098,92 +1303,19 @@ impl<M> Builder<M> {
     /// Resolve the connection now, so the default connection and scoped overrides at the call site apply.
     #[track_caller]
     pub(super) fn execution(&self) -> Result<Execution> {
-        Ok(Execution {
-            connection: self.on.connection()?,
-            location: self.call_site(),
-            use_write_connection: self.use_write_connection || self.select.lock.is_some(),
-        })
+        self.query_ref(self.call_site()).execution()
     }
 
     /// Resolve, compile, and bind. A failure becomes a query that returns the error when it runs.
     #[track_caller]
     fn prepare(&self, statement: Statement<'_>) -> Query<'static> {
-        match self.execution() {
-            Ok(execution) => execution.query(statement),
-            Err(error) => Query::failed(error),
-        }
+        self.query_ref(self.call_site()).prepare(statement)
     }
 
     fn limited(&self, limit: u64) -> Select {
         let mut query = self.select.clone();
         query.limit = Some(limit);
         query
-    }
-
-    /// Select one aggregate. Distinct rows, groups, `having`, limits, and offsets change which
-    /// rows the aggregate sees, so those queries become a derived table. A locked query on a
-    /// database with row locks does too, because PostgreSQL rejects a lock beside an aggregate.
-    #[track_caller]
-    fn aggregate(
-        &self,
-        aggregate: Aggregate,
-        mut expr: Expr,
-    ) -> impl Future<Output = Result<Query<'static>>> + 'static + use<M> {
-        let mut query = self.select.clone();
-        let execution = self.execution();
-        let model_table = self.model_table;
-        async move {
-            let execution = execution?;
-            let derived = query.distinct
-                || !query.group_by.is_empty()
-                || !query.having.is_empty()
-                || query.limit.is_some()
-                || query.offset.is_some();
-            let lock_subquery = !derived && query.lock.is_some() && execution.connection.driver() != Driver::Sqlite;
-            resolve_union_columns(&execution, &mut query, &mut expr).await?;
-            if derived || lock_subquery {
-                if lock_subquery {
-                    query.columns.clear();
-                }
-                // A model query returns its table's columns, so distinct rows are distinct models...
-                if query.distinct
-                    && query.group_by.is_empty()
-                    && let Some(table) = model_table
-                {
-                    query.columns.insert(0, col(format!("{table}.*")).into());
-                }
-                if query.columns.is_empty() && (!query.distinct || !query.group_by.is_empty()) {
-                    // Each group already contributes one row. Repeating a bound grouping expression...
-                    // in the select list would give PostgreSQL two different parameters...
-                    query.distinct = false;
-                    let value = if matches!(aggregate, Aggregate::Count) {
-                        Expr(ExprKind::Null)
-                    } else {
-                        expr.clone()
-                    };
-                    query.columns.push(value.alias("aggregate_value"));
-                    if !matches!(aggregate, Aggregate::Count) {
-                        expr = col("aggregate_value");
-                    }
-                } else {
-                    if has_wildcard(&query) && (!query.joins.is_empty() || query.columns.len() > 1) {
-                        query.columns = execution.expanded_columns(&query).await?;
-                    }
-                    unique_output_names(&mut query.columns);
-                    map_columns(&mut expr, &|column| resolve_output(&query, column));
-                }
-                if query.limit.is_none() && query.offset.is_none() {
-                    query.order_by.clear();
-                }
-                query = Select::new(Source(SourceKind::Subquery {
-                    query: Arc::new(query),
-                    alias: "aggregate_table".into(),
-                }));
-            }
-            query.columns = vec![Expr(ExprKind::Aggregate(aggregate, Box::new(expr))).alias("aggregate")];
-            query.order_by.clear();
-            Ok(execution.query(Statement::Select(&query)))
-        }
     }
 }
 

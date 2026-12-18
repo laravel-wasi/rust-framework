@@ -184,6 +184,20 @@ pub async fn migrate(_tx: &mut Transaction<'_>) -> laravel::Result<()> {
 }
 
 #[tokio::test]
+async fn programmatic_migrations_only_change_the_selected_connection() -> laravel::Result<()> {
+    let app = application("production", [users()]);
+
+    let count = app
+        .scope(async || db::using_connection("reporting", db::migrate()).await)
+        .await?;
+
+    assert_eq!(count, 2);
+    assert_eq!(recorded(&app, "reporting").await?, ran(&[(USERS, 1), (INDEX, 1)]));
+    assert!(schema(&app, "primary").await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn migrate_runs_pending_migrations_in_name_order_as_one_batch() -> laravel::Result<()> {
     let app = application("testing", [users()]);
 
@@ -260,21 +274,19 @@ async fn framework_table_macros_create_each_drivers_tables_in_a_transaction() ->
 #[tokio::test]
 async fn a_failed_migration_keeps_neither_its_changes_nor_its_record() -> laravel::Result<()> {
     let app = application("testing", [users(), failing()]);
+    let expected = format!(
+        "migration `{POSTS}` failed: no such table: missing (Connection: primary, Driver: SQLite, \
+         SQL: INSERT INTO missing (id) VALUES (1))"
+    );
 
     let migrate = app.command("migrate").await;
     migrate.assert_failed();
-    assert_eq!(
-        migrate.error_output().lines().last(),
-        Some(
-            format!(
-                "migration `{POSTS}` failed: no such table: missing (Connection: primary, Driver: SQLite, \
-                 SQL: INSERT INTO missing (id) VALUES (1))"
-            )
-            .as_str()
-        )
-    );
+    assert_eq!(migrate.error_output().lines().last(), Some(expected.as_str()));
     assert_eq!(recorded(&app, "primary").await?, ran(&[(USERS, 1), (INDEX, 1)]));
     assert!(!schema(&app, "primary").await?.contains(&"posts".to_owned()));
+
+    let error = app.scope(db::migrate).await.unwrap_err();
+    assert_eq!(error.to_string(), expected);
 
     let status = app.command("migrate:status").await;
     assert_eq!(status_line(status.output(), POSTS), format!("{POSTS} pending"));
@@ -715,6 +727,37 @@ async fn mysql_migrate_force_creates_a_missing_database_and_fresh_drops_its_tabl
     assert_eq!(tables, Some("migrations,users".to_owned()));
     assert_eq!(checks, Some(1), "fresh should turn foreign key checks back on");
     Ok(())
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable MySQL or MariaDB database"]
+async fn mysql_sessions_user_id_can_reference_an_id_column() -> laravel::Result<()> {
+    mod sessions {
+        laravel::session::table!();
+    }
+
+    let url = crate::support::mysql_or_mariadb_url().await?;
+    let config = crate::support::fresh_database(&url, "laravel_sessions_user_id").await?;
+    let connection = DatabaseManager::new(&Default::default(), "/tmp").connect(config)?;
+    connection
+        .schema()
+        .create("users", |table| {
+            table.id();
+        })
+        .await?;
+    connection.transaction(sessions::migrate).await?;
+
+    // MySQL only adds a foreign key between columns of the same type, signedness included...
+    let constrained = connection
+        .schema()
+        .alter("sessions", |table| {
+            table.foreign("user_id").references("users", "id");
+        })
+        .await;
+
+    connection.close().await;
+    constrained
 }
 
 #[cfg(feature = "database-postgres")]

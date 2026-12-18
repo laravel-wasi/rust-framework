@@ -139,7 +139,9 @@ async fn the_fake_records_rendered_email_with_merged_recipients_and_the_configur
 
         assert_eq!(sent, SentMessage::default());
         mail.assert_sent_times::<OrderShipped>(2)
-            .assert_queued_times::<Welcome>(1);
+            .assert_sent_to::<OrderShipped>(&user)
+            .assert_queued_times::<Welcome>(1)
+            .assert_queued_to::<Welcome>("ADMIN@example.com");
         mail.assert_sent_where::<OrderShipped>(|sent| sent.mailable().order_id == 7 && sent.has_to("ops@acme.test"));
         let shipped: Vec<_> = mail
             .sent::<OrderShipped>()
@@ -164,6 +166,25 @@ async fn the_fake_records_rendered_email_with_merged_recipients_and_the_configur
         mail.assert_not_sent::<Message>();
     })
     .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "was sent to ops@acme.test")]
+async fn a_copy_does_not_count_as_sending_to_the_recipient() {
+    let root = views();
+    configure(&root)
+        .create()
+        .scope(async || {
+            let mail = mail::fake();
+            mail::to("customer@acme.test")
+                .cc("ops@acme.test")
+                .send(Welcome)
+                .await
+                .unwrap();
+
+            mail.assert_sent_to::<Welcome>("ops@acme.test");
+        })
+        .await;
 }
 
 #[derive(Serialize)]

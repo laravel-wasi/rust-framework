@@ -72,9 +72,9 @@ use crate::validation::Sometimes;
 /// clauses of an eager load, `has_where`, and `with_count`.
 ///
 /// Writes take the row's values from [`joined!`](crate::model::joined), or from the builder that
-/// the attribute's `values()` method starts, such as `Membership::values()`. When `attach` or
-/// `sync` inserts a join row, a `created_at` or `updated_at` field gets `laravel::now()`. When
-/// `update_join_row` or `sync` changes a join row, `updated_at` gets a new value. In both cases,
+/// the attribute's `values()` method starts, such as `Membership::values()`. When Laravel inserts
+/// a join row, a `created_at` or `updated_at` field gets `laravel::now()`. When Laravel updates
+/// a join row, `updated_at` gets a new value. In both cases,
 /// a value that the write sets itself takes precedence.
 ///
 /// `attach` returns an error before running the query when a join row lacks a required column. A
@@ -326,7 +326,7 @@ impl<J> fmt::Debug for JoinValues<J> {
 /// Builds the [`JoinValues`] of a join row from `column: value` pairs.
 ///
 /// Use the values in the writes of a `#[belongs_to_many]` relation with that join row: `attach`,
-/// `sync`, `toggle`, `update_join_row`, and a factory's `has`. The compiler checks each column's
+/// `attach_missing`, `sync`, `toggle`, `update_join_row`, and a factory's `has`. The compiler checks each column's
 /// name and the type of its value, and a relation only accepts the values of its own join row. As
 /// in a struct literal, a variable with the same name as its column may stand alone, as `level`
 /// does here:
@@ -606,8 +606,9 @@ impl<N: Model, J: JoinRow> JoinedQuery<N, J> {
     pub fn get(&self) -> impl Future<Output = Result<Vec<Joined<N, J>>>> + Send + use<N, J> {
         let location = self.query.call_site();
         let loaders = self.query.eager.clone();
+        let use_write_connection = self.query.uses_write_connection();
         let rows = self.rows().get::<Decoded<N, J>>();
-        async move { loaded(loaders, rows.await?, location).await }
+        async move { loaded(loaders, rows.await?, use_write_connection, location).await }
     }
 
     /// Returns the first related model with its join row, or `None` when the query matches none.
@@ -620,10 +621,11 @@ impl<N: Model, J: JoinRow> JoinedQuery<N, J> {
     pub fn first(&self) -> impl Future<Output = Result<Option<Joined<N, J>>>> + Send + use<N, J> {
         let location = self.query.call_site();
         let loaders = self.query.eager.clone();
+        let use_write_connection = self.query.uses_write_connection();
         let row = self.rows().first::<Decoded<N, J>>();
         async move {
             let rows = row.await?.into_iter().collect();
-            Ok(loaded(loaders, rows, location).await?.pop())
+            Ok(loaded(loaders, rows, use_write_connection, location).await?.pop())
         }
     }
 
@@ -768,10 +770,11 @@ impl<N: Model, J: JoinRow> FromRow for Decoded<N, J> {
 async fn loaded<N: Model, J>(
     loaders: Vec<Arc<dyn Loader<N>>>,
     rows: Vec<Decoded<N, J>>,
+    use_write_connection: bool,
     location: &'static Location<'static>,
 ) -> Result<Vec<Joined<N, J>>> {
     let (mut models, joins): (Vec<N>, Vec<J>) = rows.into_iter().map(|Decoded(model, join)| (model, join)).unzip();
-    load_all(&loaders, &mut models, location).await?;
+    load_all(&loaders, &mut models, use_write_connection, location).await?;
     Ok(models
         .into_iter()
         .zip(joins)

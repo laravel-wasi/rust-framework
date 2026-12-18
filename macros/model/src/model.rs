@@ -98,6 +98,7 @@ const GENERATED: &[&str] = &[
     "is",
     "is_not",
     "load",
+    "load_where",
     "load_missing",
     "load_count",
     "load_exists",
@@ -411,10 +412,6 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         }))
         .unzip();
     let unloaded: Vec<TokenStream> = relations.iter().map(|relation| relation.unloaded(name)).collect();
-    let loaded_flags: Vec<Ident> = relation_idents
-        .iter()
-        .map(|ident| format_ident!("__loaded_{}", ident.unraw()))
-        .collect();
     let result = quote!(::laravel::Result);
     let future = quote!(impl ::core::future::Future);
     let send = quote!(::core::marker::Send);
@@ -731,7 +728,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// transaction. `found_or_created()` reports whether this call inserted the row.
             #[track_caller]
             #vis fn first_or_create(
-                condition: impl ::laravel::db::IntoCondition,
+                condition: impl ::core::convert::Into<::laravel::db::Condition>,
                 values: impl ::laravel::model::IntoCreate<Self>,
             ) -> ::laravel::model::FindOrCreate<Self> {
                 ::laravel::model::__first_or_create(condition, values)
@@ -747,7 +744,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// `found_or_created()` reports whether this call inserted the row.
             #[track_caller]
             #vis fn update_or_create(
-                condition: impl ::laravel::db::IntoCondition,
+                condition: impl ::core::convert::Into<::laravel::db::Condition>,
                 values: impl ::laravel::model::IntoCreate<Self>,
             ) -> ::laravel::model::FindOrCreate<Self> {
                 ::laravel::model::__update_or_create(condition, values)
@@ -836,16 +833,18 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// If the row is gone, this fails with `ModelNotFound` and leaves the model as it was.
             #[track_caller]
             #vis fn refresh(&mut self) -> #future<Output = #result<()>> + #send + '_ {
-                let __laravel_fresh = ::laravel::model::__refresh(self);
-                #(let #loaded_flags = self.#relation_idents.is_loaded();)*
-                async move {
-                    let mut __laravel_fresh = __laravel_fresh.await?;
+                let __laravel_fresh = ::laravel::model::__refresh(self, &|__laravel_query| {
                     #(
-                        if #loaded_flags {
-                            __laravel_fresh.load(Self::#relation_idents).await?;
-                        }
+                        let __laravel_query = if self.#relation_idents.is_loaded() {
+                            __laravel_query.with(Self::#relation_idents)
+                        } else {
+                            __laravel_query
+                        };
                     )*
-                    *self = __laravel_fresh;
+                    __laravel_query
+                });
+                async move {
+                    *self = __laravel_fresh.await?;
                     ::core::result::Result::Ok(())
                 }
             }
@@ -906,6 +905,24 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 relations: impl ::laravel::model::IntoEager<Self>,
             ) -> #loading {
                 ::laravel::model::__load(::core::slice::from_mut(self), relations)
+            }
+
+            /// Loads only related rows that meet `condition` into this model.
+            ///
+            /// # Errors
+            ///
+            /// Returns the same errors as `load`, including when no row matches a required relation.
+            ///
+            /// # Panics
+            ///
+            /// Panics when `relation` isn't a relation method that `#[model]` generated.
+            #[track_caller]
+            #vis fn load_where(
+                &mut self,
+                relation: impl ::laravel::model::Relation<Self>,
+                condition: impl ::laravel::db::IntoCondition,
+            ) -> #loading {
+                ::laravel::model::ModelList::load_where(::core::slice::from_mut(self), relation, condition)
             }
 
             /// Load `relations` into this model when it doesn't hold them yet, as
@@ -990,6 +1007,14 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         }
 
         #(#route_scopes)*
+
+        ::laravel::__inventory::submit! {
+            ::laravel::model::__RouteBinding {
+                parameter: #parameter,
+                model: ::core::stringify!(#name),
+                matches_extractor: ::laravel::model::__matches_extractor::<#name>,
+            }
+        }
 
         impl<S: #send + ::core::marker::Sync> ::laravel::axum::extract::FromRequestParts<S> for #name {
             type Rejection = ::laravel::Error;

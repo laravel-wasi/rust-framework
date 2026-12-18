@@ -117,12 +117,12 @@ pub enum Ranking {
 impl Search {
     /// The same search for `limit` results after `offset`, as a page asks for, counting every
     /// match when `count`.
-    pub(crate) fn window(&self, offset: u64, limit: u64, count: bool) -> Self {
+    pub(crate) fn window(self, offset: u64, limit: u64, count: bool) -> Self {
         Self {
             offset,
             limit: Some(limit),
             count,
-            ..self.clone()
+            ..self
         }
     }
 }
@@ -550,18 +550,11 @@ pub(crate) mod database {
     /// newest keys, in `search`'s window.
     pub(crate) fn semantic<M: Searchable>(
         base: Builder<M>,
-        index: &Index,
         filters: &[Condition],
         vector: &[f32],
         min_similarity: f64,
         search: &Search,
-    ) -> Result<Builder<M>> {
-        if index.dimensions.is_none() {
-            return Err(super::super::semantic::no_embedding_field(
-                "semantic search",
-                M::META.name,
-            ));
-        }
+    ) -> Builder<M> {
         let mut query = with_filters(base, filters)
             .similar_to(
                 col(format!("{}.{EMBEDDING_COLUMN}", M::META.table)),
@@ -573,7 +566,7 @@ pub(crate) mod database {
             query = query.offset(search.offset).limit(limit);
         }
 
-        Ok(query)
+        query
     }
 
     fn with_filters<M>(query: Builder<M>, filters: &[Condition]) -> Builder<M> {

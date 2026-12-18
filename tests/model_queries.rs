@@ -238,6 +238,15 @@ async fn scopes_and_negated_column_helpers_filter_models_and_tables(app: Applica
         })
         .await?;
 
+        let search = Some(String::from("i"));
+        let matches = Release::query()
+            .filter(Release::name.contains_if_some(&search))
+            .filter(Release::plays.eq_if_some(Some(80)))
+            .filter(Release::published_at.eq_if_some(None::<String>))
+            .pluck(Release::name)
+            .await?;
+        assert_eq!(matches, ["Hit"]);
+
         let names: Vec<String> = Release::query()
             .filter(Release::published_at.is_not_null())
             .filter(Release::id.is_not_in([quiet.id, hit.id]))

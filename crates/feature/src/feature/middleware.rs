@@ -99,7 +99,7 @@ where
             .or(MethodFilter::OPTIONS)
             .or(MethodFilter::TRACE)
             .or(MethodFilter::CONNECT);
-        self.otherwise = Some(handler.into_method_router(every_method));
+        self.otherwise = Some(handler.into_method_router(every_method).0);
         self
     }
 }

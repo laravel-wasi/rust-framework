@@ -259,7 +259,7 @@ pub fn __stamp<T: From<Timestamp>>(now: Timestamp) -> T {
 /// A type that can be a model's key.
 ///
 /// The database assigns integer keys. When a create doesn't set the key, it generates a version 7
-/// [`Uuid`](uuid::Uuid) or a [`Ulid`](ulid::Ulid). A create must always set a `String` key.
+/// [`Uuid`](uuid::Uuid) or a [`Ulid`](crate::str::Ulid). A create must always set a `String` key.
 ///
 /// A `Newtype` over one of these types can also be a key, and gets
 /// its value the same way as the type it wraps. The newtype must also implement `Eq`, `Hash`,
@@ -315,7 +315,7 @@ impl ModelKey for uuid::Uuid {
     }
 }
 
-impl ModelKey for ulid::Ulid {
+impl ModelKey for crate::str::Ulid {
     fn source() -> KeySource<Self> {
         KeySource::Generated(crate::str::ulid())
     }

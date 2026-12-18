@@ -74,7 +74,7 @@ elements!(
     serde_json::Value,
     crate::numeric::Decimal,
     uuid::Uuid,
-    ulid::Ulid,
+    crate::str::Ulid,
     std::net::IpAddr,
     std::net::Ipv4Addr,
     std::net::Ipv6Addr

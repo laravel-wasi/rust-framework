@@ -64,6 +64,34 @@ fn files(root: &TempDir) -> Vec<String> {
 }
 
 #[test]
+fn sqlite_dropping_a_transaction_after_a_constraint_error_preserves_test_fixtures() -> laravel::Result<()> {
+    let root = TempDir::new("refresh-sqlite-dropped");
+    test(async || {
+        let app = application(&sqlite(&root), users());
+        let connection = database(&app).await?;
+        connection
+            .query("INSERT INTO users (id, email) VALUES (1, 'taylor@laravel.com')")
+            .insert()
+            .await?;
+        let mut tx = connection.begin().await?;
+        tx.query("INSERT INTO users (id, email) VALUES (2, 'jane@example.com')")
+            .insert()
+            .await?;
+        let error = tx
+            .query("INSERT INTO users (id, email) VALUES (1, 'duplicate@example.com')")
+            .insert()
+            .await
+            .unwrap_err();
+        assert!(laravel::db::is_unique_violation(&error));
+        drop(tx);
+
+        assert_eq!(count(&app, "SELECT COUNT(*) FROM users WHERE id = 1").await?, 1);
+        assert_eq!(count(&app, "SELECT COUNT(*) FROM users WHERE id = 2").await?, 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn tests_that_run_one_after_another_reuse_one_migrated_database() -> laravel::Result<()> {
     let root = TempDir::new("refresh-sequential");
     let url = sqlite(&root);
@@ -436,6 +464,30 @@ fn postgres_pinned_connection_reports_stale_plan_instead_of_aborted_transaction(
         // The checkout savepoint recovers for the next query, and the evicted statement prepares cleanly.
         let after = conn.query("SELECT * FROM users").select_one().await?.unwrap();
         assert_eq!(after.try_get::<String>("role")?, "member");
+        Ok(())
+    });
+
+    drop_postgres_slots(&server, &name)?;
+    ran
+}
+
+#[cfg(feature = "database-postgres")]
+#[test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+fn postgres_pinned_connection_rolls_back_a_dropped_transaction() -> laravel::Result<()> {
+    let (server, name) = disposable(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?, "dropped");
+    let url = format!("{server}/{name}");
+
+    let ran = test(async || {
+        let app = application(&url, users());
+        let mut transaction = database(&app).await?.begin().await?;
+        transaction
+            .query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+            .insert()
+            .await?;
+        drop(transaction);
+
+        assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
         Ok(())
     });
 

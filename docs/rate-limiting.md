@@ -9,6 +9,7 @@
     - [Choosing a limit for each request](#choosing-a-limit-for-each-request)
     - [Responses](#responses)
 - [Limiting your own code](#limiting-your-own-code)
+    - [Clearing attempts](#clearing-attempts)
     - [Counting only some attempts](#counting-only-some-attempts)
     - [Outside a request](#outside-a-request)
 - [Testing](#testing)
@@ -224,12 +225,12 @@ pub async fn store(user: Authenticated<User>) -> laravel::Result<Redirect> {
 }
 ```
 
-<a name="counting-only-some-attempts"></a>
-### Counting only some attempts
+<a name="clearing-attempts"></a>
+### Clearing attempts
 
-Sometimes only failed attempts should count against a limit. On a login form, for example, you want to throttle repeated wrong passwords without counting successful logins. Call `check` to verify remaining capacity without incrementing the counter, call `hit` only when an attempt fails, and call `clear` to reset the counter on success.
+Sometimes a successful action should reset a client's rate limit. On a login form, for example, [calling `throttle` on the login attempt](authentication.md#throttling-login-attempts) clears the count when the user signs in and reports any wait as a validation error.
 
-This login handler allows 5 failed attempts per minute per email address and IP address, clearing the counter once the user signs in:
+If you'd rather return a `429` response, you may manage the count yourself. Call `rate_limit::attempt` before checking the password so concurrent requests can't slip past the limit, then call `rate_limit::clear` after login succeeds:
 
 ```rust
 use laravel::auth::Auth;
@@ -250,14 +251,11 @@ pub struct Login {
 pub async fn login(auth: Auth<User>, login: ValidRequest<Login>) -> laravel::Result<Redirect> {
     let limit = Limit::per_minute(5);
 
-    let key = format!("login:{}|{}", login.email.to_lowercase(), login.request().ip());
+    let key = format!("login:{}|{}", login.email.ascii().to_lowercase(), login.request().ip());
 
-    rate_limit::check(&key, limit).await??;
+    rate_limit::attempt(&key, limit).await??;
 
-    if let Err(error) = auth.attempt(&login.email, &login.password).await {
-        rate_limit::hit(&key, limit).await?;
-        return Err(error);
-    }
+    auth.attempt(&login.email, &login.password).await?;
 
     rate_limit::clear(&key).await?;
 
@@ -266,6 +264,52 @@ pub async fn login(auth: Auth<User>, login: ValidRequest<Login>) -> laravel::Res
 ```
 
 The handler extracts [`ValidRequest`](validation.md#reading-the-request-with-the-input) instead of `Valid` so it has access to both the validated `Login` fields and the client's IP address on the underlying request.
+
+<a name="counting-only-some-attempts"></a>
+### Counting only some attempts
+
+Other times you only want to count failed attempts without letting a valid request clear previous failures. When redeeming a coupon code, for example, valid codes shouldn't count against the user's limit, and a valid code shouldn't reset their failed guesses. Call `check` to verify remaining capacity without incrementing the counter, then call `hit` only when the attempt fails.
+
+This handler allows 5 invalid coupon codes per hour for each user:
+
+```rust
+use laravel::prelude::*;
+use laravel::rate_limit::{self, Limit};
+use laravel::validation::invalid;
+
+use crate::models::{Coupon, User};
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct RedeemCoupon {
+    #[validate(required, max_length(64))]
+    code: String,
+}
+
+pub async fn redeem(
+    user: Authenticated<User>,
+    input: Valid<RedeemCoupon>,
+) -> laravel::Result<Redirect> {
+    let limit = Limit::per_hour(5);
+
+    let key = format!("coupon-failures:{}", user.id);
+
+    rate_limit::check(&key, limit).await??;
+
+    let Some(coupon) = Coupon::query()
+        .filter(Coupon::code.eq(&input.code))
+        .first()
+        .await?
+    else {
+        rate_limit::hit(&key, limit).await?;
+        invalid!(code => "That coupon code is invalid.");
+    };
+
+    // Apply the coupon...
+
+    Ok(Redirect::back())
+}
+```
 
 <a name="outside-a-request"></a>
 ### Outside a request

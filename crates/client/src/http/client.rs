@@ -73,12 +73,11 @@ pub use self::stream::{ServerSentEvent, StreamedResponse};
 /// The [reqwest](https://docs.rs/reqwest) crate the client is built on, for naming its types in
 /// [`configure_transport`](Client::configure_transport) callbacks.
 ///
-/// TLS uses rustls with its `ring` crypto provider, which Laravel installs for the whole process
-/// unless the application installed a provider first. To use a reqwest feature that Laravel
-/// doesn't enable, add reqwest to the application's dependencies with that feature and
+/// TLS uses rustls with its `aws-lc-rs` crypto provider, which Laravel installs for the whole
+/// process unless the application installed a provider first. To use a reqwest feature that
+/// Laravel doesn't enable, add reqwest to the application's dependencies with that feature and
 /// `rustls-no-provider`, as in `reqwest = { version = "0.13", default-features = false, features
-/// = ["rustls-no-provider", "socks"] }`. Avoid reqwest's `rustls` feature, which adds the
-/// `aws-lc-rs` provider and its C library.
+/// = ["rustls-no-provider", "socks"] }`.
 #[cfg(not(all(target_arch = "wasm32", not(all(target_os = "wasi", target_env = "p2")))))]
 pub use reqwest;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

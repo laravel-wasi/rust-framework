@@ -515,7 +515,7 @@ pub async fn update(
 }
 ```
 
-The JSON value must deserialize into the flag's expected type (`"seafoam-green"` for `ButtonColor::SeafoamGreen`). An invalid JSON value returns a `422` response naming the flag without modifying the store. To list every flag defined in your application, call `feature::defined()`.
+The JSON value must deserialize into the flag's expected type (`true` for a `bool` flag, `"seafoam-green"` for `ButtonColor::SeafoamGreen`). An invalid JSON value returns a `422` response naming the flag without modifying the store. To list every flag defined in your application, call `feature::defined()`.
 
 <a name="custom-stores"></a>
 ## Custom stores

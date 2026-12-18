@@ -239,6 +239,90 @@ async fn create_table() -> laravel::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn instance_update_applies_arithmetic_to_assigned_embedded_columns() -> laravel::Result<()> {
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, db::Embed)]
+    pub struct Dimensions {
+        pub width: i64,
+        pub height: i64,
+    }
+
+    #[model(table = "parcels")]
+    pub struct Parcel {
+        pub id: i64,
+        #[embed]
+        pub size: Dimensions,
+    }
+
+    #[derive(Fill)]
+    #[fills(Parcel)]
+    struct OptionalParcel {
+        size: laravel::validation::Sometimes<Dimensions>,
+    }
+
+    let app = Application::configure()
+        .replace_env(laravel::config::Env::from_iter([("DATABASE_URL", "sqlite::memory:")]))
+        .create();
+
+    app.scope(async || {
+        db::default_connection()?
+            .schema()
+            .create("parcels", |table| {
+                table.id();
+                table.big_integer("size_width");
+                table.big_integer("size_height");
+            })
+            .await?;
+
+        let mut parcel = create!(Parcel {
+            size: (Dimensions { width: 10, height: 11 })
+        })
+        .await?;
+        let mut stale = parcel.clone();
+
+        parcel
+            .update()
+            .size(Dimensions { width: 20, height: 30 })
+            .increment(Parcel::size.height, 5)
+            .await?;
+
+        assert_eq!(parcel.size, Dimensions { width: 20, height: 35 });
+        assert_eq!(parcel.fresh().await?.expect("the parcel").size, parcel.size);
+
+        parcel
+            .update()
+            .size(Dimensions { width: 25, height: 40 })
+            .decrement(Parcel::size.height, 3)
+            .await?;
+
+        assert_eq!(parcel.size, Dimensions { width: 25, height: 37 });
+        assert_eq!(parcel.fresh().await?.expect("the parcel").size, parcel.size);
+
+        // Without an explicit assignment, arithmetic stays database-relative...
+        stale.update().increment(Parcel::size.height, 2).await?;
+        assert_eq!(stale.size, Dimensions { width: 10, height: 13 });
+        assert_eq!(
+            parcel.fresh().await?.expect("the parcel").size,
+            Dimensions { width: 25, height: 39 }
+        );
+
+        let error = Parcel::create()
+            .fill(OptionalParcel {
+                size: laravel::validation::Sometimes::Missing,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "can't create a `Parcel` without `size_width` and `size_height`; the request left out the `Sometimes` \
+             field for `size_width` and `size_height`, so declare a field that a create needs without `Sometimes`"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
 async fn columns_structs_write_each_column(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         create_table().await?;
@@ -1017,6 +1101,99 @@ async fn column_conditions_preserve_tenant_isolation_in_nested_groups(app: Appli
             .await?;
         assert_eq!(tenant2_remaining, vec!["100% Eve", "Mallory_dev", "Trent_old"]);
 
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn fill_structs_fill_json_columns_with_the_values_they_wrap() -> laravel::Result<()> {
+    use std::collections::BTreeMap;
+
+    #[model(table = "fill_json_kits")]
+    struct Kit {
+        id: i64,
+        tags: db::Json<Vec<String>>,
+        specs: db::Json<BTreeMap<String, String>>,
+        notes: Option<db::Json<Vec<String>>>,
+    }
+
+    // A form sends lists and maps as `Vec` and `BTreeMap`, which `each(..)` validates...
+    #[laravel::input(fills = Kit)]
+    #[validate(anyone)]
+    struct StoreKit {
+        #[validate(each(max_length(10)))]
+        tags: Vec<String>,
+        specs: BTreeMap<String, String>,
+        notes: Option<Vec<String>>,
+    }
+
+    let app = laravel::Application::configure()
+        .replace_env(laravel::config::Env::from_iter([("DATABASE_URL", "sqlite::memory:")]))
+        .create();
+
+    app.scope(async || -> laravel::Result<()> {
+        db::default_connection()?
+            .schema()
+            .create("fill_json_kits", |table| {
+                table.id();
+                table.json("tags");
+                table.json("specs");
+                table.json("notes").nullable();
+            })
+            .await?;
+
+        let input = StoreKit {
+            tags: vec!["rope".into(), "knot".into()],
+            specs: BTreeMap::from([("colour".to_owned(), "red".to_owned())]),
+            notes: Some(vec!["dry".into()]),
+        };
+        let kit = create!(Kit { ..input }).await?;
+        assert_eq!(kit.tags, db::Json(vec!["rope".to_owned(), "knot".to_owned()]));
+        assert_eq!(kit.specs.0.get("colour").map(String::as_str), Some("red"));
+        assert_eq!(kit.notes, Some(db::Json(vec!["dry".to_owned()])));
+
+        // Read back as stored...
+        let mut kit = Kit::find(kit.id).await?.expect("the kit");
+        assert_eq!(kit.tags.0, ["rope", "knot"]);
+
+        // Setters accept plain values, references, and `Option`s of either...
+        kit.update()
+            .tags(vec!["chain".to_owned()])
+            .notes(vec!["wet".to_owned()])
+            .await?;
+        assert_eq!(kit.tags.0, ["chain"]);
+        assert_eq!(kit.notes, Some(db::Json(vec!["wet".to_owned()])));
+
+        let borrowed_tags = vec!["belay".to_owned()];
+        let borrowed_notes = Some(vec!["checked".to_owned()]);
+        kit.update().tags(&borrowed_tags).notes(&borrowed_tags).await?;
+        assert_eq!(kit.tags.0, ["belay"]);
+        assert_eq!(kit.notes, Some(db::Json(vec!["belay".to_owned()])));
+
+        kit.update().notes(borrowed_notes.as_ref()).await?;
+        assert_eq!(kit.notes, Some(db::Json(vec!["checked".to_owned()])));
+
+        kit.update().notes(None::<Vec<String>>).await?;
+        let kit = Kit::find(kit.id).await?.expect("the kit");
+        assert_eq!(kit.tags.0, ["belay"]);
+        assert_eq!(kit.notes, None);
+
+        // Values already wrapped in `Json` still fill the column by value or by reference...
+        let wrapped = db::Json(vec!["anchor".to_owned()]);
+        let mut kit = Kit::create()
+            .tags(db::Json(vec!["anchor".to_owned()]))
+            .specs(BTreeMap::new())
+            .notes(Some(&wrapped))
+            .await?;
+        assert_eq!(kit.tags.0, ["anchor"]);
+        assert_eq!(kit.notes, Some(db::Json(vec!["anchor".to_owned()])));
+
+        kit.update().tags(&wrapped).await?;
+        assert_eq!(kit.tags.0, ["anchor"]);
+
+        update!(kit { notes: None }).await?;
+        assert_eq!(kit.notes, None);
         Ok(())
     })
     .await

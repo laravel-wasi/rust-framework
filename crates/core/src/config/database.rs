@@ -11,8 +11,11 @@ use std::fmt;
 ))]
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
+use futures_util::future::BoxFuture;
 use jiff::ZonedDateTimeArithmetic;
 
 use super::Env;
@@ -221,6 +224,9 @@ pub struct ConnectionConfig {
     /// read that runs concurrently with a write may still use a reader, so await the write first.
     /// Defaults to `true`.
     pub sticky: bool,
+    /// Returns the password for each new physical connection instead of the source's password.
+    /// Set it with [`password_provider`](Self::password_provider).
+    pub password_provider: Option<PasswordProvider>,
 }
 
 impl ConnectionConfig {
@@ -345,6 +351,7 @@ impl ConnectionConfig {
             write: None,
             read: None,
             sticky: true,
+            password_provider: None,
         }
     }
 
@@ -476,6 +483,95 @@ impl ConnectionConfig {
 
         self
     }
+
+    /// Asks `provider` for the password each time a pool opens a physical connection, instead of
+    /// using the source's password. Use it for credentials that expire, such as an RDS IAM
+    /// authentication token, or that a secrets manager rotates.
+    ///
+    /// The provider is told the host, port, and user the connection logs in to, so each reader
+    /// and writer gets its own password. It runs within the
+    /// [`acquire_timeout`](Self::acquire_timeout), and not when the pool hands out a connection
+    /// that's already open, so a password only needs to stay valid until the connection has
+    /// logged in. When the provider fails, acquiring the connection fails with its error.
+    /// PostgreSQL and MySQL connections use it; SQLite connections have no password and refuse it.
+    ///
+    /// ```
+    /// use laravel::config::database::ConnectionConfig;
+    ///
+    /// let connection = ConnectionConfig::new("postgres://app@db.internal/app")
+    ///     .password_provider(|request| async move {
+    ///         Ok(format!("token-for-{}@{}", request.username, request.host))
+    ///     });
+    ///
+    /// assert!(connection.password_provider.is_some());
+    /// ```
+    #[must_use]
+    pub fn password_provider<F, Fut>(mut self, provider: F) -> Self
+    where
+        F: Fn(PasswordRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = crate::Result<String>> + Send + 'static,
+    {
+        self.password_provider = Some(PasswordProvider::new(provider));
+
+        self
+    }
+}
+
+/// Returns the password a new physical connection logs in with. Set it with
+/// [`ConnectionConfig::password_provider`].
+///
+/// The `Debug` output shows only that there's a provider.
+#[derive(Clone)]
+pub struct PasswordProvider(Arc<dyn Fn(PasswordRequest) -> BoxFuture<'static, crate::Result<String>> + Send + Sync>);
+
+impl PasswordProvider {
+    /// Returns a provider that calls `provider` for each new physical connection.
+    pub fn new<F, Fut>(provider: F) -> Self
+    where
+        F: Fn(PasswordRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = crate::Result<String>> + Send + 'static,
+    {
+        Self(Arc::new(move |request| provider(request).boxed()))
+    }
+
+    /// Returns the password for the connection that `request` describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider's error.
+    pub fn password(&self, request: PasswordRequest) -> impl Future<Output = crate::Result<String>> + Send + use<> {
+        (self.0)(request)
+    }
+}
+
+impl fmt::Debug for PasswordProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PasswordProvider")
+    }
+}
+
+/// The server and user that a new physical connection logs in to, which a
+/// [`PasswordProvider`] returns the password for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct PasswordRequest {
+    /// The server's hostname or IP address, or the path of its Unix socket.
+    pub host: String,
+    /// The server's TCP port.
+    pub port: u16,
+    /// The user that the connection logs in as.
+    pub username: String,
+}
+
+impl PasswordRequest {
+    /// Returns a request for `username` on the server at `host` and `port`.
+    pub fn new(host: impl Into<String>, port: u16, username: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            username: username.into(),
+        }
+    }
 }
 
 impl fmt::Debug for ConnectionConfig {
@@ -491,6 +587,7 @@ impl fmt::Debug for ConnectionConfig {
             .field("write", &self.write)
             .field("read", &self.read)
             .field("sticky", &self.sticky)
+            .field("password_provider", &self.password_provider)
             .finish()
     }
 }
@@ -788,6 +885,10 @@ pub struct MySqlOptions {
     pub charset: String,
     /// Maximum prepared statements cached per physical connection. Defaults to `100`.
     pub statement_cache_capacity: usize,
+    /// Enables MySQL's `mysql_clear_password` client authentication plugin, which Amazon RDS and
+    /// Aurora IAM authentication require. Requires TLS (`SslMode::Require`, `SslMode::VerifyCa`,
+    /// or `SslMode::VerifyFull`). Defaults to `false`.
+    pub enable_cleartext_plugin: bool,
 }
 
 #[cfg(feature = "database-mysql")]
@@ -815,6 +916,7 @@ impl MySqlOptions {
             ssl_client_key: None,
             charset: "utf8mb4".into(),
             statement_cache_capacity: 100,
+            enable_cleartext_plugin: false,
         }
     }
 
@@ -889,6 +991,16 @@ impl MySqlOptions {
         self.statement_cache_capacity = capacity;
         self
     }
+
+    /// Enables or disables MySQL's `mysql_clear_password` client authentication plugin.
+    ///
+    /// Amazon RDS and Aurora IAM authentication require this plugin along with mandatory TLS
+    /// ([`SslMode::Require`], [`SslMode::VerifyCa`], or [`SslMode::VerifyFull`]).
+    #[must_use]
+    pub const fn enable_cleartext_plugin(mut self, enable: bool) -> Self {
+        self.enable_cleartext_plugin = enable;
+        self
+    }
 }
 
 #[cfg(feature = "database-mysql")]
@@ -904,6 +1016,7 @@ impl fmt::Debug for MySqlOptions {
             .field("ssl_mode", &self.ssl_mode)
             .field("charset", &self.charset)
             .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .field("enable_cleartext_plugin", &self.enable_cleartext_plugin)
             .finish_non_exhaustive()
     }
 }

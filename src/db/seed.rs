@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::DatabaseManager;
-use super::commands::{confirmed, on_database};
+use super::commands::on_database;
 use super::seeders::{__Seeder, Seeders, SeedersInternals as _, run};
 use crate::Result;
 use crate::console::ConsoleInternals as _;
@@ -45,7 +45,7 @@ impl Seed {
         if let Some(database) = &self.database {
             manager.connection(database)?;
         }
-        if !confirmed(self.force, console).await? {
+        if !console.confirm_to_proceed(self.force).await? {
             return Ok(1);
         }
 

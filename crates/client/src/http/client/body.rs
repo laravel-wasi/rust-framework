@@ -41,11 +41,11 @@ pub(super) enum Outgoing {
 impl Outgoing {
     pub(super) fn prepare(
         payload: Payload,
-        attachments: Vec<FilePart>,
+        mut parts: Vec<FilePart>,
         headers: &mut HeaderMap,
         base_path: &Path,
     ) -> Result<Self, Error> {
-        if attachments.is_empty() {
+        if parts.is_empty() {
             return Ok(match payload {
                 Payload::Empty => Self::Bytes(Bytes::new()),
                 Payload::Bytes(body) => Self::Bytes(body),
@@ -69,25 +69,18 @@ impl Outgoing {
                 )));
             }
         };
-        // The multipart encoder leaves line breaks in file names, which would let one rewrite its part's headers...
-        if let Some(part) = attachments
-            .iter()
-            .find(|part| part.attachment.file_name.contains(char::is_control))
-        {
-            return Err(Error::Invalid(InvalidRequest::new(format!(
-                "the file name of the `{}` attachment can't hold a line break or other control character",
-                part.name
-            ))));
+        for part in &mut parts {
+            // The multipart encoder leaves line breaks in file names, which would let one rewrite its part's headers...
+            if part.attachment.file_name.contains(char::is_control) {
+                return Err(Error::Invalid(InvalidRequest::new(format!(
+                    "the file name of the `{}` attachment can't hold a line break or other control character",
+                    part.name
+                ))));
+            }
+            if let Source::Path(path) = &mut part.attachment.source {
+                *path = base_path.join(&*path);
+            }
         }
-        let parts = attachments
-            .into_iter()
-            .map(|mut part| {
-                if let Source::Path(path) = &mut part.attachment.source {
-                    *path = base_path.join(&*path);
-                }
-                part
-            })
-            .collect();
         // The multipart content type carries its boundary, so it's set as the body is built...
         headers.remove(header::CONTENT_TYPE);
 

@@ -14,6 +14,7 @@ use laravel::db::{self, col};
 use laravel::http::client::{self, Request};
 use laravel::http::{Json, Request as HttpRequest};
 use laravel::model::{BelongsTo, create, model, update};
+use laravel::numeric::Decimal;
 use laravel::search::{self, Searchable};
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
@@ -78,6 +79,18 @@ pub struct Ticket {
 }
 
 impl Searchable for Ticket {}
+
+/// A model with a `Decimal` price, as the database guide recommends for money.
+#[model(searchable)]
+pub struct Product {
+    pub id: i64,
+    #[search]
+    pub name: String,
+    #[search(filterable, sortable)]
+    pub price: Decimal,
+}
+
+impl Searchable for Product {}
 
 /// A filter on a UUID key takes a `Uuid`, which every engine compares with the key its index keeps.
 async fn tickets_filter_on_their_keys() -> laravel::Result<()> {
@@ -289,6 +302,7 @@ fn typesense_settings() -> TypesenseEngine {
         protocol: "http".into(),
         api_key: Some("xyz".into()),
         embedding_model: None,
+        embedding_api_key: None,
     }
 }
 
@@ -686,6 +700,62 @@ async fn a_failed_search_points_at_the_line_that_ran_it() {
 }
 
 #[tokio::test]
+async fn a_decimal_field_is_indexed_filtered_and_sorted_as_a_number() {
+    let directory = crate::support::TempDir::new("search-decimal");
+    let app = app(&directory, typesense()).await;
+    app.scope(async || {
+        db::default_connection()?
+            .schema()
+            .create("products", |table| {
+                table.id();
+                table.string("name");
+                table.decimal("price", 8, 2);
+            })
+            .await?;
+        let http = client::fake()
+            .with(
+                "typesense.test:8108/collections/products/documents/import*",
+                client::sequence()
+                    .push(404)
+                    .push(client::response().body("{\"success\":true}\n")),
+            )
+            .with(
+                "typesense.test:8108/collections/products/documents/search*",
+                json!({ "hits": [{ "document": { "id": "1" } }], "found": 1 }),
+            )
+            .with("*", json!({}))
+            .prevent_stray_requests();
+
+        create!(Product {
+            name: "Desk lamp",
+            price: "19.99".parse::<Decimal>()?
+        })
+        .await?;
+        let found = Product::search("lamp")
+            .filter(Product::price.le(Decimal::from(25)))
+            .order_by(Product::price.asc())
+            .keys()
+            .await?;
+        assert_eq!(found, [1]);
+
+        let sent = http.sent();
+        let fields = &sent[1].json::<Value>()?["fields"];
+        assert_eq!(
+            fields[1],
+            json!({ "name": "price", "type": "float", "facet": true, "optional": false, "sort": true })
+        );
+        let line: Value = serde_json::from_slice(sent[2].body().strip_suffix(b"\n").unwrap())?;
+        assert_eq!(line, json!({ "id": "1", "name": "Desk lamp", "price": 19.99 }));
+        let search = query(&sent[3]);
+        assert_eq!(search["filter_by"], "price:<=25.0");
+        assert_eq!(search["sort_by"], "price:asc");
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn typesense_creates_the_collection_on_the_first_write_and_reads_text_keys() {
     let directory = crate::support::TempDir::new("search-typesense");
     let app = app(&directory, typesense()).await;
@@ -802,6 +872,69 @@ async fn typesense_creates_the_collection_on_the_first_write_and_reads_text_keys
         ["DELETE /collections/articles/documents"]
     );
     assert_eq!(query(&sent[0]), BTreeMap::from([("truncate".into(), "true".into())]));
+}
+
+/// A hosted model, such as OpenAI's, embeds with the API key that `search:index` gives
+/// Typesense in the `embedding` field's model configuration. Typesense masks the key when it
+/// describes the collection, and refuses the same key sent again, so a second run sends nothing.
+#[tokio::test]
+async fn typesense_embeds_with_a_hosted_model_and_its_api_key() {
+    let directory = crate::support::TempDir::new("search-typesense-hosted-model");
+    let settings = TypesenseEngine::from_env(&Env::from_iter([
+        ("TYPESENSE_HOST", "typesense.test"),
+        ("TYPESENSE_API_KEY", "xyz"),
+        ("TYPESENSE_EMBEDDING_MODEL", "openai/text-embedding-3-small"),
+        ("TYPESENSE_EMBEDDING_API_KEY", "sk-live-1234"),
+    ]));
+    assert!(!format!("{settings:?}").contains("sk-live-1234"), "{settings:?}");
+    let app = app(&directory, EngineConfig::Typesense(settings)).await;
+    let http = app
+        .scope(async || {
+            client::fake()
+                .with(
+                    "typesense.test:8108/collections/articles",
+                    client::sequence().push(404).push(json!({ "fields": [
+                        { "name": "title", "type": "string" },
+                        { "name": "body", "type": "string" },
+                        { "name": "published", "type": "bool" },
+                        { "name": "rank", "type": "int64" },
+                        {
+                            "name": "embedding",
+                            "type": "float[]",
+                            "embed": {
+                                "from": ["title", "body"],
+                                "model_config": { "model_name": "openai/text-embedding-3-small", "api_key": "sk-li*******" },
+                            },
+                        },
+                    ] })),
+                )
+                .with("*", json!({}))
+                .prevent_stray_requests()
+        })
+        .await;
+
+    app.command("search:index Article").await.assert_successful();
+    app.command("search:index Article").await.assert_successful();
+    let sent = http.sent();
+    assert_eq!(
+        sent.iter().map(path).collect::<Vec<_>>(),
+        [
+            "GET /collections/articles",
+            "POST /collections",
+            "GET /collections/articles"
+        ]
+    );
+    assert_eq!(
+        sent[1].json::<Value>().unwrap()["fields"][4],
+        json!({
+            "name": "embedding",
+            "type": "float[]",
+            "embed": {
+                "from": ["title", "body"],
+                "model_config": { "model_name": "openai/text-embedding-3-small", "api_key": "sk-live-1234" },
+            },
+        })
+    );
 }
 
 #[tokio::test]
@@ -2115,7 +2248,7 @@ mod live {
 
     /// A prefix no other run shares, so a run only touches the indexes it creates.
     fn prefix() -> String {
-        format!("omega_rust_test_{}_", ulid::Ulid::new().to_string().to_lowercase())
+        format!("omega_rust_test_{}_", ulid::Ulid::generate().to_string().to_lowercase())
     }
 
     fn var(name: &str) -> String {
@@ -2283,6 +2416,7 @@ mod live {
             protocol: url.scheme().into(),
             api_key: Some(var("LARAVEL_TEST_TYPESENSE_KEY")),
             embedding_model: embedding_model.map(Into::into),
+            embedding_api_key: None,
         })
     }
 
@@ -2543,6 +2677,25 @@ mod live {
         .await;
     }
 
+    /// Write four articles, three of them about carbonara. None of them says pasta.
+    async fn write_carbonara_articles() -> laravel::Result<()> {
+        for (title, body, published, rank) in [
+            ("Hello World", "A first post.", true, 1),
+            ("Carbonara at home", "Guanciale, eggs, and pecorino.", true, 2),
+            ("Weeknight dinners", "Carbonara takes fifteen minutes.", true, 3),
+            ("Draft about carbonara", "Unfinished.", false, 4),
+        ] {
+            create!(Article {
+                title,
+                body,
+                published,
+                rank
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Search articles by meaning with the engine's own embedding model, after `prepare` sets
     /// up anything the engine needs beyond `search:index`. None of the articles says pasta, and
     /// the two about cooking carbonara mean it.
@@ -2552,20 +2705,7 @@ mod live {
         cleaning(&app, &["Article"], async {
             app.command("search:index Article").await.assert_successful();
             prepare(&app).await;
-            for (title, body, published, rank) in [
-                ("Hello World", "A first post.", true, 1),
-                ("Carbonara at home", "Guanciale, eggs, and pecorino.", true, 2),
-                ("Weeknight dinners", "Carbonara takes fifteen minutes.", true, 3),
-                ("Draft about carbonara", "Unfinished.", false, 4),
-            ] {
-                create!(Article {
-                    title,
-                    body,
-                    published,
-                    rank
-                })
-                .await?;
-            }
+            write_carbonara_articles().await?;
 
             eventually((4, names(["Carbonara at home", "Weeknight dinners"])), async || {
                 let mut found = Article::search("pasta recipes")
@@ -2671,6 +2811,43 @@ mod live {
             &prefix(),
             async |_: &Application| {},
         )
+        .await;
+    }
+
+    /// Typesense embeds with OpenAI's `text-embedding-3-small`, with the API key that
+    /// `search:index` gives it. The model ranks the three carbonara articles above the other four
+    /// by meaning, in an order of its own.
+    #[tokio::test]
+    #[ignore = "requires LARAVEL_TEST_TYPESENSE_URL and LARAVEL_TEST_TYPESENSE_KEY pointing to a Typesense server, and LARAVEL_TEST_OPENAI_KEY for an OpenAI account"]
+    async fn typesense_embeds_with_a_hosted_model() {
+        let EngineConfig::Typesense(settings) = typesense_engine(Some("openai/text-embedding-3-small")) else {
+            unreachable!()
+        };
+        let engine = EngineConfig::Typesense(TypesenseEngine {
+            embedding_api_key: Some(var("LARAVEL_TEST_OPENAI_KEY")),
+            ..settings
+        });
+        let directory = crate::support::TempDir::new("search-live-hosted");
+        let app = live_app(&directory, engine, &prefix()).await;
+        cleaning(&app, &["Article"], async {
+            app.command("search:index Article").await.assert_successful();
+            write_carbonara_articles().await?;
+            app.command("search:import Article").await.assert_successful();
+            // Running it again on a collection that exists changes nothing...
+            app.command("search:index Article").await.assert_successful();
+
+            let found = Article::search("pasta recipes").semantic().get().await?;
+            eprintln!("the semantic search for pasta recipes found {:?}", titles(&found));
+            let mut found = titles(&found);
+            found.truncate(3);
+            found.sort_unstable();
+            assert_eq!(
+                found,
+                ["Carbonara at home", "Draft about carbonara", "Weeknight dinners"]
+            );
+            assert!(Article::search("pasta recipes").get().await?.is_empty());
+            Ok(())
+        })
         .await;
     }
 

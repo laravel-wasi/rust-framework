@@ -1,5 +1,6 @@
 //! Typed columns, such as `User::email` as a `Column<User, String>`.
 
+use std::borrow::Borrow;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -169,6 +170,20 @@ impl<M, T> Column<M, T> {
             Some(typed) => condition.typed(Arc::new(typed)),
             None => condition,
         }
+    }
+
+    /// Matches the supplied value with [`eq`](Self::eq), or skips the filter for `None`.
+    ///
+    /// ```
+    /// # use laravel::model::model;
+    /// # #[model] pub struct Post { pub id: i64, pub published: bool }
+    /// let posts = Post::query().filter(Post::published.eq_if_some(Some(false)));
+    /// ```
+    pub fn eq_if_some(self, value: Option<impl ComparableTo<T>>) -> Option<Condition>
+    where
+        T: Send + Sync + 'static,
+    {
+        value.map(|value| self.eq(value))
     }
 
     /// Matches rows where the column doesn't equal `value`.
@@ -432,6 +447,18 @@ impl<M, T: __Text> Column<M, T> {
     /// As with [`Self::starts_with`], the `%` and `_` characters in `text` match only themselves.
     pub fn contains(self, text: impl AsRef<str>) -> Condition {
         self.expr().like_text("%", text.as_ref(), "%")
+    }
+
+    /// Matches literal text with [`contains`](Self::contains) when supplied, or skips the filter for `None`.
+    ///
+    /// ```
+    /// # use laravel::model::model;
+    /// # #[model] pub struct Post { pub id: i64, pub title: String }
+    /// let search = Some(String::from("100%"));
+    /// let posts = Post::query().filter(Post::title.contains_if_some(&search));
+    /// ```
+    pub fn contains_if_some<S: AsRef<str>>(self, text: impl Borrow<Option<S>>) -> Option<Condition> {
+        self.expr().contains_if_some(text)
     }
 }
 

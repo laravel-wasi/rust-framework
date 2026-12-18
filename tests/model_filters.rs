@@ -1,5 +1,5 @@
 use crate::support::on_each_database;
-use laravel::config::database::ConnectionConfig;
+use laravel::config::database::{ConnectionConfig, Endpoint};
 use laravel::db;
 use laravel::model::{
     BelongsTo, BelongsToMany, HasMany, HasManyThrough, HasOne, Relation, create, join_row, joined, model, update,
@@ -335,11 +335,12 @@ async fn a_filtered_has_many_loads_counts_and_filters_only_its_rows(app: Applica
 
         let id = |user: &User| user.id;
         let authors = User::query()
-            .has(User::published_posts)
+            .with_required(User::published_posts)
             .order_by(User::id)
             .get()
             .await?;
         assert_eq!(ids(&authors, id), [1, 3]);
+        assert_eq!(titles(&authors[0].published_posts), ["hello", "world"]);
         let unpublished = User::query().doesnt_have(User::published_posts).get().await?;
         assert_eq!(ids(&unpublished, id), [2]);
         let drafted = User::query()
@@ -372,10 +373,11 @@ async fn a_filtered_has_many_loads_counts_and_filters_only_its_rows(app: Applica
             .await?;
         assert_eq!(titles(&either), ["hello"], "the filter stays outside the caller's `|`");
         let constrained = User::query()
-            .with(User::published_posts.query(|posts| posts.filter(Post::title.ne("world"))))
-            .find_or_fail(1)
+            .with_required_where(User::published_posts, Post::title.eq("hello") | Post::title.eq("draft"))
+            .get()
             .await?;
-        assert_eq!(titles(&constrained.published_posts), ["hello"]);
+        assert_eq!(ids(&constrained, id), [1]);
+        assert_eq!(titles(&constrained[0].published_posts), ["hello"]);
 
         let renamed = update!(taylor.published_posts() { title: "renamed" }).await?;
         assert_eq!(renamed, 2);
@@ -544,9 +546,62 @@ async fn a_filtered_belongs_to_many_reads_and_writes_only_its_join_rows(app: App
         );
         assert_eq!(taylor.admin_roles().count().await?, 2);
 
+        let changes = taylor.admin_roles().attach_missing(&deploys).await?;
+        assert_eq!(changes.attached, [3]);
+        assert_eq!(taylor.admin_roles().count().await?, 3);
+        assert_eq!(taylor.roles().count().await?, 4);
+
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn many_to_many_writes_read_links_from_the_writer() -> laravel::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let reader = format!("sqlite://{}?mode=rwc", dir.path().join("reader.sqlite").display());
+    let writer = format!("sqlite://{}?mode=rwc", dir.path().join("writer.sqlite").display());
+    app(ConnectionConfig::new(&reader)).scope(seed).await?;
+    let primary = app(ConnectionConfig::new(&writer));
+    primary
+        .scope(async || {
+            seed().await?;
+            let user = User::find_or_fail(1).await?;
+            user.admin_roles().attach(3).await?;
+            user.roles()
+                .update_join_row(1, joined!(Membership { level: "member" }))
+                .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    // The replica still lists role 1 as admin and doesn't know about role 3 yet.
+    let split = app(ConnectionConfig::new(writer).read(Endpoint::new(reader)));
+    let changes = split
+        .scope(async || {
+            let user = User::find_or_fail(1).await?;
+            assert_eq!(levels(&user).await?, ["1:admin", "2:member"]);
+            user.roles().sync([1, 2]).await
+        })
+        .await?;
+
+    // A separate request starts on the replica again, even with sticky reads enabled.
+    let detached = split
+        .scope(async || {
+            let user = User::find_or_fail(1).await?;
+            user.admin_roles().detach(1).await
+        })
+        .await?;
+    assert_eq!(changes.detached, [3]);
+    assert_eq!(detached, 0);
+
+    primary
+        .scope(async || {
+            let user = User::find_or_fail(1).await?;
+            assert_eq!(levels(&user).await?, ["1:member", "2:member"]);
+            Ok(())
+        })
+        .await
 }
 
 /// Each of `user`'s join rows, as the role's key and the row's level, such as `1:admin`.

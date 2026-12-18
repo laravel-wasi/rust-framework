@@ -87,7 +87,7 @@ pub(super) fn sanitize(sql: &str, driver: Driver) -> Option<String> {
 
 /// Where the string quoted by `quote` at `start` ends, after its closing quote. A doubled quote
 /// continues the string, as does a backslash escape when `backslashes` allows it.
-fn string_end(bytes: &[u8], start: usize, quote: u8, backslashes: bool) -> Option<usize> {
+pub(super) fn string_end(bytes: &[u8], start: usize, quote: u8, backslashes: bool) -> Option<usize> {
     let mut i = start + 1;
     while i < bytes.len() {
         match bytes[i] {

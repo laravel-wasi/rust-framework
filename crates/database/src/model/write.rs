@@ -17,7 +17,7 @@ use super::update::Updates;
 use super::{Column, ColumnsOf, Model};
 use crate::Result;
 use crate::auth::RememberToken;
-use crate::db::{Builder, Condition, IntoCondition, IntoExpr, Values};
+use crate::db::{Builder, Condition, IntoExpr, Json, Values};
 use crate::hash::{Password, PasswordHash};
 use crate::numeric::Decimal;
 use crate::time::{Timestamp, ZonedDateTime};
@@ -84,6 +84,9 @@ impl<M: FillTarget, T: FillRef<M> + Sync> Fill<M> for &T {
 /// - A [`RememberToken`] column accepts a `String`, `&str`, or `&String`.
 /// - An [`Encrypted`](crate::crypt::Encrypted) column accepts the plain value or a reference to
 ///   one, and stores its ciphertext. An `Encrypted<String>` column also accepts a `&str`.
+/// - A [`Json<T>`](crate::db::Json) column accepts the `T` it wraps or a reference to one, so a
+///   fill struct's `Vec<String>` fills a `Json<Vec<String>>` column. An `Option<Json<T>>` column
+///   also accepts an `Option<T>` or `Option<&T>`.
 ///
 /// An `Option<T>` column accepts each of these. It also accepts an `Option` of a reference to a
 /// `T`, a `&str`, a `&[u8]`, or a `ZonedDateTime`, such as `profile.nickname.as_deref()` or
@@ -92,7 +95,7 @@ impl<M: FillTarget, T: FillRef<M> + Sync> Fill<M> for &T {
 #[diagnostic::on_unimplemented(
     message = "a `{Self}` can't fill a `{T}` column",
     label = "expected a value of the column's type",
-    note = "a column takes its own type or a reference to it, `&str` or `Cow<str>` for `String`, `&[u8]` for `Vec<u8>`, `ZonedDateTime` or `&ZonedDateTime` for `Timestamp`, a `String` or `Password` for `PasswordHash`, a `String` for `RememberToken`, or the plain value for `Encrypted<T>`; an `Option` column also takes these, or an `Option` of a reference, `&str`, `&[u8]`, or `ZonedDateTime`"
+    note = "a column takes its own type or a reference to it, `&str` or `Cow<str>` for `String`, `&[u8]` for `Vec<u8>`, `ZonedDateTime` or `&ZonedDateTime` for `Timestamp`, a `String` or `Password` for `PasswordHash`, a `String` for `RememberToken`, the plain value for `Encrypted<T>`, or the value a `Json<T>` wraps; an `Option` column also takes these, or an `Option` of a reference, `&str`, `&[u8]`, or `ZonedDateTime`"
 )]
 pub trait FillValue<T>: Send {
     /// Resolves the column's value.
@@ -130,6 +133,46 @@ impl<T: Clone + Send + Sync + 'static> FillValue<Option<T>> for &T {
 impl<T: Clone + Send + Sync + 'static> FillValue<Option<T>> for Option<&T> {
     fn fill(self) -> impl Future<Output = Result<Option<T>>> + Send + 'static {
         FillValue::<Option<T>>::fill(self.cloned())
+    }
+}
+
+/// A JSON column accepts the value it wraps or a reference to one, so a form's `Vec<String>` or
+/// `BTreeMap` fills a `Json<Vec<String>>` or `Json<BTreeMap<..>>` column through a fill struct.
+impl<T: Send + 'static> FillValue<Json<T>> for T {
+    async fn fill(self) -> Result<Json<T>> {
+        Ok(Json(self))
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> FillValue<Json<T>> for &T {
+    fn fill(self) -> impl Future<Output = Result<Json<T>>> + Send + 'static {
+        FillValue::<Json<T>>::fill(self.clone())
+    }
+}
+
+/// An `Option` JSON column accepts the value it wraps, a reference to one, and an `Option` of
+/// either.
+impl<T: Send + 'static> FillValue<Option<Json<T>>> for T {
+    async fn fill(self) -> Result<Option<Json<T>>> {
+        Ok(Some(Json(self)))
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> FillValue<Option<Json<T>>> for &T {
+    fn fill(self) -> impl Future<Output = Result<Option<Json<T>>>> + Send + 'static {
+        FillValue::<Option<Json<T>>>::fill(self.clone())
+    }
+}
+
+impl<T: Send + 'static> FillValue<Option<Json<T>>> for Option<T> {
+    async fn fill(self) -> Result<Option<Json<T>>> {
+        Ok(self.map(Json))
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> FillValue<Option<Json<T>>> for Option<&T> {
+    fn fill(self) -> impl Future<Output = Result<Option<Json<T>>>> + Send + 'static {
+        FillValue::<Option<Json<T>>>::fill(self.cloned())
     }
 }
 
@@ -260,7 +303,7 @@ impl FillValue<Option<Timestamp>> for Option<ZonedDateTime> {
 #[diagnostic::on_unimplemented(
     message = "a `{Self}` can't update a `{T}` column",
     label = "expected a value of the column's type",
-    note = "a column takes its own type or a reference to it, `&str` or `Cow<str>` for `String`, `&[u8]` for `Vec<u8>`, `ZonedDateTime` or `&ZonedDateTime` for `Timestamp`, a `String` or `Password` for `PasswordHash`, a `String` for `RememberToken`, or the plain value for `Encrypted<T>`; an `Option` column also takes these, or an `Option` of a reference, `&str`, `&[u8]`, or `ZonedDateTime`; `+=` and `-=` take a number, or a `Newtype` that implements `Add` and `Sub`"
+    note = "a column takes its own type or a reference to it, `&str` or `Cow<str>` for `String`, `&[u8]` for `Vec<u8>`, `ZonedDateTime` or `&ZonedDateTime` for `Timestamp`, a `String` or `Password` for `PasswordHash`, a `String` for `RememberToken`, the plain value for `Encrypted<T>`, or the value a `Json<T>` wraps; an `Option` column also takes these, or an `Option` of a reference, `&str`, `&[u8]`, or `ZonedDateTime`; `+=` and `-=` take a number, or a `Newtype` that implements `Add` and `Sub`"
 )]
 pub trait UpdateValue<T>: Send {
     #[doc(hidden)]
@@ -333,6 +376,8 @@ pub struct Assignments<M> {
 pub(super) trait Assign<M>: Send {
     fn column(&self) -> &'static str;
 
+    fn columns(&self, columns: &mut Vec<&'static str>);
+
     fn duplicate(&self) -> Box<dyn Assign<M>>;
 
     fn put(self: Box<Self>, draft: &mut Draft<M>);
@@ -348,6 +393,10 @@ struct Assigned<M, C: ColumnsOf<M>> {
 impl<M: 'static, C: ColumnsOf<M>> Assign<M> for Assigned<M, C> {
     fn column(&self) -> &'static str {
         self.columns.__name()
+    }
+
+    fn columns(&self, columns: &mut Vec<&'static str>) {
+        self.columns.__names(columns);
     }
 
     fn duplicate(&self) -> Box<dyn Assign<M>> {
@@ -377,7 +426,7 @@ impl<M: Model> Assignments<M> {
     /// leaves the column unchanged when the request left the field out.
     pub fn __sometimes<C: ColumnsOf<M>, V: FillValue<C::Value>>(&mut self, column: C, value: Sometimes<V>) {
         match value {
-            Sometimes::Missing => self.left_out.push(column.__name()),
+            Sometimes::Missing => column.__names(&mut self.left_out),
             Sometimes::Present(value) => self.__set(column, value),
         }
     }
@@ -536,22 +585,27 @@ pub fn __destroy<M: Model>(
     }
 }
 
+/// Reads `model`'s row from the writer, as `__refresh` also does, so a lagging replica can't
+/// return an old row.
 #[doc(hidden)]
 #[track_caller]
 pub fn __fresh<M: Model>(model: &M) -> impl Future<Output = Result<Option<M>>> + Send + use<M> {
-    query_of(model).find(key_of(model))
+    query_of(model).use_write_connection().find(key_of(model))
 }
 
 #[doc(hidden)]
 #[track_caller]
-pub fn __refresh<M: Model>(model: &M) -> impl Future<Output = Result<M>> + Send + use<M> {
-    query_of(model).find_or_fail(key_of(model))
+pub fn __refresh<M: Model>(
+    model: &M,
+    relations: &dyn Fn(Builder<M>) -> Builder<M>,
+) -> impl Future<Output = Result<M>> + Send + use<M> {
+    relations(query_of(model).called_at(Location::caller()).use_write_connection()).find_or_fail(key_of(model))
 }
 
 #[doc(hidden)]
 #[track_caller]
-pub fn __first_or_create<M: Model>(condition: impl IntoCondition, values: impl IntoCreate<M>) -> FindOrCreate<M> {
-    let (create, query) = find_or_create(condition, values, Location::caller());
+pub fn __first_or_create<M: Model>(condition: impl Into<Condition>, values: impl IntoCreate<M>) -> FindOrCreate<M> {
+    let (create, query) = find_or_create(condition.into(), values, Location::caller());
     let existing = query.first();
     FindOrCreate(Box::pin(async move {
         match existing.await? {
@@ -563,8 +617,8 @@ pub fn __first_or_create<M: Model>(condition: impl IntoCondition, values: impl I
 
 #[doc(hidden)]
 #[track_caller]
-pub fn __update_or_create<M: Model>(condition: impl IntoCondition, values: impl IntoCreate<M>) -> FindOrCreate<M> {
-    let (create, query) = find_or_create(condition, values, Location::caller());
+pub fn __update_or_create<M: Model>(condition: impl Into<Condition>, values: impl IntoCreate<M>) -> FindOrCreate<M> {
+    let (create, query) = find_or_create(condition.into(), values, Location::caller());
     let existing = query.first();
     FindOrCreate(Box::pin(async move {
         if let Some(mut model) = existing.await? {
@@ -588,14 +642,13 @@ pub fn __update_or_create<M: Model>(condition: impl IntoCondition, values: impl 
 /// Returns the create that a find-or-create runs when `condition` matches no row, starting from
 /// the condition's equalities, and the query that looks the row up on the writer connection.
 fn find_or_create<M: Model>(
-    condition: impl IntoCondition,
+    condition: Condition,
     values: impl IntoCreate<M>,
     location: &'static Location<'static>,
 ) -> (CreateBuilder<M>, Builder<M>) {
-    let condition = condition.into_condition();
     let create = values
         .__into_create(location)
-        .with_attributes(attributes(condition.as_ref()));
+        .with_attributes(attributes(Some(&condition)));
     let query = __query::<M>()
         .called_at(location)
         .use_write_connection()
@@ -608,6 +661,24 @@ fn find_or_create<M: Model>(
 ///
 /// Await it to get the model, or call [`found_or_created`](Self::found_or_created) to also learn
 /// whether the call inserted the row.
+///
+/// Both methods require a lookup condition, so passing an optional condition doesn't compile:
+///
+/// ```compile_fail,E0277
+/// # use laravel::model::{create, model};
+/// # #[model] pub struct User { pub id: i64, pub name: String }
+/// # async fn example(id: Option<i64>, name: String) -> laravel::Result<()> {
+/// let _ = User::update_or_create(id.map(|id| User::id.eq(id)), create!(User { name })).await?;
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail,E0277
+/// # use laravel::model::{create, model};
+/// # #[model] pub struct User { pub id: i64, pub name: String }
+/// # async fn example(id: Option<i64>, name: String) -> laravel::Result<()> {
+/// let _ = User::first_or_create(id.map(|id| User::id.eq(id)), create!(User { name })).await?;
+/// # Ok(()) }
+/// ```
 #[must_use = "a find-or-create does nothing until it's awaited"]
 pub struct FindOrCreate<M>(BoxFuture<'static, Result<FoundOrCreated<M>>>);
 

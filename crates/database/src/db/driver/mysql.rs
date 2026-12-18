@@ -2,12 +2,13 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::time::Duration;
 
 use futures_util::stream::BoxStream;
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
-use mysql_async::consts::{ColumnFlags, ColumnType};
+use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
 use mysql_async::prelude::Queryable as _;
 use mysql_async::{
     ClientIdentity, Conn, DriverError, Error as MyError, IoError, OptsBuilder, Params, Row as NativeRow, SslOpts,
@@ -31,6 +32,13 @@ pub(crate) struct MySqlConn {
 impl MySqlConn {
     pub(crate) async fn connect(options: &MySqlOptions, deadline: laravel_rt::Instant) -> Result<Self, DatabaseError> {
         crate::tls::install_crypto_provider();
+
+        if options.enable_cleartext_plugin && matches!(options.ssl_mode, SslMode::Disable | SslMode::Prefer) {
+            return Err(DatabaseError::Tls(
+                "`enable_cleartext_plugin` requires `SslMode::Require`, `SslMode::VerifyCa`, or `SslMode::VerifyFull`"
+                    .into(),
+            ));
+        }
 
         if deadline.saturating_duration_since(laravel_rt::Instant::now()).is_zero() {
             return Err(DatabaseError::PoolTimedOut);
@@ -63,15 +71,20 @@ impl MySqlConn {
             broken: false,
         };
 
-        wrapper.execute_simple("SET time_zone = '+00:00'").await?;
-        if !options.charset.eq_ignore_ascii_case("utf8mb4") && !options.charset.is_empty() {
-            let safe_charset = options.charset.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if safe_charset {
-                wrapper
-                    .execute_simple(&format!("SET NAMES {}", options.charset))
-                    .await?;
+        laravel_rt::timeout_at(deadline, async {
+            wrapper.execute_simple("SET time_zone = '+00:00'").await?;
+            if !options.charset.eq_ignore_ascii_case("utf8mb4") && !options.charset.is_empty() {
+                let safe_charset = options.charset.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if safe_charset {
+                    wrapper
+                        .execute_simple(&format!("SET NAMES {}", options.charset))
+                        .await?;
+                }
             }
-        }
+            Ok::<_, DatabaseError>(())
+        })
+        .await
+        .map_err(|_| DatabaseError::PoolTimedOut)??;
 
         Ok(wrapper)
     }
@@ -84,8 +97,17 @@ impl MySqlConn {
         self.conn.ping().await.map_err(|error| self.record_error(error))
     }
 
+    pub(crate) async fn transaction_active(&mut self) -> Result<bool, DatabaseError> {
+        // An error clears the last OK packet, so ping for fresh status flags without running SQL...
+        self.ping().await?;
+        Ok(self
+            .conn
+            .last_ok_packet()
+            .is_some_and(|packet| packet.status_flags().contains(StatusFlags::SERVER_STATUS_IN_TRANS)))
+    }
+
     pub(crate) async fn close(self) {
-        let _ = self.conn.disconnect().await;
+        let _ = laravel_rt::timeout(Duration::from_secs(2), self.conn.disconnect()).await;
     }
 
     pub(crate) async fn execute_simple(&mut self, sql: &str) -> Result<DriverResult, DatabaseError> {
@@ -102,6 +124,8 @@ impl MySqlConn {
                     break;
                 }
             }
+            // An empty result can still hold an error from the next result set...
+            query_result.drop_result().await?;
             Ok(last)
         }
         .await;
@@ -262,11 +286,12 @@ impl MySqlConn {
 
         let stream = futures_util::stream::try_unfold(result, |mut result| async move {
             loop {
-                match result.next().await {
-                    Ok(Some(row)) => return Ok(Some((DriverRow::MySql(MySqlRow(row)), result))),
-                    Ok(None) if !result.is_empty() => continue,
-                    Ok(None) => return Ok(None),
-                    Err(error) => return Err(map_mysql_error(error)),
+                if let Some(row) = result.next().await.map_err(map_mysql_error)? {
+                    return Ok(Some((DriverRow::MySql(MySqlRow(row)), result)));
+                }
+                if result.is_empty() {
+                    result.drop_result().await.map_err(map_mysql_error)?;
+                    return Ok(None);
                 }
             }
         });
@@ -288,7 +313,10 @@ impl MySqlConn {
         let (stmt, cached) = self.prepare_for(sql, params, persistent).await?;
         let outcome: Result<T, MyError> = async {
             let mut result = self.conn.exec_iter(&stmt, Params::Positional(encoded)).await?;
-            consume(&mut result).await
+            let value = consume(&mut result).await?;
+            // Closing an uncached statement would otherwise consume any pending error...
+            result.drop_result().await?;
+            Ok(value)
         }
         .await;
         let outcome = outcome.map_err(|error| self.record_error(error));
@@ -304,26 +332,21 @@ impl MySqlConn {
         params: &[Value<'static>],
         persistent: bool,
     ) -> Result<(Statement, bool), DatabaseError> {
-        let prepared_sql = rewrite_vector_placeholders(sql, params);
-        if persistent && self.statements.is_enabled() {
-            if let Some(stmt) = self.statements.get(sql, params) {
-                return Ok((stmt.clone(), true));
-            }
-            let stmt = match self.conn.prep(prepared_sql.as_ref()).await {
-                Ok(stmt) => stmt,
-                Err(error) => return Err(self.record_error(error)),
-            };
-            if let Some(evicted) = self.statements.insert(sql, params, stmt.clone()) {
-                let _ = self.conn.close(evicted).await;
-            }
-            return Ok((stmt, true));
+        let cached = persistent && self.statements.is_enabled();
+        if cached && let Some(stmt) = self.statements.get(sql, params) {
+            return Ok((stmt.clone(), true));
         }
 
-        let stmt = match self.conn.prep(prepared_sql.as_ref()).await {
-            Ok(stmt) => stmt,
-            Err(error) => return Err(self.record_error(error)),
-        };
-        Ok((stmt, false))
+        let prepared_sql = rewrite_vector_placeholders(sql, params);
+        let stmt = self
+            .conn
+            .prep(prepared_sql.as_ref())
+            .await
+            .map_err(|error| self.record_error(error))?;
+        if cached && let Some(evicted) = self.statements.insert(sql, params, stmt.clone()) {
+            let _ = self.conn.close(evicted).await;
+        }
+        Ok((stmt, cached))
     }
 
     fn record_error(&mut self, error: MyError) -> DatabaseError {
@@ -359,6 +382,9 @@ fn build_opts(options: &MySqlOptions, ssl: Option<SslOpts>) -> OptsBuilder {
 
     if let Some(ssl) = ssl {
         builder = builder.ssl_opts(ssl);
+        if options.enable_cleartext_plugin {
+            builder = builder.enable_cleartext_plugin(true);
+        }
     }
 
     builder
@@ -795,81 +821,36 @@ fn rewrite_vector_placeholders<'a>(sql: &'a str, params: &[Value<'static>]) -> C
 
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 16);
+    let mut start = 0;
     let mut i = 0;
-    let mut param_index = 0;
+    let mut params = params.iter();
     while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' => {
+        match &bytes[i..] {
+            [b'\'' | b'"' | b'`', ..] => {
                 let quote = bytes[i];
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(bytes.len());
-                    } else if bytes[i] == quote {
-                        i += 1;
-                        if bytes.get(i) == Some(&quote) {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push_str(&sql[start..i]);
+                i = crate::db::sanitize::string_end(bytes, i, quote, quote != b'`').unwrap_or(sql.len());
             }
-            b'`' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'`' {
-                        i += 1;
-                        if bytes.get(i) == Some(&b'`') {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push_str(&sql[start..i]);
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                let start = i;
+            [b'-', b'-', ..] | [b'#', ..] => {
                 i += sql[i..].find('\n').unwrap_or(sql.len() - i);
-                out.push_str(&sql[start..i]);
             }
-            b'#' => {
-                let start = i;
-                i += sql[i..].find('\n').unwrap_or(sql.len() - i);
-                out.push_str(&sql[start..i]);
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                let start = i;
+            [b'/', b'*', ..] => {
                 i = match sql[i + 2..].find("*/") {
                     Some(end) => i + 2 + end + 2,
                     None => sql.len(),
                 };
-                out.push_str(&sql[start..i]);
             }
-            b'?' => {
-                if matches!(params.get(param_index), Some(Value::Vector(_))) {
+            [b'?', ..] => {
+                if matches!(params.next(), Some(Value::Vector(_))) {
+                    out.push_str(&sql[start..i]);
                     out.push_str("UNHEX(?)");
-                } else {
-                    out.push('?');
+                    start = i + 1;
                 }
-                param_index += 1;
                 i += 1;
             }
-            _ => {
-                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
-                out.push_str(&sql[i..i + ch_len]);
-                i += ch_len;
-            }
+            _ => i += 1,
         }
     }
+    out.push_str(&sql[start..]);
     Cow::Owned(out)
 }
 
@@ -898,5 +879,26 @@ mod tests {
 
         let plain: [Value<'static>; 2] = [Value::Text(Some(Cow::Borrowed("a"))), Value::BigInteger(Some(1))];
         assert!(matches!(rewrite_vector_placeholders(sql2, &plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn cleartext_plugin_is_enabled_only_when_requested_with_tls() {
+        let mut options = MySqlOptions::new().ssl_mode(SslMode::VerifyFull);
+        let ssl = build_ssl_opts(&options, SslMode::VerifyFull).unwrap();
+        assert!(!mysql_async::Opts::from(build_opts(&options, Some(ssl.clone()))).enable_cleartext_plugin());
+
+        options.enable_cleartext_plugin = true;
+        assert!(mysql_async::Opts::from(build_opts(&options, Some(ssl))).enable_cleartext_plugin());
+        assert!(!mysql_async::Opts::from(build_opts(&options, None)).enable_cleartext_plugin());
+    }
+
+    #[tokio::test]
+    async fn connect_refuses_cleartext_plugin_without_required_tls() {
+        for mode in [SslMode::Disable, SslMode::Prefer] {
+            let options = MySqlOptions::new().ssl_mode(mode).enable_cleartext_plugin(true);
+            let deadline = laravel_rt::Instant::now() + Duration::from_secs(1);
+            let error = MySqlConn::connect(&options, deadline).await.err().unwrap();
+            assert!(matches!(error, DatabaseError::Tls(_)), "{mode:?}: {error}");
+        }
     }
 }

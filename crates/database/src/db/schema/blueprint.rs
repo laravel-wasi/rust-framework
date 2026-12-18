@@ -300,6 +300,20 @@ impl Blueprint {
             name,
             Type::Timestamp {
                 precision: self.time_precision,
+                time_zone: false,
+            },
+        )
+    }
+
+    /// Add a timestamp column with a time zone, which is `timestamp with time zone` on PostgreSQL,
+    /// such as for a table that another application also uses. On other databases, it is the same
+    /// as [`Self::timestamp`].
+    pub fn timestamp_tz(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
+        self.column(
+            name,
+            Type::Timestamp {
+                precision: self.time_precision,
+                time_zone: true,
             },
         )
     }
@@ -324,10 +338,27 @@ impl Blueprint {
         }
     }
 
+    /// Add nullable `created_at` and `updated_at` columns, as [`Self::timestamps`] does, with the
+    /// type of [`Self::timestamp_tz`].
+    pub fn timestamps_tz(&mut self) -> Timestamps<'_> {
+        let start = self.columns.len();
+        self.timestamp_tz("created_at").nullable();
+        self.timestamp_tz("updated_at").nullable();
+        Timestamps {
+            columns: &mut self.columns[start..],
+        }
+    }
+
     /// Add a nullable `deleted_at` timestamp column, for models that mark a row as deleted by
     /// setting the column instead of deleting the row.
     pub fn soft_deletes(&mut self) -> &mut ColumnDefinition {
         self.timestamp("deleted_at").nullable()
+    }
+
+    /// Add a nullable `deleted_at` column, as [`Self::soft_deletes`] does, with the type of
+    /// [`Self::timestamp_tz`].
+    pub fn soft_deletes_tz(&mut self) -> &mut ColumnDefinition {
+        self.timestamp_tz("deleted_at").nullable()
     }
 
     /// Add a year column, which is `year` on MySQL and MariaDB and an integer on other databases.
@@ -908,7 +939,7 @@ impl ColumnDefinition {
     /// column keeps, up to 6. On a float column, set the number of bits of its mantissa instead.
     pub fn precision(&mut self, digits: u8) -> &mut Self {
         match &mut self.kind {
-            Type::DateTime { precision } | Type::Time { precision, .. } | Type::Timestamp { precision } => {
+            Type::DateTime { precision } | Type::Time { precision, .. } | Type::Timestamp { precision, .. } => {
                 *precision = digits;
             }
             Type::Float(precision) => *precision = digits,
@@ -1096,6 +1127,7 @@ pub(crate) enum Type {
     },
     Timestamp {
         precision: u8,
+        time_zone: bool,
     },
     Year,
     Binary {

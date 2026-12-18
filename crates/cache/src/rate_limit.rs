@@ -168,8 +168,7 @@ pub async fn attempt(key: &str, limit: Limit) -> Result<Result<Quota, TooManyAtt
 
 /// Say whether an attempt for the key would be within the limit, without counting one.
 ///
-/// Returns the [`Quota`] left now, or [`TooManyAttempts`]. Count the attempt later with [`hit`],
-/// such as only when a login fails.
+/// Returns the [`Quota`] left now, or [`TooManyAttempts`]. Count the attempt later with [`hit`].
 ///
 /// # Errors
 ///
@@ -432,17 +431,24 @@ impl LimitInternals for Limit {
 
 /// What Laravel's own crates read from a [`TooManyAttempts`] error.
 ///
-/// The `laravel` crate doesn't export this trait, so applications can't call this method.
+/// The `laravel` crate doesn't export this trait, so applications can't call these methods.
 pub trait TooManyAttemptsInternals {
+    /// The wait to show the client, rounded up to whole seconds.
+    fn retry_after_seconds(&self) -> u64;
+
     /// The headers of the error's response.
     fn headers(&self) -> HeaderMap;
 }
 
 impl TooManyAttemptsInternals for TooManyAttempts {
-    fn headers(&self) -> HeaderMap {
-        let seconds = u64::try_from(self.retry_after.as_millis().div_ceil(1_000))
+    fn retry_after_seconds(&self) -> u64 {
+        u64::try_from(self.retry_after.as_nanos().div_ceil(1_000_000_000))
             .unwrap_or(u64::MAX)
-            .max(1);
+            .max(1)
+    }
+
+    fn headers(&self) -> HeaderMap {
+        let seconds = self.retry_after_seconds();
         let now = crate::clock::system_now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();

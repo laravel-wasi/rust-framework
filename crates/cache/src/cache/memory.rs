@@ -96,15 +96,7 @@ impl Store for MemoryStore {
     }
 
     async fn add(&self, key: &str, value: String, ttl: Duration) -> Result<bool> {
-        let now = crate::clock::system_now();
-        let mut entries = self.entries();
-        if entries.live(key, now).is_some() {
-            return Ok(false);
-        }
-
-        entries.insert(key, value, ttl, now);
-
-        Ok(true)
+        self.compare_and_swap(key, None, value, ttl).await
     }
 
     async fn increment(&self, key: &str, by: i64) -> Result<Option<i64>> {

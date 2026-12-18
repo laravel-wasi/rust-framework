@@ -101,17 +101,20 @@ where
                 ),
             }
         };
-        let Some(column) = M::META.columns.iter().find(|column| column.field == field) else {
+
+        find_by_field::<M>(field, "username", login).await
+    }
+
+    async fn find_by_email(&self, email: &str) -> Result<Option<M>> {
+        let Some(field) = M::EMAIL else {
             return Err(crate::error::fail(format!(
-                "`{}`'s username field, `{field}`, isn't a column",
+                "`model::Users` finds `{}` by email for password resets: add an `email` field, or mark the email \
+                 field with `#[auth(email)]`",
                 M::META.name
             )));
         };
 
-        __query::<M>()
-            .filter(col(format!("{}.{}", M::META.table, column.name)).eq(login.to_owned()))
-            .first()
-            .await
+        find_by_field::<M>(field, "email", email).await
     }
 
     async fn update_password(&self, user: &M, password: &PasswordHash) -> Result<()> {
@@ -153,4 +156,18 @@ where
     fn __resolve(_: Container) -> impl Future<Output = Result<Arc<Self>>> + Send {
         std::future::ready(Ok(Arc::new(Self(PhantomData))))
     }
+}
+
+async fn find_by_field<M: Model>(field: &str, kind: &str, value: &str) -> Result<Option<M>> {
+    let Some(column) = M::META.columns.iter().find(|column| column.field == field) else {
+        return Err(crate::error::fail(format!(
+            "`{}`'s {kind} field, `{field}`, isn't a column",
+            M::META.name
+        )));
+    };
+
+    __query::<M>()
+        .filter(col(format!("{}.{}", M::META.table, column.name)).eq(value.to_owned()))
+        .first()
+        .await
 }

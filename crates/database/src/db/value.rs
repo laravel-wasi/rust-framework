@@ -4,9 +4,9 @@ use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
+use crate::str::Ulid;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::{Timestamp, ZonedDateTime};
-use ulid::Ulid;
 use uuid::Uuid;
 
 use crate::numeric::Decimal;

@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ::redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig, MultiplexedConnection};
 use ::redis::cluster::ClusterClient;
@@ -376,6 +376,8 @@ impl Connection {
             "redis",
             otel.name = tracing::field::Empty,
             otel.kind = "client",
+            sentry.name = tracing::field::Empty,
+            sentry.op = "db.redis",
             otel.status_code = tracing::field::Empty,
             db.system.name = "redis",
             db.operation.name = tracing::field::Empty,
@@ -383,6 +385,7 @@ impl Connection {
         if !span.is_disabled() {
             let command = cmd.map_or_else(|| "PIPELINE".to_owned(), command_name);
             span.record("otel.name", command.as_str());
+            span.record("sentry.name", command.as_str());
             span.record("db.operation.name", command.as_str());
         }
 
@@ -506,25 +509,47 @@ struct Server {
 /// The connection that commands share, and when the server last answered on it.
 struct SharedConnection {
     manager: ConnectionManager,
-    answered_at: Mutex<tokio::time::Instant>,
+    answered_at: Mutex<Moment>,
 }
 
 impl SharedConnection {
     fn answered(&self) {
-        *self.answered_at.lock().unwrap_or_else(PoisonError::into_inner) = tokio::time::Instant::now();
+        *self.answered_at.lock().unwrap_or_else(PoisonError::into_inner) = Moment::now();
     }
 
     fn idle_for(&self) -> Duration {
         self.answered_at
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .elapsed()
+            .elapsed(Moment::now())
     }
 }
 
 /// How long the shared connection may go without an answer before it's pinged ahead of the next command.
 /// Keep this below the ten-second idle timeout of hibernating Valkey caches on Laravel Cloud.
 const PING_IDLE_AFTER: Duration = Duration::from_secs(5);
+
+/// A point in time on both clocks so suspend and checkpoint restores that pause `Instant` still count.
+#[derive(Clone, Copy)]
+struct Moment {
+    monotonic: tokio::time::Instant,
+    system: SystemTime,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Self {
+            monotonic: tokio::time::Instant::now(),
+            system: SystemTime::now(),
+        }
+    }
+
+    fn elapsed(self, now: Self) -> Duration {
+        let monotonic = now.monotonic.saturating_duration_since(self.monotonic);
+        let system = now.system.duration_since(self.system).unwrap_or_default();
+        monotonic.max(system)
+    }
+}
 
 impl Server {
     fn new(url: &str, config: &ConnectionConfig) -> RedisResult<Self> {
@@ -601,7 +626,7 @@ impl Server {
 
             Arc::new(SharedConnection {
                 manager,
-                answered_at: Mutex::new(tokio::time::Instant::now()),
+                answered_at: Mutex::new(Moment::now()),
             })
         });
 
@@ -755,5 +780,21 @@ mod tests {
         assert!(!is_read(::redis::cmd("SET").arg("name").arg("Taylor")));
         assert!(!is_read(::redis::cmd("INCR").arg("visits")));
         assert!(!is_read(::redis::cmd("EVALSHA").arg("abc").arg(0)));
+    }
+
+    #[test]
+    fn moment_elapsed_counts_suspended_time_and_ignores_backward_clock_steps() {
+        let now = Moment::now();
+        let before_suspend = Moment {
+            monotonic: now.monotonic,
+            system: now.system - Duration::from_mins(5),
+        };
+        assert_eq!(before_suspend.elapsed(now), Duration::from_mins(5));
+
+        let after_step_back = Moment {
+            monotonic: now.monotonic + Duration::from_mins(2),
+            system: now.system - Duration::from_hours(1),
+        };
+        assert_eq!(now.elapsed(after_step_back), Duration::from_mins(2));
     }
 }

@@ -76,11 +76,11 @@ zeroize.workspace = true
 bcrypt.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rustls.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs", "prefer-post-quantum"] }
 tokio = { workspace = true, features = ["fs", "net", "process", "rt-multi-thread", "signal"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
-rustls.workspace = true
+rustls = { workspace = true, features = ["ring"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "wasi", target_env = "p2"))'.dependencies]
 tokio = { workspace = true, features = ["net"] }

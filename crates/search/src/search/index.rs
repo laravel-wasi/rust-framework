@@ -97,7 +97,7 @@ pub enum Kind {
     Text,
     /// A signed or unsigned integer.
     Integer,
-    /// An `f32` or `f64`.
+    /// An `f32`, `f64`, or `Decimal`, stored as a JSON number.
     Float,
     /// A `bool`.
     Bool,
@@ -145,7 +145,7 @@ pub trait __Document {
 #[diagnostic::on_unimplemented(
     message = "`#[search]` can't index a field of type `{Self}`",
     label = "a field marked `#[search(..)]`",
-    note = "a searchable field is a `String`, an integer, a float, a `bool`, a `Timestamp`, a `Date`, a `Uuid`, a `Ulid`, or an `Option` of one; remove the mark from other fields"
+    note = "a searchable field is a `String`, an integer, a float, a `Decimal`, a `bool`, a `Timestamp`, a `Date`, a `Uuid`, a `Ulid`, or an `Option` of one; remove the mark from other fields"
 )]
 pub trait __FieldType {
     const KIND: Kind;
@@ -173,11 +173,12 @@ kinds! {
     Integer: i8, i16, i32, i64, u8, u16, u32, u64 => |number| Json::Number((*number).into());
     Float: f32 => |number| float_json(f64::from(*number));
     Float: f64 => |number| float_json(*number);
+    Float: crate::numeric::Decimal => |number| number.to_f64().map_or(Json::Null, float_json);
     Bool: bool => |value| Json::Bool(*value);
     Timestamp: jiff::Timestamp => |time| json(&Value::Timestamp(Some(*time)));
     Date: jiff::civil::Date => |date| json(&Value::Date(Some(*date)));
     Id: uuid::Uuid => |id| Json::String(id.to_string());
-    Id: ulid::Ulid => |id| Json::String(id.to_string());
+    Id: laravel_core::str::Ulid => |id| Json::String(id.to_string());
 }
 
 fn float_json(value: f64) -> Json {
@@ -307,6 +308,10 @@ pub(crate) fn json(value: &Value<'_>) -> Json {
         Value::UnsignedInteger(value) => number(*value),
         Value::Real(value) => value.map_or(Json::Null, |value| float_json(f64::from(value))),
         Value::Double(value) => value.map_or(Json::Null, float_json),
+        Value::Decimal(value) => value
+            .as_deref()
+            .and_then(crate::numeric::Decimal::to_f64)
+            .map_or(Json::Null, float_json),
         Value::Text(value) => text(value.as_deref()),
         Value::Timestamp(value) => number(value.map(|time| time.as_second())),
         Value::Date(value) => number(value.and_then(|date| {

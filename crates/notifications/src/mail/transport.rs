@@ -116,6 +116,8 @@ impl Mailer {
             target: MAIL_TARGET,
             "mail",
             otel.name = "mail.send",
+            sentry.name = "mail.send",
+            sentry.op = "mail.send",
             otel.kind = "client",
             otel.status_code = tracing::field::Empty,
             mail.mailer = %self.name,

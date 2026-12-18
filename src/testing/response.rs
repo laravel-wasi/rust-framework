@@ -23,7 +23,7 @@ use crate::foundation::Application;
 use crate::head::AssertableHeadInternals as _;
 #[cfg(feature = "inertia")]
 use crate::head::HeadConfigInternals as _;
-use crate::html::escape;
+use crate::html::{decode, escape, start_tag};
 use crate::http::IntoStatusCode;
 use crate::routing::{HandlerId, RouteHandler};
 use crate::url::{InvalidSignature, RouteParams};
@@ -279,6 +279,11 @@ impl TestResponse {
         decrypted.unwrap_or_else(|| cookie.value().to_owned())
     }
 
+    /// The raw response body, without decoding it as text.
+    pub fn bytes(&self) -> &Bytes {
+        &self.body
+    }
+
     /// The response's body as text, with invalid UTF-8 replaced by `�`.
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
@@ -380,6 +385,18 @@ impl TestResponse {
             self.summary()
         );
         self
+    }
+
+    /// Assert an empty `204` response with both Precognition success headers.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the assertion fails.
+    #[track_caller]
+    pub fn assert_successful_precognition(&self) -> &Self {
+        self.assert_no_content()
+            .assert_header("precognition", "true")
+            .assert_header("precognition-success", "true")
     }
 
     /// Assert a successful status, which is any `2xx` status.
@@ -563,14 +580,21 @@ impl TestResponse {
     }
 
     /// Assert a redirect back, as [`assert_redirect_back`](Self::assert_redirect_back) does, with
-    /// no validation errors in the session.
+    /// no validation errors in the session, for any form.
     ///
     /// # Panics
     ///
     /// Panics when the assertion fails, or the request has no `Referer` header.
     #[track_caller]
     pub fn assert_redirect_back_without_errors(&self) -> &Self {
-        self.assert_redirect_back().assert_valid(&[])
+        self.assert_redirect_back().assert_valid(&[]);
+        if let Some(form) = self.named_form_with_errors() {
+            panic!(
+                "unexpected validation errors in the `{form}` form\n\n{}",
+                self.summary()
+            );
+        }
+        self
     }
 
     /// Assert a redirect to a [signed URL](crate::url::signed_route) of the route that `handler`
@@ -692,18 +716,24 @@ impl TestResponse {
     }
 
     /// Assert that a header's value contains the text, such as `charset=utf-8` in a
-    /// `content-type`.
+    /// `content-type`. When the response sends the header more than once, as with a `vary`
+    /// header from both CORS and Precognition, one of its values must contain the text.
     ///
     /// # Panics
     ///
     /// Panics when the assertion fails.
     #[track_caller]
     pub fn assert_header_contains(&self, name: &str, text: &str) -> &Self {
-        let actual = self.header(name);
+        let values: Vec<&str> = self
+            .headers
+            .get_all(name)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
         assert!(
-            actual.is_some_and(|actual| actual.contains(text)),
+            values.iter().any(|value| value.contains(text)),
             "expected the `{name}` header to contain `{text}`, but it's {}\n\n{}",
-            quoted(actual),
+            quoted_values(&values),
             self.summary()
         );
         self
@@ -826,6 +856,74 @@ impl TestResponse {
         assert!(
             !self.text().contains(markup),
             "expected the response not to contain `{markup}`\n\n{}",
+            self.summary()
+        );
+        self
+    }
+
+    /// Assert that the body's text contains the text.
+    ///
+    /// The body is compared without its tags and comments, with its character references decoded
+    /// and each run of whitespace read as one space. For example,
+    /// `assert_see_text("Taylor Otwell")` matches `<h1>Taylor <em>Otwell</em></h1>`. Nothing takes
+    /// a tag's place, so `<p>One</p><p>Two</p>` reads `OneTwo`. The contents of every element
+    /// count, those of `script` and `style` included. A text that is empty or only whitespace
+    /// always passes.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the assertion fails.
+    #[track_caller]
+    pub fn assert_see_text(&self, text: &str) -> &Self {
+        assert!(
+            visible_text(&self.text()).contains(&collapse(text)),
+            "expected the response to contain the text `{text}`\n\n{}",
+            self.summary()
+        );
+        self
+    }
+
+    /// Assert that the body's text contains the texts in the given order.
+    ///
+    /// Each text matches as it does with [`assert_see_text`](Self::assert_see_text), and is
+    /// looked for after the end of the one before it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the assertion fails.
+    #[track_caller]
+    pub fn assert_see_text_in_order(&self, texts: &[&str]) -> &Self {
+        let body = visible_text(&self.text());
+        let mut rest = body.as_str();
+        for text in texts {
+            let wanted = collapse(text);
+            let Some(position) = rest.find(&wanted) else {
+                panic!(
+                    "expected the response to contain the texts {texts:?} in order, but not `{text}` after those before it\n\n{}",
+                    self.summary()
+                );
+            };
+            rest = &rest[position + wanted.len()..];
+        }
+        self
+    }
+
+    /// Assert that the body's text doesn't contain the text.
+    ///
+    /// The text matches as it does with [`assert_see_text`](Self::assert_see_text), and a text
+    /// that is empty or only whitespace always passes. Since the body's tags are removed before
+    /// it is compared, this doesn't show that a value was escaped. To assert that markup is
+    /// absent, use [`assert_dont_see_html`](Self::assert_dont_see_html).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the assertion fails.
+    #[track_caller]
+    pub fn assert_dont_see_text(&self, text: &str) -> &Self {
+        let wanted = collapse(text);
+        assert!(
+            wanted.is_empty() || !visible_text(&self.text()).contains(&wanted),
+            "expected the response not to contain the text `{text}`\n\n{}",
             self.summary()
         );
         self
@@ -2086,6 +2184,18 @@ fn quoted(value: Option<&str>) -> String {
     value.map_or_else(|| "missing".to_owned(), |value| format!("`{value}`"))
 }
 
+fn quoted_values(values: &[&str]) -> String {
+    if values.is_empty() {
+        return "missing".to_owned();
+    }
+
+    values
+        .iter()
+        .map(|value| format!("`{value}`"))
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
 fn has_errors(forms: &Value) -> bool {
     forms.as_object().is_some_and(|forms| {
         forms
@@ -2101,6 +2211,36 @@ fn find(body: &str, text: &str) -> Option<(usize, usize)> {
         body.find(text).map(|at| (at, text.len())),
     ];
     found.into_iter().flatten().min_by_key(|(at, _)| *at)
+}
+
+/// The text of some markup: without its tags and comments, with its character references decoded
+/// and each run of whitespace as one space. Markup that never closes takes the rest with it.
+fn visible_text(markup: &str) -> String {
+    let mut text = String::with_capacity(markup.len());
+    let mut rest = markup;
+    while let Some(start) = rest.find('<') {
+        text.push_str(&rest[..start]);
+        rest = &rest[start..];
+
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
+        } else if rest.starts_with("<!") || rest.starts_with("<?") || rest.starts_with("</") {
+            rest = rest.find('>').map_or("", |end| &rest[end + 1..]);
+        } else if rest[1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            rest = start_tag(&rest[1..]).1;
+        } else {
+            text.push('<');
+            rest = &rest[1..];
+        }
+    }
+    text.push_str(rest);
+
+    collapse(&decode(&text))
+}
+
+/// The text with its whitespace trimmed and each run of it as one space.
+fn collapse(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The file name in an `attachment` disposition. This is the exact `filename*` when the

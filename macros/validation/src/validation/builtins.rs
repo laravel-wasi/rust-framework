@@ -134,8 +134,8 @@ pub(super) const BUILTINS: &[Builtin] = {
         rule("ends_with", Choices),
         rule("doesnt_start_with", Choices),
         rule("doesnt_end_with", Choices),
-        rule("one_of", Choices),
-        rule("not_one_of", Choices),
+        rule("one_of", ChoiceList),
+        rule("not_one_of", ChoiceList),
         rule("digits_between", Range),
         rule("file", Bare),
         rule("image", Bare),
@@ -158,6 +158,7 @@ pub(super) enum Arguments {
     Reference,
     References,
     Choices,
+    ChoiceList,
     Values,
     Schemes,
     Number,
@@ -181,7 +182,7 @@ impl Arguments {
             Self::Reference => format!("expected `{name}(other_field)`"),
             Self::References => format!("expected `{name}(other_field, ...)`"),
             Self::Choices => format!("expected `{name}(\"value\", ...)`"),
-            Self::Values => format!("expected `{name}(value, ...)`"),
+            Self::ChoiceList | Self::Values => format!("expected `{name}([value, ...])`"),
             Self::Schemes => format!("expected `{name}` or `{name}(\"https\", ...)`"),
             Self::Bounds => format!("expected `{name}(1, 10)`"),
             Self::Places => format!("expected `{name}(2)` or `{name}(2, 4)`"),
@@ -333,13 +334,18 @@ impl Arguments {
                 let resolved = reference(&other, target.fields)?;
                 quote!(#rule::#ident(#resolved, #value))
             }
-            (Self::Values, Shape::Listed(content)) => {
-                let values = content.parse_terminated(Expr::parse, Token![,]).map_err(fix)?;
-                if values.is_empty() {
+            (Self::ChoiceList | Self::Values, Shape::Listed(content)) => {
+                let values: syn::ExprArray = content.parse().map_err(fix)?;
+                content.parse::<Option<Token![,]>>()?;
+                if values.elems.is_empty() || !content.is_empty() {
                     return Err(usage(span));
                 }
-                let values = values.iter();
-                quote!(#rule::#ident([#(::laravel::validation::__private::value(#values)),*]))
+                if matches!(self, Self::ChoiceList) {
+                    quote!(#rule::#ident(#values))
+                } else {
+                    let values = values.elems.iter();
+                    quote!(#rule::#ident([#(::laravel::validation::__private::value(#values)),*]))
+                }
             }
             (Self::Lookup | Self::UniqueLookup, Shape::Listed(content)) => {
                 let (table, typed) = if content.peek(LitStr) {
@@ -575,6 +581,9 @@ impl VisitMut for RouteModels {
             _ => None,
         };
         let parameter = match call.args.iter().collect::<Vec<_>>()[..] {
+            [] => model
+                .as_ref()
+                .map(|ty| quote!(<#ty as ::laravel::routing::RouteModel>::PARAMETER)),
             [
                 Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Str(parameter),
@@ -617,20 +626,25 @@ fn parse_ignore(input: ParseStream<'_>, typed: Option<&syn::ExprPath>) -> syn::R
         syn::parenthesized!(content in input);
         arguments = strings(&content)?;
     }
-    let (ignore, column) = match (source.to_string().as_str(), &model, arguments.as_slice()) {
-        ("user", None, []) => (quote!(.ignore_user()), None),
-        ("user", None, [column]) => (quote!(.ignore_user()), Some(column)),
-        ("route", None, [parameter]) if typed.is_some() && !parameter.value().is_empty() => {
-            let typed = typed.expect("checked above");
-            (quote!(.__ignore_route_of(#typed, #parameter)), None)
-        }
-        ("route", None, _) => {
+    let (ignore, column) = match (source.to_string().as_str(), &model, typed, arguments.as_slice()) {
+        ("user", None, _, []) => (quote!(.ignore_user()), None),
+        ("user", None, _, [column]) => (quote!(.ignore_user()), Some(column)),
+        ("route", None, Some(typed), []) => (quote!(.__ignore_route_of(#typed, ::core::option::Option::None)), None),
+        ("route", None, Some(typed), [parameter]) if !parameter.value().is_empty() => (
+            quote!(.__ignore_route_of(#typed, ::core::option::Option::Some(#parameter))),
+            None,
+        ),
+        ("route", None, None, _) => {
             return Err(syn::Error::new(
                 source.span(),
                 "name the model that the route parameter binds, as in `route::<Team>(\"team\")`",
             ));
         }
-        ("route", Some(model), [parameter]) if !parameter.value().is_empty() => {
+        ("route", Some(model), _, []) => (
+            quote!(.ignore_route::<#model>(<#model as ::laravel::routing::RouteModel>::PARAMETER)),
+            None,
+        ),
+        ("route", Some(model), _, [parameter]) if !parameter.value().is_empty() => {
             (quote!(.ignore_route::<#model>(#parameter)), None)
         }
         _ => return Err(expected(source.span())),

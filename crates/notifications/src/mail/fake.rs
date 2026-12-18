@@ -4,7 +4,7 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use super::{Email, MailManager, Mailable};
+use super::{Address, Email, MailManager, Mailable};
 use crate::context::{Context, Internals};
 use crate::testing::fake_stack::{FakeGuard, FakeStack};
 use crate::time::ExactDuration;
@@ -99,6 +99,21 @@ impl MailFake {
         self.assert_sent_where::<M>(|_| true)
     }
 
+    /// Assert that a sent mailable of this type lists the address in `To`, ignoring case and display name.
+    ///
+    /// ```no_run
+    /// # use laravel::mail::{self, Message};
+    /// # let mail = mail::fake();
+    /// mail.assert_sent_to::<Message>("taylor@laravel.com");
+    /// ```
+    ///
+    /// # Panics
+    /// Panics when no sent email of this type lists the recipient in `To`.
+    #[track_caller]
+    pub fn assert_sent_to<M: Mailable>(&self, recipient: impl Into<Address>) -> &Self {
+        self.assert_to::<M>("sent", &self.sent::<M>(), recipient)
+    }
+
     /// Assert that a sent mailable of this type matches the predicate.
     ///
     /// The predicate reads the email, and reads the mailable through
@@ -137,6 +152,21 @@ impl MailFake {
     #[track_caller]
     pub fn assert_queued<M: Mailable>(&self) -> &Self {
         self.assert_queued_where::<M>(|_| true)
+    }
+
+    /// Assert that a queued mailable of this type lists the address in `To`, ignoring case and display name.
+    ///
+    /// ```no_run
+    /// # use laravel::mail::{self, Message};
+    /// # let mail = mail::fake();
+    /// mail.assert_queued_to::<Message>("taylor@laravel.com");
+    /// ```
+    ///
+    /// # Panics
+    /// Panics when no queued email of this type lists the recipient in `To`.
+    #[track_caller]
+    pub fn assert_queued_to<M: Mailable>(&self, recipient: impl Into<Address>) -> &Self {
+        self.assert_to::<M>("queued", &self.queued::<M>(), recipient)
     }
 
     /// Assert that a queued mailable of this type matches the predicate.
@@ -202,6 +232,23 @@ impl MailFake {
             .collect();
 
         matching.into_iter()
+    }
+
+    #[track_caller]
+    fn assert_to<M: Mailable>(
+        &self,
+        delivery: &str,
+        emails: &[impl Deref<Target = Email>],
+        recipient: impl Into<Address>,
+    ) -> &Self {
+        let recipient = recipient.into();
+        assert!(
+            emails.iter().any(|email| email.has_to(recipient.email())),
+            "no `{}` was {delivery} to {recipient}; recorded email: {:?}",
+            type_name::<M>(),
+            self.recorded(),
+        );
+        self
     }
 
     #[track_caller]

@@ -268,12 +268,18 @@ struct Clear {
     /// The queue to clear, instead of the connection's.
     #[arg(long, value_name = "QUEUE")]
     queue: Option<String>,
+    /// Clear without asking for confirmation in production.
+    #[arg(long)]
+    force: bool,
 }
 
 #[crate::console::command]
 impl Clear {
-    async fn handle(self, manager: Inject<QueueManager>, console: &mut Console) -> Result<()> {
+    async fn handle(self, manager: Inject<QueueManager>, console: &mut Console) -> Result<u8> {
         let (connection, queue) = manager.route(self.connection.as_deref(), self.queue.as_deref())?;
+        if !console.confirm_to_proceed(self.force).await? {
+            return Ok(1);
+        }
         let deleted = manager.driver(&connection).await?.clear(&queue).await?;
 
         match deleted {
@@ -281,6 +287,6 @@ impl Clear {
             1 => console.success(format!("1 job cleared from `{connection}:{queue}`.")),
             deleted => console.success(format!("{deleted} jobs cleared from `{connection}:{queue}`.")),
         }
-        Ok(())
+        Ok(0)
     }
 }

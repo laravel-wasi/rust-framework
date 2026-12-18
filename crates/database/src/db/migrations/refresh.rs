@@ -22,9 +22,9 @@ use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::Migrations;
 use super::database::drop_all;
 use super::schema_dump::{SchemaDumps, SchemaFile};
-use super::{Migrations, Migrator};
 use crate::Result;
 #[cfg(feature = "database-mysql")]
 use crate::config::database::MySqlOptions;
@@ -131,7 +131,7 @@ pub async fn refresh(
 
     let connection = Connection::new(Arc::clone(&entry));
     let Some(slot) = &refresh.slot else {
-        build(&connection, &target).await?;
+        migrations.apply(connection, target.dump.as_ref()).await?;
         manager.add_seeded(run_seed(seed).await?);
         return Ok(());
     };
@@ -165,21 +165,6 @@ pub async fn refresh(
 struct Build<'a> {
     migrations: &'a Migrations,
     dump: Option<SchemaFile>,
-}
-
-/// Load the schema dump into a new database, then run the pending migrations.
-async fn build(connection: &Connection, build: &Build<'_>) -> Result<()> {
-    let migrator = Migrator {
-        connection: connection.clone(),
-        migrations: build.migrations,
-    };
-    if let Some(dump) = &build.dump
-        && !migrator.has_run().await?
-    {
-        migrator.load_schema(dump).await?;
-    }
-    migrator.migrate(|_| {}).await?;
-    Ok(())
 }
 
 /// A hash of the builds of the crates that registered migrations, which changes whenever one of
@@ -269,7 +254,7 @@ async fn rebuild(
 ) -> Result<()> {
     #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
     {
-        let migrator = Migrator {
+        let migrator = super::Migrator {
             connection: connection.clone(),
             migrations: build.migrations,
         };
@@ -278,7 +263,7 @@ async fn rebuild(
         }
     }
     drop_all(connection).await?;
-    self::build(connection, build).await?;
+    build.migrations.apply(connection.clone(), build.dump.as_ref()).await?;
     let seeded = Vec::from_iter(run_seed(seed).await?).join(",");
     connection
         .query("CREATE TABLE refreshed_database (fingerprint VARCHAR(16) NOT NULL, seeded TEXT NOT NULL)")
@@ -300,9 +285,9 @@ struct Slot {
 }
 
 impl Drop for Slot {
-    /// Closing the file isn't enough: a process another test is spawning holds a copy of the file
-    /// between its fork and its exec, which keeps the lock, so the next test would skip this slot.
     fn drop(&mut self) {
+        // Explicit `LOCK_UN` releases the `flock` even while a sibling thread's `fork()` holds a...
+        // duplicate descriptor before `execve()`...
         let _ = self.lock.unlock();
     }
 }
@@ -494,4 +479,71 @@ fn is_in_memory(entry: &Entry) -> bool {
     }
     let _ = entry;
     false
+}
+
+#[cfg(all(test, unix, feature = "database-sqlite"))]
+mod tests {
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::config::database::{ConnectionConfig, Database as DatabaseConfig};
+
+    #[test]
+    fn releasing_a_slot_unlocks_it_while_another_thread_spawns_subprocesses() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("laravel-slot-unlock-{}.sqlite", std::process::id()));
+        let mut config = DatabaseConfig {
+            default: "primary".into(),
+            ..DatabaseConfig::default()
+        };
+        config.add_connection("primary", ConnectionConfig::new(format!("sqlite://{}", path.display())));
+        let manager = DatabaseManager::new(&config, std::env::temp_dir());
+        let entry = manager.entry("primary")?;
+        let expected = path.with_file_name(format!("laravel-slot-unlock-{}_unit_1.sqlite", std::process::id()));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_spawner = Arc::clone(&stop);
+        let spawner = std::thread::spawn(move || {
+            while !stop_spawner.load(Ordering::Relaxed) {
+                let mut child = Command::new("true")
+                    .env("LARAVEL_SLOT_TEST", "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("`true` should spawn");
+                let _ = child.wait();
+            }
+        });
+
+        let mut outcome = Ok(());
+        for iteration in 0..5_000 {
+            let slot = Slot::lease(&entry, true, None)?.expect("file-backed SQLite uses a slot");
+            let Source::Sqlite(options) = &*slot.source else {
+                unreachable!("SQLite slot produces a SQLite source");
+            };
+            if options.filename != expected {
+                outcome = Err(format!(
+                    "iteration {iteration} leased {} instead of {}",
+                    options.filename.display(),
+                    expected.display()
+                ));
+                break;
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        spawner.join().expect("spawner thread should finish");
+
+        let lock_dir = std::env::temp_dir().join("laravel-rust-test-databases");
+        let key = Database::of(&entry)?.key();
+        let _ = std::fs::remove_file(lock_dir.join(format!("{key}-unit_1.lock")));
+        let _ = std::fs::remove_file(lock_dir.join(format!("{key}-unit_2.lock")));
+
+        if let Err(message) = outcome {
+            panic!("{message}");
+        }
+        Ok(())
+    }
 }

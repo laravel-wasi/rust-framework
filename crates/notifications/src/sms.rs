@@ -65,6 +65,8 @@ async fn deliver(name: &str, sender: &SenderConfig, sms: &Sms) -> Result<SentSms
         target: SMS_TARGET,
         "sms",
         otel.name = "sms.send",
+        sentry.name = "sms.send",
+        sentry.op = "sms.send",
         otel.kind = "client",
         otel.status_code = tracing::field::Empty,
         sms.sender = name,

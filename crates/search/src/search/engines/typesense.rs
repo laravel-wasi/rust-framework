@@ -76,9 +76,6 @@ impl Typesense {
 
 impl Engine for Typesense {
     async fn upsert(&self, index: &Index, documents: &[Document]) -> Result<()> {
-        if documents.is_empty() {
-            return Ok(());
-        }
         // An upsert without the optional vector keeps the document's old one in the vector index,...
         // so a row that lost its embedding is deleted first, and imported again without one...
         if index.dimensions.is_some() {
@@ -247,10 +244,14 @@ impl Typesense {
             }));
         } else if let Some(model) = &self.settings.embedding_model {
             let from: Vec<&str> = queried(index).iter().map(|field| field.name).collect();
+            let mut model_config = json!({ "model_name": model });
+            if let Some(api_key) = &self.settings.embedding_api_key {
+                model_config["api_key"] = json!(api_key);
+            }
             fields.push(json!({
                 "name": EMBEDDING_COLUMN,
                 "type": "float[]",
-                "embed": { "from": from, "model_config": { "model_name": model } },
+                "embed": { "from": from, "model_config": model_config },
             }));
         }
 

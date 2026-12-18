@@ -82,6 +82,13 @@ pub trait SqlTransport: Send + Sync + fmt::Debug {
         true
     }
 
+    /// Whether this transport is currently in autocommit mode (not inside an active transaction).
+    ///
+    /// Returns `None` if the transport cannot inspect backend transaction state directly.
+    fn is_autocommit(&self) -> Option<bool> {
+        None
+    }
+
     /// Synchronously apply a rollback statement (e.g. `ROLLBACK` or `ROLLBACK TO SAVEPOINT ...`)
     /// when a transaction is dropped without awaiting `.rollback().await`.
     ///

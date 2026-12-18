@@ -139,9 +139,21 @@ impl PgConn {
             conn_error,
             task: Some(task),
         };
-        conn.execute_simple("SET TIME ZONE 'UTC'").await?;
-
-        Ok(conn)
+        match laravel_rt::timeout_at(deadline, conn.execute_simple("SET TIME ZONE 'UTC'")).await {
+            Ok(Ok(_)) => Ok(conn),
+            Ok(Err(error)) => {
+                if let Some(task) = conn.task.take() {
+                    task.abort();
+                }
+                Err(error)
+            }
+            Err(_) => {
+                if let Some(task) = conn.task.take() {
+                    task.abort();
+                }
+                Err(DatabaseError::PoolTimedOut)
+            }
+        }
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -158,8 +170,10 @@ impl PgConn {
     pub(crate) async fn close(mut self) {
         let task = self.task.take();
         drop(self.client);
-        if let Some(task) = task {
-            let _ = laravel_rt::timeout(Duration::from_secs(2), task).await;
+        if let Some(mut task) = task
+            && laravel_rt::timeout(Duration::from_secs(2), &mut task).await.is_err()
+        {
+            task.abort();
         }
     }
 

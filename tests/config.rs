@@ -214,14 +214,16 @@ async fn quotes_a_container_passes_along_are_removed() {
 
     let response = app.get("/remember").await;
     response.assert_ok();
-    let session = response
-        .headers()
-        .get_all("set-cookie")
-        .iter()
-        .filter_map(|cookie| cookie.to_str().ok())
-        .find(|cookie| cookie.starts_with("my_app_session="))
-        .expect("the session cookie is set");
-    assert!(session.contains("; Secure"), "{session}");
+    for name in ["my_app_session=", "XSRF-TOKEN="] {
+        let cookie = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|cookie| cookie.to_str().ok())
+            .find(|cookie| cookie.starts_with(name))
+            .unwrap_or_else(|| panic!("missing cookie: {name}"));
+        assert!(cookie.contains("; Secure"), "{cookie}");
+    }
 }
 
 #[test]

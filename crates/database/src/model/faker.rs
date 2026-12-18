@@ -504,7 +504,7 @@ impl Faker {
         let ms = u64::try_from(crate::clock::system_timestamp().as_millisecond()).unwrap_or(0);
         self.state.with_rng(|rng| {
             let random = (u128::from(rng.next_u64()) << 16) | u128::from(rng.next_u32() & 0xffff);
-            Ulid::from_parts(ms, random)
+            Ulid::from(::ulid::Ulid::from_parts(ms, random))
         })
     }
 

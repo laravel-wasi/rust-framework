@@ -289,7 +289,9 @@ pub fn background(future: impl Future<Output = Result<()>> + Send + 'static) -> 
 }
 
 /// Find the runtime and admit background work with `admission`: `Context::background` for work
-/// that starts now, or `Context::committed_work` for work held until its transaction commits.
+/// that starts now, or `Context::committed_work` for cleanup or follow-up work that must finish
+/// after what it follows already happened (such as committed-transaction callbacks or releasing a
+/// dropped cache lock).
 ///
 /// # Errors
 ///
@@ -317,8 +319,9 @@ pub fn run_background(
     work: Background,
     future: impl Future<Output = Result<()>> + Send + 'static,
 ) {
-    // Nothing awaits background work, so it belongs to no factory and no transaction...
-    let context = context.without_factory();
+    // Nothing awaits background work, so it belongs to no factory, no transaction, and its own
+    // finish queue...
+    let context = context.without_factory().with_own_finish();
     #[cfg(feature = "database")]
     let context = context.without_database_transaction();
     let cut_off = context.cutting_off();
@@ -328,15 +331,27 @@ pub fn run_background(
             .clone()
             .scope(async move {
                 let _work = work;
+                tokio::pin!(cut_off);
                 let result = tokio::select! {
                     biased;
-                    () = cut_off => return,
+                    () = &mut cut_off => {
+                        context.close_finish();
+                        return;
+                    }
                     result = panic::catch(future) => result,
                 };
 
                 if let Err(error) = result {
                     crate::foundation::telemetry::fail(&tracing::Span::current(), &error);
                     context.report(error);
+                }
+
+                if let Some(finish) = context.finish() {
+                    tokio::select! {
+                        biased;
+                        () = &mut cut_off => {}
+                        () = finish => {}
+                    }
                 }
             })
             .instrument(span),

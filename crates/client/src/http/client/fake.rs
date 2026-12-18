@@ -517,8 +517,8 @@ impl Recording {
         }
     }
 
-    pub(super) fn record(&self, request: &Request, response: Option<Response>) {
-        self.lock().sent.push((request.clone(), response));
+    pub(super) fn record(&self, request: Request, response: Option<Response>) {
+        self.lock().sent.push((request, response));
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

@@ -240,6 +240,14 @@ impl SqlTransport for MemorySqlTransport {
         self.interactive_transactions
     }
 
+    fn is_autocommit(&self) -> Option<bool> {
+        let tx = self
+            .session_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(tx.is_none())
+    }
+
     fn try_sync_rollback(&self, sql: &str) -> bool {
         if !self.interactive_transactions {
             return false;

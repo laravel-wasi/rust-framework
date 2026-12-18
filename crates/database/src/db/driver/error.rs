@@ -3,44 +3,71 @@
 use std::fmt;
 
 use crate::db::Driver;
+use crate::error::ErrorInternals as _;
 
 /// An error returned by a database driver, pool, or row decoder.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum DatabaseError {
     /// An error reported by the database server or engine.
-    #[error("{0}")]
     Database(ServerError),
     /// An underlying network or file I/O error.
-    #[error("{0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     /// A TLS configuration or handshake error.
-    #[error("{0}")]
     Tls(String),
     /// Timed out waiting for a connection from the pool.
-    #[error("timed out waiting for a database connection")]
     PoolTimedOut,
     /// The connection pool has been closed.
-    #[error("the database pool is closed")]
     PoolClosed,
     /// A query parameter couldn't be encoded.
-    #[error("{0}")]
     Encode(String),
     /// A column couldn't be decoded into the requested Rust type.
-    #[error("error occurred while decoding column {index}: {source}")]
     ColumnDecode {
         /// Column name or zero-based position.
         index: String,
         /// Underlying decode error.
-        #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
     /// A column name or index didn't exist in the row.
-    #[error("no column found for name: {0}")]
     ColumnNotFound(String),
     /// A driver or wire-protocol error.
-    #[error("{0}")]
     Protocol(String),
+    /// The connection's [password provider](crate::config::database::PasswordProvider) failed.
+    Password(crate::Error),
+}
+
+impl fmt::Display for DatabaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Database(error) => fmt::Display::fmt(error, f),
+            Self::Io(error) => fmt::Display::fmt(error, f),
+            Self::Tls(message) | Self::Encode(message) | Self::Protocol(message) => f.write_str(message),
+            Self::PoolTimedOut => f.write_str("timed out waiting for a database connection"),
+            Self::PoolClosed => f.write_str("the database pool is closed"),
+            Self::ColumnDecode { index, source } => {
+                write!(f, "error occurred while decoding column {index}: {source}")
+            }
+            Self::ColumnNotFound(name) => write!(f, "no column found for name: {name}"),
+            Self::Password(error) => write!(f, "the database password provider failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for DatabaseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::ColumnDecode { source, .. } => Some(source.as_ref()),
+            Self::Password(error) => Some(&**error.without_context()),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for DatabaseError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
 }
 
 /// A structured error reported by the database server or SQLite engine.
@@ -193,7 +220,7 @@ impl DatabaseError {
         match driver {
             Driver::MySql | Driver::MariaDb => self
                 .as_server_error()
-                .is_some_and(|server| matches!(server.mysql_errno, Some(1020 | 1213))),
+                .is_some_and(|server| matches!(server.mysql_errno, Some(1020 | 1206 | 1213))),
             Driver::Postgres | Driver::Sqlite => false,
         }
     }

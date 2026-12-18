@@ -18,7 +18,7 @@ mod keys;
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -434,6 +434,18 @@ impl Disk {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.0.name
+    }
+
+    /// Returns the filesystem path of a file on a local disk, or `None` on WebAssembly where disks
+    /// are object stores without a local filesystem root.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`] for an invalid path.
+    #[track_caller]
+    pub fn path(&self, path: &str) -> Result<Option<PathBuf>> {
+        let _ = normalize(path, true)?;
+        Ok(None)
     }
 
     /// Builds the public URL for `path` when the disk was configured with

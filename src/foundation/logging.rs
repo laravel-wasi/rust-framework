@@ -50,6 +50,8 @@ pub struct LogLayers {
     layers: Vec<BoxedLayer>,
     #[cfg(feature = "opentelemetry")]
     tracer_provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
+    #[cfg(feature = "opentelemetry")]
+    ignore_incoming_traces: bool,
 }
 
 impl LogLayers {
@@ -88,6 +90,30 @@ impl LogLayers {
     pub fn tracer_provider(&mut self, provider: opentelemetry_sdk::trace::SdkTracerProvider) -> &mut Self {
         self.tracer_provider = Some(provider);
         self
+    }
+
+    /// Sets whether incoming HTTP requests continue the trace named in their W3C `traceparent`
+    /// and `tracestate` headers.
+    ///
+    /// Defaults to `true`, so requests from other instrumented services join the caller's trace.
+    /// Pass `false` on applications exposed directly to untrusted clients so callers cannot
+    /// choose trace IDs, influence `parentbased_*` sampling decisions, or inject `tracestate`
+    /// values that propagate to outgoing requests.
+    ///
+    /// ```no_run
+    /// laravel::Application::configure().with_logging(|logging, _| {
+    ///     logging.continue_incoming_traces(false);
+    /// });
+    /// ```
+    #[cfg(feature = "opentelemetry")]
+    pub fn continue_incoming_traces(&mut self, enabled: bool) -> &mut Self {
+        self.ignore_incoming_traces = !enabled;
+        self
+    }
+
+    #[cfg(feature = "opentelemetry")]
+    pub(super) fn continues_incoming_traces(&self) -> bool {
+        !self.ignore_incoming_traces
     }
 }
 
@@ -970,6 +996,8 @@ fn is_telemetry_field(name: &str) -> bool {
         "otel.name"
             | "otel.kind"
             | "otel.status_code"
+            | "sentry.name"
+            | "sentry.op"
             | "http.request.method"
             | "http.request.method_original"
             | "http.route"

@@ -37,9 +37,6 @@ impl Meilisearch {
 
 impl Engine for Meilisearch {
     async fn upsert(&self, index: &Index, documents: &[Document]) -> Result<()> {
-        if documents.is_empty() {
-            return Ok(());
-        }
         let documents: Vec<Json> = documents
             .iter()
             .map(|document| {
@@ -63,9 +60,6 @@ impl Engine for Meilisearch {
     }
 
     async fn delete(&self, index: &Index, keys: &[Json]) -> Result<()> {
-        if keys.is_empty() {
-            return Ok(());
-        }
         let request = client::post(self.index_url(&index.name, "/documents/delete-batch")).json(keys);
         found(self.request(request).send().await)?;
 

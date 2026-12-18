@@ -24,7 +24,7 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
             "`#[transform(..)]` goes on individual fields, not the struct",
         ));
     }
-    let Settings { form, authorize } = settings(&input.attrs)?;
+    let Settings { form, authorize, rules } = settings(&input.attrs)?;
     let container = names(&input.attrs)?;
     let Data::Struct(syn::DataStruct {
         fields: Fields::Named(fields),
@@ -363,7 +363,7 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
     };
     let has_transform = !transforms.is_empty();
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let authorize = authorize.map(|authorize| authorize.implementation(&input));
+    let authorize = authorize.map(|authorize| authorize.implementation(&input, rules));
     Ok(quote! {
         impl #impl_generics ::laravel::validation::Validate for #name #ty_generics #where_clause {
             fn declared_rules() -> ::laravel::validation::Rules {
@@ -393,12 +393,7 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
                 __laravel_raw: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
                 __laravel_ctx: &::laravel::validation::__private::ProjectContext,
             ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
-                let __laravel_object = match __laravel_raw {
-                    ::core::option::Option::Some(::laravel::validation::InputValue::Object(__laravel_obj)) => {
-                        ::core::option::Option::Some(__laravel_obj)
-                    }
-                    _ => ::core::option::Option::None,
-                };
+                let __laravel_object = __laravel_raw.and_then(::laravel::validation::InputValue::as_object);
                 #project_body
             }
 
@@ -414,7 +409,7 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
 }
 
 pub(crate) fn expand_query(mut input: DeriveInput) -> syn::Result<TokenStream> {
-    let Settings { form, authorize } = settings(&input.attrs)?;
+    let Settings { form, authorize, .. } = settings(&input.attrs)?;
     if form.is_some() || authorize.is_some() {
         return Err(syn::Error::new_spanned(
             &input.ident,

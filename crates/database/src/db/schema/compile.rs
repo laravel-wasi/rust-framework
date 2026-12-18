@@ -402,7 +402,9 @@ impl Ddl {
                 };
                 clauses.push(format!("alter column {name} {nullability}"));
                 match &column.value {
+                    // PostgreSQL drops a default before it changes the type, and casts one it keeps...
                     Some(ColumnValue::Default(_) | ColumnValue::CurrentTimestamp) => {
+                        clauses.push(format!("alter column {name} drop default"));
                         clauses.push(format!("alter column {name} set default {}", self.default(column)?));
                     }
                     Some(ColumnValue::Stored(_) | ColumnValue::Virtual(_)) => unreachable!(),
@@ -802,8 +804,12 @@ impl Ddl {
                 Type::Json => "json".into(),
                 Type::Jsonb => "jsonb".into(),
                 Type::Date => "date".into(),
-                Type::DateTime { precision } | Type::Timestamp { precision } => {
-                    format!("timestamp({precision}) without time zone")
+                Type::DateTime { precision } => format!("timestamp({precision}) without time zone"),
+                Type::Timestamp { precision, time_zone } => {
+                    format!(
+                        "timestamp({precision}) {} time zone",
+                        if *time_zone { "with" } else { "without" }
+                    )
                 }
                 Type::Time { precision, time_zone } => {
                     format!(
@@ -855,7 +861,9 @@ impl Ddl {
                 Type::Set(values) => format!("set({})", self.list(values)?),
                 Type::Json | Type::Jsonb => "json".into(),
                 Type::Date => "date".into(),
-                Type::DateTime { precision } | Type::Timestamp { precision } => with_precision("datetime", *precision),
+                Type::DateTime { precision } | Type::Timestamp { precision, .. } => {
+                    with_precision("datetime", *precision)
+                }
                 Type::Time { precision, .. } => with_precision("time", *precision),
                 Type::Year => "year".into(),
                 Type::Binary {
@@ -983,6 +991,8 @@ impl Parameters for Literals {
     fn write(&mut self, driver: Driver, sql: &mut String, value: Value<'static>) {
         let written = literal(value).and_then(|literal| match (driver, literal) {
             (Driver::MariaDb, Literal::Text(text)) if self.expression => expression_text(&text),
+            (_, Literal::Integer(value)) if !self.expression => Ok(value.to_string()),
+            (_, Literal::Float(value)) if !self.expression && value.is_finite() => Ok(value.to_string()),
             (_, literal) => Ok(escape(driver, literal)?.as_str().to_owned()),
         });
         match written {
@@ -1041,7 +1051,7 @@ fn current_timestamp(driver: Driver, kind: &Type) -> String {
         (Driver::MySql | Driver::MariaDb, Type::Time { .. }) => "(curtime())".into(),
         (_, Type::Date) => "current_date".into(),
         (_, Type::Time { .. }) => "current_time".into(),
-        (Driver::MySql | Driver::MariaDb, Type::DateTime { precision } | Type::Timestamp { precision })
+        (Driver::MySql | Driver::MariaDb, Type::DateTime { precision } | Type::Timestamp { precision, .. })
             if *precision > 0 =>
         {
             format!("current_timestamp({precision})")

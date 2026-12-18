@@ -11,7 +11,7 @@ use laravel::http::Request;
 use laravel::model::{
     BelongsTo, BelongsToMany, Draft, Fill, HasMany, Hooks, ModelNotFound, create, model, row, update,
 };
-use laravel::str::Uuid;
+use laravel::str::{Ulid, Uuid};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel::validation::{Valid, Validate};
@@ -206,6 +206,35 @@ fn app_on(connection: fn() -> ConnectionConfig) -> Application {
                         "/teams/{team}/projects/{project}",
                         |team: Team, project: Project| async move { format!("{}: {}", team.name, project.name) },
                     );
+                    route.get(
+                        "/teams/{team}/blog-posts/{blog_post}",
+                        |team: Team, post: BlogPost| async move { format!("{}: {}", team.name, post.title) },
+                    );
+                    route.get(
+                        "/bound/teams/{team}/blog-posts/{blog_post}",
+                        |laravel::routing::Bound(team): laravel::routing::Bound<Team>, post: BlogPost| async move {
+                            format!("{}: {}", team.name, post.title)
+                        },
+                    );
+                    route.get(
+                        "/result/teams/{team}/blog-posts/{blog_post}",
+                        |team: laravel::Result<Team>, post: BlogPost| async move {
+                            let name = team.map_or_else(|_| String::new(), |team| team.name);
+                            format!("{name}: {}", post.title)
+                        },
+                    );
+                    route.get(
+                        "/plain/{team}/blog-posts/{blog_post}",
+                        |laravel::routing::Params((team, _)): laravel::routing::Params<(String, i64)>,
+                         post: BlogPost| async move { format!("{team}: {}", post.title) },
+                    );
+                    route.get(
+                        "/locales/{locale}/blog-posts/{blog_post}",
+                        |post: BlogPost| async move { post.title },
+                    );
+                    route.get("/users/{user}/only-posts/{blog_post}", |post: BlogPost| async move {
+                        post.title
+                    });
                     route.get("/teams/{team}/tasks/{task}", |request: Request| async move {
                         request.model::<Project>("task").await.map(|task| task.name)
                     });
@@ -222,6 +251,16 @@ fn app_on(connection: fn() -> ConnectionConfig) -> Application {
                         |person: Person, badge: Badge| async move { format!("{}: {}", person.slug, badge.name) },
                     );
                 });
+                route.get(
+                    "/teams/{team}/blog/{blog_post:title}",
+                    |team: Team, post: BlogPost| async move { format!("{}: {}", team.name, post.title) },
+                );
+                route
+                    .get(
+                        "/unscoped/teams/{team}/blog/{blog_post:title}",
+                        |team: Team, post: BlogPost| async move { format!("{}: {}", team.name, post.title) },
+                    )
+                    .without_scoped_bindings();
                 route.get(
                     "/any/teams/{team}/members/{user}",
                     |team: Team, user: User| async move { format!("{}: {}", team.name, user.name) },
@@ -1320,6 +1359,96 @@ async fn uuid_keys_custom_tables_columns_and_connections() -> laravel::Result<()
     .await
 }
 
+#[model(table = "teams")]
+pub struct ProjectTeam {
+    pub id: i64,
+    pub name: String,
+    #[has_many(foreign_key = "team_id")]
+    pub projects: HasMany<TeamProject>,
+}
+
+#[model(table = "projects")]
+pub struct TeamProject {
+    pub id: i64,
+    pub team_id: i64,
+    pub name: String,
+    #[belongs_to]
+    pub team: BelongsTo<ProjectTeam>,
+}
+
+#[tokio::test]
+async fn model_lists_load_relations_on_each_teams_connection() -> laravel::Result<()> {
+    use laravel::model::ModelList;
+
+    let app = app();
+    app.scope(async || {
+        for name in ["app", "directory"] {
+            let connection = db::connection(name)?;
+            connection
+                .schema()
+                .create("teams", |table| {
+                    table.id();
+                    table.string("name");
+                })
+                .await?;
+            connection
+                .schema()
+                .create("projects", |table| {
+                    table.id();
+                    table.big_integer("team_id");
+                    table.string("name");
+                })
+                .await?;
+            connection
+                .table("teams")
+                .insert(db::values! { id: 1, name: name })
+                .await?;
+            connection
+                .table("projects")
+                .insert(db::values! { team_id: 1, name: name })
+                .await?;
+        }
+        db::table("projects")
+            .insert(db::values! { team_id: 1, name: "extra" })
+            .await?;
+        let local = ProjectTeam::find_or_fail(1).await?;
+        let remote = ProjectTeam::query().connection("directory").find_or_fail(1).await?;
+        db::table("teams").insert(db::values! { id: 2, name: "Other" }).await?;
+        let other = ProjectTeam::find_or_fail(2).await?;
+        let mut teams = [local, remote, other];
+        let mut missing = teams.clone();
+
+        teams.load_count(ProjectTeam::projects).await?;
+        assert_eq!(teams[0].projects.count(), 2);
+        assert_eq!(teams[1].projects.count(), 1);
+        assert_eq!(teams[2].projects.count(), 0);
+
+        let (_, sql) = statements(async || teams.load(ProjectTeam::projects).await).await?;
+        assert_eq!(sql.len(), 2, "one query per connection");
+        missing.load_missing(ProjectTeam::projects).await?;
+        for loaded in [&teams, &missing] {
+            assert_eq!(loaded[0].projects.len(), 2);
+            assert_eq!(loaded[1].projects.len(), 1);
+            assert_eq!(loaded[1].projects[0].name, "directory");
+            assert!(loaded[2].projects.is_empty());
+        }
+
+        let team = ProjectTeam::find_or_fail(1).await?;
+        let mut copies = [team.clone(), team];
+        copies[1]
+            .load(ProjectTeam::projects.query(|q| q.connection("directory")))
+            .await?;
+        copies
+            .load_missing(ProjectTeam::projects.with(TeamProject::team))
+            .await?;
+        assert_eq!(copies[0].projects[0].team.name, "app");
+        assert_eq!(copies[1].projects[0].team.name, "directory");
+
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn models_write_and_relate_on_the_connection_they_were_read_from() -> laravel::Result<()> {
     let app = app();
@@ -1913,6 +2042,151 @@ async fn first_or_create_and_update_or_create_read_from_the_writer() -> laravel:
     .await
 }
 
+#[tokio::test]
+async fn fresh_refresh_and_update_values_read_from_the_writer() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().to_owned();
+    let app = Application::configure()
+        .replace_env(laravel::config::Env::default())
+        .with_config(move |config, _| {
+            config.app.base_path = base;
+            config.database.default = "primary".into();
+            let mut primary = ConnectionConfig::new("sqlite://unused/never.sqlite");
+            primary.write = Some(Endpoint::new("sqlite://writer.sqlite?mode=rwc"));
+            primary.read = Some(Endpoint::new("sqlite://reader.sqlite?mode=rwc"));
+            config.database.add_connection("primary", primary);
+            let mut non_sticky = ConnectionConfig::new("sqlite://unused/never.sqlite");
+            non_sticky.write = Some(Endpoint::new("sqlite://writer.sqlite?mode=rwc"));
+            non_sticky.read = Some(Endpoint::new("sqlite://reader.sqlite?mode=rwc"));
+            non_sticky.sticky = false;
+            config.database.add_connection("non_sticky", non_sticky);
+            config
+                .database
+                .add_connection("writer", ConnectionConfig::new("sqlite://writer.sqlite?mode=rwc"));
+            config
+                .database
+                .add_connection("reader", ConnectionConfig::new("sqlite://reader.sqlite?mode=rwc"));
+        })
+        .create();
+
+    app.scope(async || {
+        for (name, contestant, team, project) in [
+            ("writer", "Primary", "Primary Team", "Primary Project"),
+            ("reader", "Replica", "Replica Team", "Replica Project"),
+        ] {
+            let connection = db::connection(name)?;
+            connection
+                .schema()
+                .create("contestants", |table| {
+                    table.id();
+                    table.string("name");
+                    table.string("email").unique();
+                })
+                .await?;
+            connection
+                .schema()
+                .create("teams", |table| {
+                    table.id();
+                    table.string("name");
+                })
+                .await?;
+            connection
+                .schema()
+                .create("projects", |table| {
+                    table.id();
+                    table.integer("team_id");
+                    table.string("name");
+                })
+                .await?;
+            connection
+                .table("contestants")
+                .insert(db::values! { name: contestant, email: "taylor@laravel.com" })
+                .await?;
+            connection.table("teams").insert(db::values! { name: team }).await?;
+            connection
+                .table("projects")
+                .insert(db::values! { team_id: 1, name: project })
+                .await?;
+        }
+        db::connection("writer")?
+            .table("projects")
+            .insert(db::values! { team_id: 1, name: "Writer Only Project" })
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // Fresh scope with default `sticky = true`: no write has run in this request yet, so plain
+    // reads hit the lagging replica while `fresh`, `refresh`, and `use_write_connection().with(..)`
+    // must read from the writer.
+    app.scope(async || {
+        let mut contestant = Contestant::query().find_or_fail(1).await?;
+        assert_eq!(contestant.name, "Replica");
+
+        let fresh = contestant.fresh().await?.map(|fresh| fresh.name);
+        assert_eq!(fresh.as_deref(), Some("Primary"), "`fresh` reads the writer's row");
+
+        contestant.name = "Edited".to_owned();
+        contestant.refresh().await?;
+        assert_eq!(contestant.name, "Primary", "`refresh` reads the writer's row");
+
+        let mut team = Team::query().with(Team::projects).find_or_fail(1).await?;
+        assert_eq!(team.name, "Replica Team");
+        assert_eq!(
+            team.projects
+                .iter()
+                .map(|project| project.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Replica Project"]
+        );
+
+        team.refresh().await?;
+        assert_eq!(team.name, "Primary Team", "`refresh` reloads the model from the writer");
+        assert_eq!(
+            team.projects
+                .iter()
+                .map(|project| project.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Primary Project", "Writer Only Project"],
+            "`refresh` reloads loaded relations from the writer"
+        );
+        assert!(!team.open_projects.is_loaded());
+
+        let eager = Team::query()
+            .use_write_connection()
+            .with(Team::projects)
+            .with_count(Team::projects)
+            .find_or_fail(1)
+            .await?;
+        assert_eq!(eager.name, "Primary Team");
+        assert_eq!(
+            eager
+                .projects
+                .iter()
+                .map(|project| project.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Primary Project", "Writer Only Project"],
+            "`use_write_connection` propagates to eager-loaded relations"
+        );
+        assert_eq!(eager.projects.count(), 2);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // With `sticky = false`, `update_values` also reloads the row it just wrote from the writer.
+    app.scope(async || {
+        let mut contestant = Contestant::query()
+            .connection("non_sticky")
+            .use_write_connection()
+            .find_or_fail(1)
+            .await?;
+        contestant.update_values(db::values! { name: "Updated" }).await?;
+        assert_eq!(contestant.name, "Updated", "`update_values` reloads the row it wrote");
+        Ok(())
+    })
+    .await
+}
+
 #[derive(Clone, Debug, Authenticatable)]
 pub struct Account {
     id: i64,
@@ -2023,6 +2297,15 @@ async fn models_are_route_parameters_by_their_route_key() -> laravel::Result<()>
     .await
 }
 
+fn record_selects(selects: &Arc<Mutex<Vec<String>>>) {
+    let selects = Arc::clone(selects);
+    db::listen(move |query| {
+        if query.sql.starts_with("select") {
+            selects.lock().unwrap().push(query.sql.clone());
+        }
+    });
+}
+
 #[tokio::test]
 async fn a_nested_model_binds_only_when_it_belongs_to_the_earlier_parameters_model() -> laravel::Result<()> {
     let app = app();
@@ -2068,14 +2351,7 @@ async fn a_nested_model_binds_only_when_it_belongs_to_the_earlier_parameters_mod
             name: "Admiral"
         })
         .await?;
-        db::listen({
-            let selects = Arc::clone(&selects);
-            move |query| {
-                if query.sql.starts_with("select") {
-                    selects.lock().unwrap().push(query.sql.clone());
-                }
-            }
-        });
+        record_selects(&selects);
 
         Ok::<_, laravel::Error>(())
     })
@@ -2154,14 +2430,7 @@ async fn a_route_finds_a_model_by_the_field_its_parameter_names() -> laravel::Re
                 title: "Abigail's"
             })
             .await?;
-            db::listen({
-                let selects = Arc::clone(&selects);
-                move |query| {
-                    if query.sql.starts_with("select") {
-                        selects.lock().unwrap().push(query.sql.clone());
-                    }
-                }
-            });
+            record_selects(&selects);
 
             Ok::<_, laravel::Error>((taylor, post))
         })
@@ -2255,14 +2524,17 @@ async fn a_nested_model_binds_through_the_parents_relationships() -> laravel::Re
             title: "Abigail's post"
         })
         .await?;
-        db::listen({
-            let selects = Arc::clone(&selects);
-            move |query| {
-                if query.sql.starts_with("select") {
-                    selects.lock().unwrap().push(query.sql.clone());
-                }
-            }
-        });
+        create!(BlogPost {
+            user_id: 1,
+            title: "launch"
+        })
+        .await?;
+        create!(BlogPost {
+            user_id: 2,
+            title: "abigail"
+        })
+        .await?;
+        record_selects(&selects);
 
         Ok::<_, laravel::Error>(())
     })
@@ -2306,6 +2578,37 @@ async fn a_nested_model_binds_through_the_parents_relationships() -> laravel::Re
         .assert_ok()
         .assert_see("Abigail: Abigail's post");
 
+    for path in [
+        "/teams/1/blog-posts/1",
+        "/bound/teams/1/blog-posts/1",
+        "/result/teams/1/blog-posts/1",
+        "/teams/1/blog/launch",
+    ] {
+        let unrelated = app.get(path).await;
+        unrelated.assert_internal_server_error();
+        let message = unrelated.error().unwrap().to_string();
+        assert!(
+            message.contains("can't scope `{blog_post}` to `{team}`: no relationship connects `BlogPost` to `Team`"),
+            "{path}: {message}"
+        );
+        assert!(message.contains("without_scoped_bindings()"), "{path}: {message}");
+    }
+    app.get("/unscoped/teams/1/blog/launch")
+        .await
+        .assert_ok()
+        .assert_see("Laravel: launch");
+    app.get("/plain/engineering/blog-posts/1")
+        .await
+        .assert_ok()
+        .assert_see("engineering: launch");
+    app.get("/locales/en/blog-posts/1")
+        .await
+        .assert_ok()
+        .assert_see("launch");
+    app.get("/locales/en/blog-posts/999").await.assert_not_found();
+    app.get("/users/1/only-posts/1").await.assert_ok().assert_see("launch");
+    app.get("/users/1/only-posts/2").await.assert_not_found();
+
     let ambiguous = app.get("/teams/1/tasks/1").await;
     ambiguous.assert_internal_server_error();
     let message = ambiguous.error().unwrap().to_string();
@@ -2329,14 +2632,7 @@ async fn a_policy_and_the_handler_share_one_lookup_of_the_bound_model() -> larav
             title: "Hello"
         })
         .await?;
-        db::listen({
-            let selects = Arc::clone(&selects);
-            move |query| {
-                if query.sql.starts_with("select") {
-                    selects.lock().unwrap().push(query.sql.clone());
-                }
-            }
-        });
+        record_selects(&selects);
 
         Ok::<_, laravel::Error>(())
     })
@@ -2934,6 +3230,39 @@ async fn encrypted_columns_that_no_key_decrypts_fail_the_query() -> laravel::Res
             error.contains("token") && error.contains("The MAC is invalid."),
             "{error}"
         );
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn ulid_model_keys_generate_store_and_serialize_in_lowercase() -> laravel::Result<()> {
+    #[model]
+    pub struct Ticket {
+        pub id: Ulid,
+        pub title: String,
+    }
+
+    let app = app();
+
+    app.scope(async || {
+        db::default_connection()?
+            .schema()
+            .create("tickets", |table| {
+                table.ulid("id").primary();
+                table.string("title");
+            })
+            .await?;
+
+        let ticket = create!(Ticket { title: "first" }).await?;
+        let stored: String = db::table("tickets").value("id").await?.expect("a row");
+
+        assert_eq!(stored, ticket.id.to_string());
+        assert_eq!(stored, stored.to_lowercase());
+        assert_eq!(stored.len(), 26);
+        assert_eq!(Ticket::find(ticket.id).await?.map(|found| found.id), Some(ticket.id));
+        assert_eq!(serde_json::to_value(&ticket)?["id"], json!(stored));
 
         Ok(())
     })

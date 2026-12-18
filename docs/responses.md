@@ -50,6 +50,7 @@ When building an API or returning structured data, wrap any `Serialize` value in
 
 ```rust
 use laravel::prelude::*;
+use serde::Serialize;
 
 #[derive(Serialize)]
 pub struct Health {
@@ -681,6 +682,7 @@ If several handlers in your application return the same kind of response, you ma
 
 ```rust
 use laravel::prelude::*;
+use serde::Serialize;
 
 pub struct Accepted<T>(pub T);
 

@@ -15,7 +15,7 @@ use super::{
     ErasedDriver, ErasedJob, Failed, HEARTBEAT, JobId, JobOptions, JobTimedOut, QueueManager, Reservation, ReservedJob,
 };
 use crate::context::{Context, Internals};
-use crate::errors::panic;
+use crate::event::emit;
 use crate::foundation::telemetry::untraced;
 use crate::rate_limit::TooManyAttempts;
 use crate::{Error, Result};
@@ -270,10 +270,9 @@ impl Worker {
         let job_timeout = options.timeout.map_or(DEFAULT_TIMEOUT, Duration::from);
         let budget_cuts_short = budget.is_some_and(|b| b < job_timeout);
         let timeout = budget.map_or(job_timeout, |b| job_timeout.min(b));
-        let run = Run {
+        let mut run = Run {
             worker: self,
             job: &job,
-            payload: &payload,
             place: Place {
                 connection: &self.connection,
                 queue: job.queue(),
@@ -283,41 +282,40 @@ impl Worker {
             defer_on_timeout: defer_on_budget && budget_cuts_short,
             errors: options.max_errors.map(|max| Errors::new(payload.id, max)),
             options,
+            payload,
         };
-        let span = payload.span(run.place);
+        let span = run.payload.span(run.place);
         #[cfg(feature = "opentelemetry")]
-        crate::foundation::telemetry::continue_from(&span, &payload.trace);
+        crate::foundation::telemetry::continue_from(&span, &run.payload.trace);
 
         async {
             let Some((outcome, context)) = run.attempt().await else {
                 let _ = job.unreserve().await;
                 return Ok(None);
             };
-            let error = match &outcome {
-                Outcome::Failed { error, .. } | Outcome::Settled(error) => Some(error.clone()),
-                _ => None,
-            };
-            let outcome = run.settle(outcome, context.as_ref()).await;
-            if let (Err(error), _) | (Ok(JobOutcome::Failed | JobOutcome::Retrying), Some(error)) = (&outcome, &error) {
+            let settled = run.settle(outcome, context.as_ref()).await;
+            if let Err(error) | Ok((JobOutcome::Failed | JobOutcome::Retrying, Some(error))) = &settled {
                 crate::foundation::telemetry::fail(&tracing::Span::current(), error);
             }
-            let outcome = outcome?;
+            let (outcome, error) = settled?;
             let duration = started.elapsed();
+            let payload = &run.payload;
 
             payload
                 .in_context_with(context.as_ref(), async {
                     tracing::debug!(target: "laravel::queue", %outcome, duration_ms = duration.as_millis(), "Job processed");
                     emit(JobProcessed {
-                        job: info(&payload, run.place),
+                        job: info(payload, run.place),
                         outcome,
                         duration: duration.into(),
+                        error: error.clone(),
                     })
                     .await;
                 })
                 .await;
 
             Ok(Some(Processed {
-                name: payload.display_name.clone().unwrap_or_else(|| payload.job.clone()),
+                name: payload.name().to_owned(),
                 outcome,
                 duration,
                 error: error.map(|error| error.to_string()),
@@ -402,7 +400,7 @@ impl Worker {
 struct Run<'a> {
     worker: &'a Worker,
     job: &'a Reserved,
-    payload: &'a Payload,
+    payload: Payload,
     place: Place<'a>,
     options: JobOptions,
     timeout: Duration,
@@ -411,8 +409,8 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    async fn attempt(&self) -> Option<(Outcome, Option<ContextValues>)> {
-        if let Some(error) = exhausted(self.job, self.payload, &self.options, self.errors.as_ref())
+    async fn attempt(&mut self) -> Option<(Outcome, Option<ContextValues>)> {
+        if let Some(error) = exhausted(self.job, &self.payload, &self.options, self.errors.as_ref())
             .instrument(untraced())
             .await
         {
@@ -442,7 +440,7 @@ impl Run<'_> {
             Err(_) if self.defer_on_timeout => None,
             Err(_) => Some((
                 Outcome::Failed {
-                    error: JobTimedOut::new(self.timeout).into(),
+                    error: JobTimedOut::new(self.payload.name(), self.timeout).into(),
                     retry: true,
                 },
                 None,
@@ -456,15 +454,18 @@ impl Run<'_> {
         ran
     }
 
-    async fn settle(&self, outcome: Outcome, context: Option<&ContextValues>) -> Result<JobOutcome> {
-        let settled = match outcome {
-            Outcome::Succeeded => self.delete(JobOutcome::Succeeded).await?,
-            Outcome::Deleted | Outcome::Skipped => self.delete(JobOutcome::Deleted).await?,
-            Outcome::MissingModels => self.delete(JobOutcome::MissingModels).await?,
-            Outcome::Debounced => self.delete(JobOutcome::Debounced).await?,
-            Outcome::Settled(_) => self.delete(JobOutcome::Failed).await?,
-            Outcome::Released(delay) => self.release(delay, JobOutcome::Released).await?,
-            Outcome::Failed { error, retry } => self.retry_or_fail(error, retry, context).await?,
+    async fn settle(&self, outcome: Outcome, context: Option<&ContextValues>) -> Result<(JobOutcome, Option<Error>)> {
+        let (settled, error) = match outcome {
+            Outcome::Succeeded => (self.delete(JobOutcome::Succeeded).await?, None),
+            Outcome::Deleted | Outcome::Skipped => (self.delete(JobOutcome::Deleted).await?, None),
+            Outcome::MissingModels => (self.delete(JobOutcome::MissingModels).await?, None),
+            Outcome::Debounced => (self.delete(JobOutcome::Debounced).await?, None),
+            Outcome::Settled(error) => (self.delete(JobOutcome::Failed).await?, Some(error)),
+            Outcome::Released(delay) => (self.release(delay, JobOutcome::Released).await?, None),
+            Outcome::Failed { error, retry } => {
+                let (outcome, error) = self.retry_or_fail(error, retry, context).await?;
+                (outcome, Some(error))
+            }
         };
         // A job that runs again keeps counting its errors...
         if !matches!(settled, JobOutcome::Released | JobOutcome::Retrying)
@@ -473,35 +474,40 @@ impl Run<'_> {
             errors.forget().instrument(untraced()).await;
         }
 
-        Ok(settled)
+        Ok((settled, error))
     }
 
     /// Retry a failed attempt after its backoff, or fail the job for good. A rate-limited attempt
     /// waits out its limit instead.
-    async fn retry_or_fail(&self, error: Error, retry: bool, context: Option<&ContextValues>) -> Result<JobOutcome> {
+    async fn retry_or_fail(
+        &self,
+        error: Error,
+        retry: bool,
+        context: Option<&ContextValues>,
+    ) -> Result<(JobOutcome, Error)> {
         let limited = error
             .downcast_ref::<TooManyAttempts>()
             .map(|too_many| Duration::from(too_many.retry_after()));
         if retry && let Some(delay) = limited {
-            if expires_within(self.payload, &self.options, delay) {
-                return self.fail(error, context).await;
+            if expires_within(&self.payload, &self.options, delay) {
+                return Ok((self.fail(&error, context).await?, error));
             }
-            return self.release(delay, JobOutcome::Released).await;
+            return Ok((self.release(delay, JobOutcome::Released).await?, error));
         }
 
         // A job reports its error once, when it fails for good, so an attempt that will be...
         // retried only warns. A retry that would come back past `retry_for` fails now, so the...
         // failed job keeps this attempt's error rather than one saying the window has passed...
         let delay = backoff(&self.options.backoff, self.job.attempts());
-        if retry && expires_within(self.payload, &self.options, delay) {
+        if retry && expires_within(&self.payload, &self.options, delay) {
             let job = &self.payload.job;
             let error = error.context(format!(
                 "`{job}` has run out of its `retry_for`, so it won't be retried"
             ));
-            return self.fail(error, context).await;
+            return Ok((self.fail(&error, context).await?, error));
         }
         if !retry || self.out_of_retries().instrument(untraced()).await {
-            return self.fail(error, context).await;
+            return Ok((self.fail(&error, context).await?, error));
         }
 
         let (job, attempt) = (&self.payload.job, self.job.attempts());
@@ -522,13 +528,23 @@ impl Run<'_> {
             })
             .await;
 
-        self.release(delay, JobOutcome::Retrying).await
+        Ok((self.release(delay, JobOutcome::Retrying).await?, error))
     }
 
     async fn delete(&self, outcome: JobOutcome) -> Result<JobOutcome> {
-        self.worker.finish(self.job.delete().instrument(untraced()).await?);
+        if self.worker.finish(self.job.delete().instrument(untraced()).await?) {
+            self.release_unique().await;
+        }
 
         Ok(outcome)
+    }
+
+    async fn release_unique(&self) {
+        if let Err(error) = self.payload.release_unique().instrument(untraced()).await {
+            crate::foundation::telemetry::logging(&error, || {
+                tracing::warn!(target: "laravel::queue", %error, job = %self.payload.job, "Couldn't release a unique job lock");
+            });
+        }
     }
 
     async fn release(&self, delay: Duration, outcome: JobOutcome) -> Result<JobOutcome> {
@@ -540,7 +556,7 @@ impl Run<'_> {
 
     async fn out_of_retries(&self) -> bool {
         let out_of_tries = match self.options.retry_for {
-            Some(_) => expired(self.payload, &self.options),
+            Some(_) => expired(&self.payload, &self.options),
             None => self.job.attempts() >= self.options.tries.unwrap_or(DEFAULT_TRIES),
         };
         if out_of_tries {
@@ -553,23 +569,26 @@ impl Run<'_> {
         }
     }
 
-    async fn fail(&self, error: Error, context: Option<&ContextValues>) -> Result<JobOutcome> {
-        let (job, payload, place) = (self.job, self.payload, self.place);
-        match job.fail(&error).instrument(untraced()).await? {
+    async fn fail(&self, error: &Error, context: Option<&ContextValues>) -> Result<JobOutcome> {
+        let (job, payload, place) = (self.job, &self.payload, self.place);
+        match job.fail(error).instrument(untraced()).await? {
             Failed::Lost => {
                 self.worker.finish(Reservation::Lost);
                 return Ok(JobOutcome::Failed);
             }
             Failed::Removed => {
-                self.worker.record(job, payload.id, &error).instrument(untraced()).await;
+                self.worker.record(job, payload.id, error).instrument(untraced()).await;
             }
             Failed::Kept => {}
         }
-        if crate::rt::timeout(self.timeout, payload.run_failed_hook(place, &error, context))
+        self.release_unique().await;
+        if crate::rt::timeout(self.timeout, payload.run_failed_hook(place, error, context))
             .await
             .is_err()
         {
-            payload.report(JobTimedOut::new(self.timeout).into(), context).await;
+            payload
+                .report(JobTimedOut::new(payload.name(), self.timeout).into(), context)
+                .await;
         }
         payload
             .in_context_with(context, async {
@@ -578,7 +597,7 @@ impl Run<'_> {
                     error: error.clone(),
                 })
                 .await;
-                Context::expect("a failed job").report_rendered(&error);
+                Context::expect("a failed job").report_rendered(error);
             })
             .await;
 
@@ -619,13 +638,13 @@ async fn exhausted(job: &Reserved, payload: &Payload, options: &JobOptions, erro
     if expired(payload, options) {
         return Some(crate::error::fail(format!(
             "`{}` has run past its `retry_for`",
-            payload.job
+            payload.name()
         )));
     }
     if options.retry_for.is_none() && job.attempts() > tries {
         return Some(crate::error::fail(format!(
             "`{}` has been attempted more than its {tries} `tries` allow",
-            payload.job
+            payload.name()
         )));
     }
 
@@ -732,12 +751,6 @@ fn info(payload: &Payload, place: Place<'_>) -> JobInfo {
         connection: place.connection.to_owned(),
         queue: place.queue.to_owned(),
         attempt: place.number,
-    }
-}
-
-async fn emit<E: Send + Sync + 'static>(event: E) {
-    if let Err(error) = panic::catch(crate::event::dispatch(event)).await {
-        Context::expect("a queue event").report(error);
     }
 }
 

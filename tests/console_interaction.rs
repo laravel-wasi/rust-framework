@@ -432,3 +432,67 @@ async fn progress_is_cleaned_up_on_errors_panics_and_dropped_work() {
         assert!(!result.error_output().contains('\x1b'));
     }
 }
+
+#[tokio::test]
+async fn confirm_to_proceed_guards_destructive_commands_in_production() {
+    #[derive(clap::Parser)]
+    #[command(name = "purge")]
+    struct Purge {
+        #[arg(long)]
+        force: bool,
+    }
+
+    #[laravel::console::command]
+    impl Purge {
+        async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+            if !console.confirm_to_proceed(self.force).await? {
+                return Ok(1);
+            }
+            console.line("Purged.");
+            Ok(0)
+        }
+    }
+
+    let app_in = |env: &str| {
+        Application::configure()
+            .replace_env(Env::default())
+            .with_env("APP_ENV", env)
+            .with_commands(|commands, _| {
+                commands.add::<Purge>();
+            })
+            .create()
+    };
+
+    app_in("local")
+        .command("purge")
+        .await
+        .assert_successful()
+        .assert_output_contains("Purged.");
+
+    let production = app_in("production");
+
+    production
+        .command("purge")
+        .expects_confirmation("Are you sure you want to run this command?", false)
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("The application is in production.")
+        .assert_error_output_contains("Command cancelled.");
+
+    production
+        .command("purge")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("Command cancelled.");
+
+    production
+        .command("purge")
+        .expects_confirmation("Are you sure you want to run this command?", true)
+        .await
+        .assert_successful()
+        .assert_output_contains("Purged.");
+
+    let forced = production.command("purge --force").await;
+    forced.assert_successful().assert_output_contains("Purged.");
+    assert!(!forced.error_output().contains("production"));
+}

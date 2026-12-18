@@ -8,7 +8,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 
 | | |
 |---|---|
-| Upstream release this branch sits on | `v0.3.0` (`e67594d1`) |
+| Upstream release this branch sits on | `v0.4.0` (`4271251a`) |
 | Upstream branch | `0.x` |
 
 ## Rules
@@ -27,7 +27,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `Cargo.toml`, `crates/core/Cargo.toml` | `runtime-*` and `database-wasi` features, target-specific Tokio features, the `crates/rt` member |
 | `crates/core/src/lib.rs` | Declares `rt` |
 | `crates/core/src/{task.rs,task/ticks.rs,hash/mod.rs,container/lazy.rs,clock.rs,str/random.rs,config/broadcasting.rs}` | Spawn, sleep, timeout and clock calls go through `crate::rt` |
-| `crates/core/src/tls.rs`, `crates/core/Cargo.toml` | No `rustls` on Workers; `getrandom` reads from JavaScript there; the facade is a native-only dev-dependency |
+| `crates/core/src/tls.rs`, `crates/core/Cargo.toml` | Native uses `aws-lc-rs` + `prefer-post-quantum`, WASI uses `ring` (because `aws-lc-sys` traps with OOB memory access during classical ECDHE in `wasm32-wasip2` release builds), and Workers links no `rustls`; `getrandom` reads from JavaScript on Workers; the facade is a native-only dev-dependency |
 | `crates/core/src/foundation/cloud.rs` | `let _ = self` instead of `drop(self)` where the stream has no destructor |
 | `crates/core/src/{config/env.rs,embed.rs,context/once.rs,errors/panic.rs}` | Six tests ignored on WebAssembly: they need a temporary directory or an unwinding panic |
 | `Cargo.toml`, `crates/http/Cargo.toml` | Axum without its default features and `tower-http` without `fs` in the workspace; the HTTP crate adds them back natively, and Axum's `tokio` on WASI. `cap-std` and `reqwest` are native-only |
@@ -36,7 +36,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/http/Cargo.toml`, `crates/http/src/http/{mod.rs,upload.rs}` | `laravel_client` is linked and re-exported everywhere but Workers, and so is the upload-to-attachment conversion |
 | `crates/http/src/{session/store.rs,http/file.rs,http/upload.rs}`, `src/foundation/kernel.rs`, `crates/core/src/rt.rs` | `tokio::fs` calls go through `laravel_core::rt::fs` |
 | `crates/http/src/{session/store.rs,view/reload.rs,http/upload.rs}`, `crates/core/src/rt.rs` | The process id and the temporary directory come from `laravel_core::rt`, since asking the standard library panics on WASI |
-| `crates/http/src/http/{file.rs,request.rs,middleware/proxies.rs}`, `crates/http/src/routing/table.rs` | `ServeFile` and `ServeDir` are imported from the stand-ins on WebAssembly, and `ConnectInfo` on Workers |
+| `crates/http/src/http/{file.rs,request.rs,middleware/proxies.rs}`, `crates/http/src/routing/table.rs` | `ServeFile` and `ServeDir` are imported from the stand-ins on WebAssembly, `ConnectInfo` on Workers, and `within_body_timeout` routes through `crate::rt::timeout` |
 | `crates/http/src/routing/router.rs` | Adds `Router::fallback_on` so integrations such as Topcoat can register a multi-method fallback (e.g. `GET`/`HEAD`/`POST`) without claiming `GET /` or a catch-all wildcard ahead of static files and `/api` fallbacks |
 | `crates/http/src/{http/sse.rs,view/reload.rs}` | No keep-alive timer on Workers, where Axum's needs Tokio's |
 | `tests/workspace_layout.rs`, `tests/module_layers.rs` | Register `crates/rt`, `crates/wasi` and `vendor/vite` |
@@ -118,18 +118,19 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 
 | File | Change |
 |---|---|
+| `crates/core/src/foundation/telemetry.rs` | Scopes `clippy::needless_pass_by_value` on `rename` when built without the `opentelemetry` feature |
 | `crates/search/src/search/sync.rs` | Searchable models are visited by index name, not in `inventory`'s per-target order |
 | `crates/queue/src/queue/job.rs` | A duplicate-name error lists the types sorted, not in `inventory`'s per-target order |
-| `crates/database/src/db/migrations/refresh.rs`, `tests/refresh_database.rs` | A test database's slot unlocks its lock file when dropped, so a process another test is spawning can't keep the slot taken |
 | `crates/database/src/db/pools.rs`, `tests/refresh_database.rs` | SQLite takes the writer lock when starting a slot transaction, so claims can wait for the previous connection to close |
 | `crates/schedule/src/process/{mod,driver}.rs`, `tests/processes.rs` | Dropping a started process kills its process group even when its driver task hasn't run yet |
 | `crates/database/src/db/driver/options.rs`, `crates/database/src/db/migrations/schema_dump.rs` | Parses PostgreSQL `hostaddr` URL query parameter into `PostgresOptions::hostaddr` for `tokio-postgres`, clears it on host-only overrides, and passes `PGHOSTADDR` to native schema tools; schema tools follow the pool's writer selection, forward `PGSSLCERT`/`PGSSLKEY` (`PGSSLROOTCERT` forwards the configured CA for `verify-ca`/`verify-full` and points to a static nonexistent path under the null device for `prefer`/`require` to suppress libpq's fallback CA check without touching temp storage), and default the database to the username as PostgreSQL does |
+| `tests/database.rs` | Gates `observers_wake_only_after_the_connection_returns_to_the_pool` on `not(target_arch = "wasm32")` because it uses Tokio's `multi_thread` flavor |
 | `tests/migrations.rs`, `tests/schema_dump.rs`, `tests/seeders.rs` | Uses `crate::support::process_id()` instead of `std::process::id()`, which panics on WASI |
 
 ## Moving to a new upstream release
 
-1. `git fetch upstream --tags`, then `git rebase --onto <new tag> <old tag> wasi`.
-2. Resolve conflicts in the door files only; drop any fix the release already contains.
-3. Update the release in the table above and force-push `wasi`.
+1. `git fetch upstream --tags`, create a staging branch from `wasi`, and run `git merge --no-ff <new tag>`.
+2. Resolve conflicts in the door files only; drop any carried fix the release already contains.
+3. Update the release in the table above, validate locally across all targets and runtimes, and fast-forward `wasi` (no force-push).
 4. In laravel-wasi, point the `framework` submodule at the new commit and open a pull request: its CI runs the native
    suite and the three-target checks.

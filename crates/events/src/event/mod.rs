@@ -18,7 +18,7 @@ use std::panic::Location;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use laravel_core::event::Payload;
+use laravel_core::event::{Failure, Payload};
 
 use crate::Result;
 use crate::container::{__Injectable, CallbackResult, Inject, Services};
@@ -226,10 +226,11 @@ type Call = Box<dyn Fn(Payload) -> BoxFuture<'static, Result<()>> + Send + Sync>
 
 struct Registered {
     call: Call,
-    #[cfg_attr(
-        not(feature = "database"),
-        expect(dead_code, reason = "only transactions hold listeners until the commit")
-    )]
+    /// The event's type name, which `event:list` shows.
+    event: &'static str,
+    /// The listener's type name, which `event:list` shows.
+    listener: &'static str,
+    queued: bool,
     at_dispatch: bool,
 }
 
@@ -269,7 +270,7 @@ impl Dispatcher {
         E: Send + Sync + 'static,
         H: Listener<E, Args>,
     {
-        self.register(listener, false)
+        self.register(listener, type_name::<H>(), false, H::__QUEUED)
     }
 
     /// Append a listener that runs as soon as the event is dispatched, and return `self` for more
@@ -294,17 +295,17 @@ impl Dispatcher {
         E: Send + Sync + 'static,
         H: Listener<E, Args>,
     {
-        self.register(listener, true)
+        self.register(listener, type_name::<H>(), true, H::__QUEUED)
     }
 
     /// Append a queued listener by its type, as `#[listener(queued)]` discovery does, since a
     /// listener struct may have fields its registration can't fill.
     #[doc(hidden)]
     pub fn __listen_queued<L: QueuedListener>(&mut self) -> &mut Self {
-        self.listen(queued::push::<L>)
+        self.register(queued::push::<L>, type_name::<L>(), false, true)
     }
 
-    fn register<E, Args, H>(&mut self, listener: H, at_dispatch: bool) -> &mut Self
+    fn register<E, Args, H>(&mut self, listener: H, name: &'static str, at_dispatch: bool, queued: bool) -> &mut Self
     where
         E: Send + Sync + 'static,
         H: Listener<E, Args>,
@@ -319,10 +320,13 @@ impl Dispatcher {
                 listener.call(Event(event)).await
             })
         });
-        self.listeners
-            .entry(TypeId::of::<E>())
-            .or_default()
-            .push(Registered { call, at_dispatch });
+        self.listeners.entry(TypeId::of::<E>()).or_default().push(Registered {
+            call,
+            event: type_name::<E>(),
+            listener: name,
+            queued,
+            at_dispatch,
+        });
 
         self
     }
@@ -405,6 +409,21 @@ impl fmt::Debug for Dispatcher {
     }
 }
 
+/// Whether the current application has registered any listeners for `E`.
+///
+/// Queued listeners and listeners that run at dispatch count. Broadcasting and
+/// [faking](fn@fake) an event don't register listeners.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
+pub fn has_listeners<E: Send + Sync + 'static>() -> bool {
+    let context = Context::expect("laravel::event::has_listeners()");
+    let dispatcher = Dispatcher::of(context.services());
+    dispatcher.listeners.contains_key(&TypeId::of::<E>())
+}
+
 /// Dispatch an event and await its listeners in registration order.
 ///
 /// Dispatching runs every listener registered for this exact event type. When the event
@@ -448,18 +467,19 @@ pub fn dispatch<E: Send + Sync + 'static>(event: E) -> impl Future<Output = Resu
     dispatch_with(event, crate::broadcast::Options::default())
 }
 
-/// Dispatch an event whose type the caller erased. The models dispatch theirs this way, because
-/// they sit below the dispatcher.
+/// Dispatch an event from a crate below the dispatcher.
 pub fn dispatch_erased_event(
     id: TypeId,
     name: &'static str,
     event: Payload,
+    failure: Failure,
     caller: &'static Location<'static>,
 ) -> BoxFuture<'static, Result<()>> {
     Box::pin(dispatch_erased(
         Kind { id, name },
         event,
         crate::broadcast::Options::default(),
+        failure,
         caller,
     ))
 }
@@ -469,7 +489,13 @@ fn dispatch_with<E: Send + Sync + 'static>(
     event: E,
     options: crate::broadcast::Options,
 ) -> impl Future<Output = Result<()>> + Send {
-    dispatch_erased(Kind::of::<E>(), Arc::new(event), options, Location::caller())
+    dispatch_erased(
+        Kind::of::<E>(),
+        Arc::new(event),
+        options,
+        Failure::Propagate,
+        Location::caller(),
+    )
 }
 
 // Resolves on first poll so `event::dispatch(...)` created outside a scope works when awaited in one...
@@ -477,14 +503,17 @@ async fn dispatch_erased(
     kind: Kind,
     event: Payload,
     options: crate::broadcast::Options,
+    failure: Failure,
     caller: &'static Location<'static>,
 ) -> Result<()> {
     let context = Context::expect_for("laravel::event::dispatch()", caller);
     let dispatcher = Dispatcher::of(context.services());
 
+    #[cfg(not(feature = "database"))]
+    let _ = failure;
     #[cfg(feature = "database")]
     if crate::db::callbacks::current().is_some() && !runs_at_dispatch(kind.id) {
-        return hold(dispatcher, kind, event, options).await;
+        return hold(dispatcher, kind, event, options, failure).await;
     }
 
     dispatcher.run(kind, event, options).await
@@ -496,21 +525,25 @@ async fn hold(
     kind: Kind,
     event: Payload,
     options: crate::broadcast::Options,
+    failure: Failure,
 ) -> Result<()> {
     // A fake records the event at the commit, so a rolled-back event isn't recorded...
     if dispatcher.fakes.records(kind.id) {
-        return crate::db::after_commit(move || async move { dispatcher.run(kind, event, options).await }).await;
+        return failure
+            .after_commit(async move { dispatcher.run(kind, event, options).await })
+            .await;
     }
 
     dispatcher
         .run_listeners(kind.id, Arc::clone(&event), |listener| listener.at_dispatch)
         .await?;
-    crate::db::after_commit(move || async move {
-        dispatcher
-            .deliver(kind, event, options, |listener| !listener.at_dispatch)
-            .await
-    })
-    .await
+    failure
+        .after_commit(async move {
+            dispatcher
+                .deliver(kind, event, options, |listener| !listener.at_dispatch)
+                .await
+        })
+        .await
 }
 
 /// Dispatch an event in a background task, without waiting for its listeners.
@@ -600,6 +633,10 @@ pub trait Listener<E, Args>: Send + Sync + 'static {
     ///
     /// Fails when a service can't be resolved, or returns the listener's error.
     fn call(&self, event: Event<E>) -> impl Future<Output = Result<()>> + Send;
+
+    /// Whether the listener pushes a queued job, which `event:list` shows.
+    #[doc(hidden)]
+    const __QUEUED: bool = false;
 }
 
 macro_rules! listener {
@@ -642,7 +679,45 @@ pub struct __AtDispatch {
 }
 inventory::collect!(__AtDispatch);
 
-#[cfg(feature = "database")]
+/// A registered listener, as [`DispatcherInternals::listing`] returns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listed {
+    pub event: &'static str,
+    pub listener: &'static str,
+    /// Whether the listener runs inside the dispatching transaction.
+    pub at_dispatch: bool,
+    /// Whether the listener pushes a queued job.
+    pub queued: bool,
+}
+
+/// What Laravel's own crates inspect on a [`Dispatcher`].
+///
+/// The `laravel` crate doesn't export this trait, so applications can't call these methods.
+pub trait DispatcherInternals {
+    /// Each registered listener, grouped by event in order of the events' names, for `event:list`.
+    fn listing(&self) -> Vec<Listed>;
+}
+
+impl DispatcherInternals for Dispatcher {
+    fn listing(&self) -> Vec<Listed> {
+        let mut listed: Vec<Listed> = self
+            .listeners
+            .iter()
+            .flat_map(|(id, listeners)| {
+                listeners.iter().map(|listener| Listed {
+                    event: listener.event,
+                    listener: listener.listener,
+                    at_dispatch: listener.at_dispatch || runs_at_dispatch(*id),
+                    queued: listener.queued,
+                })
+            })
+            .collect();
+        // A stable sort keeps each event's listeners in registration order.
+        listed.sort_by_key(|listed| listed.event);
+        listed
+    }
+}
+
 fn runs_at_dispatch(id: TypeId) -> bool {
     static EVENTS: std::sync::LazyLock<HashSet<TypeId>> = std::sync::LazyLock::new(|| {
         inventory::iter::<__AtDispatch>

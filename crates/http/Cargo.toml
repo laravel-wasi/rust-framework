@@ -40,7 +40,6 @@ aws-config = { workspace = true, optional = true }
 aws-sdk-s3 = { workspace = true, optional = true }
 aws-smithy-http-client = { workspace = true, optional = true }
 axum.workspace = true
-backtrace.workspace = true
 base64.workspace = true
 bytes.workspace = true
 cookie.workspace = true

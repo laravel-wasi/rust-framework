@@ -236,6 +236,7 @@ This route matches `/archive`, `/archive/2026`, and `/archive/2026/10`. Give eac
 
 ```rust
 use laravel::prelude::*;
+use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub struct ArchiveParams {
@@ -260,6 +261,7 @@ A parameter that doesn't parse into its type is a `404`, so the type you choose 
 
 ```rust
 use laravel::prelude::*;
+use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -301,10 +303,23 @@ To find a model outside a handler's arguments (for example, in middleware), call
 let post: Post = request.model("post").await?;
 ```
 
+You may also call `request.bound()` without naming the parameter. Laravel uses the model's name in snake case: `{post}` for `Post` or `{blog_post}` for `BlogPost`. For example, on `/posts/{post}`, this retrieves the same post as `request.model("post")`:
+
+```rust
+let post: Post = request.bound().await?;
+```
+
+On `/posts/{post}/compare/{other}`, `request.bound()` still uses `{post}`. To retrieve the post named by `{other}`, pass `"other"` to `request.model`:
+
+```rust
+let other: Post = request.model("other").await?;
+```
+
 A handler may take a model and other route parameters together. Take the model as its own argument, and the other parameters with `Params`. A struct works best here, because it only names the parameters you want and leaves out the model's. For example, for a route on `/posts/{post}/comments/{sort}`:
 
 ```rust
 use laravel::prelude::*;
+use serde::Deserialize;
 
 use crate::models::Post;
 

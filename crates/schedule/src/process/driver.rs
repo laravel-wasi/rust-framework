@@ -61,9 +61,8 @@ pub(super) async fn drive(
     };
     tokio::pin!(write_input);
     let mut writing = true;
-    let mut status = None;
 
-    while status.is_none() {
+    let status = loop {
         tokio::select! {
             read = read(&mut stdout, &mut stdout_buffer), if stdout.is_some() => {
                 let read = read.with_context(|| format!("failed to read the output of `{command}`"))?;
@@ -79,7 +78,7 @@ pub(super) async fn drive(
             }
             () = &mut write_input, if writing => writing = false,
             exited = child.0.wait() => {
-                status = Some(exited.with_context(|| format!("failed to wait for `{command}`"))?);
+                break exited.with_context(|| format!("failed to wait for `{command}`"))?;
             }
             control = receive(&mut controls), if controls.is_some() => match control {
                 Some(Control::Signal(signal)) => send(&child, signal),
@@ -95,7 +94,7 @@ pub(super) async fn drive(
                 return Err(kill(child, sink, command, timeout, true).await.into());
             }
         }
-    }
+    };
     // The process has been reaped, so later signals fail rather than go nowhere...
     drop(controls);
 
@@ -118,7 +117,7 @@ pub(super) async fn drive(
     sink.finish(OutputKind::Stderr);
 
     // Arguments may hold secrets, so the log names only the program...
-    let exit_code = status.and_then(|status| status.code());
+    let exit_code = status.code();
     let program = program.to_string_lossy();
     tracing::debug!(program = &*program, exit_code, elapsed = ?started.elapsed(), "Process finished");
 

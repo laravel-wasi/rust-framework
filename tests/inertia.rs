@@ -108,6 +108,59 @@ async fn devtools_records_only_local_opt_in() {
     }
 }
 
+#[tokio::test]
+async fn devtools_records_listed_hosts_from_any_address() {
+    struct DevToolsPage;
+    impl inertia::Middleware for DevToolsPage {
+        fn root_view(&self, page: &inertia::RootPage<'_>) -> laravel::Result<laravel::view::Html> {
+            Ok(page.body())
+        }
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.app.env = laravel::config::app::Environment::Local;
+            config.inertia.devtools = true;
+            config.inertia.devtools_hosts = vec!["*.tunnel.test".to_owned()];
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+            config.session.driver = Driver::Memory;
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/settings", || async {
+                    inertia::render("Settings", props! { "name" => "Avery" })
+                });
+            });
+        })
+        .with_middleware(|middleware, _| {
+            middleware.global.append(test_peer);
+            middleware.web(|web| {
+                web.append(inertia::middleware(DevToolsPage));
+            });
+        })
+        .create();
+
+    let listed = app
+        .get("/settings")
+        .header("host", "dev.tunnel.test")
+        .header("x-test-remote", "true")
+        .await;
+    let id = listed.header("x-inertia-devtools-id").expect("recorder ID");
+    let entry = app
+        .get(format!("/_inertia/devtools/entries/{id}"))
+        .header("host", "dev.tunnel.test")
+        .header("x-test-remote", "true")
+        .await;
+    assert_eq!(entry.assert_ok().json()["__meta"]["component"], "Settings");
+
+    app.get("/settings")
+        .header("host", "tunnel.test.example")
+        .header("x-test-remote", "true")
+        .await
+        .assert_header_missing("x-inertia-devtools-id");
+}
+
 #[laravel::http::middleware]
 async fn test_peer(mut request: Request, next: laravel::http::Next) -> laravel::Result<laravel::http::Response> {
     let peer: std::net::SocketAddr = if request.header("x-test-remote").is_some() {
@@ -491,6 +544,23 @@ async fn flash_data_and_errors_survive_an_outdated_assets_reload() {
         .await
         .flash("toast", "Draft not saved.")
         .equals("errors", serde_json::json!({ "title": "Required." }));
+}
+
+#[tokio::test]
+async fn redirects_back_ignore_referers_from_other_sites() {
+    let app = app();
+
+    app.post("/")
+        .header("referer", "https://evil.example/phish")
+        .await
+        .assert_redirect_to("/");
+
+    let visited = app.get("/about").await;
+    app.post("/")
+        .header("referer", "https://evil.example/phish")
+        .with_cookies_from(&visited)
+        .await
+        .assert_redirect_to("/about");
 }
 
 #[tokio::test]

@@ -154,7 +154,7 @@ pub(super) fn with_local_verbosity(mut command: clap::Command) -> clap::Command 
         command.arg(verbose_option().global(false))
     };
 
-    each_subcommand(command, with_local_verbosity)
+    command.mut_subcommands(with_local_verbosity)
 }
 
 fn without_display_actions(mut command: clap::Command) -> clap::Command {
@@ -198,19 +198,7 @@ fn without_display_actions(mut command: clap::Command) -> clap::Command {
         command = command.mut_arg(id, |arg| arg.action(clap::ArgAction::SetTrue));
     }
 
-    each_subcommand(command, without_display_actions)
-}
-
-fn each_subcommand(mut command: clap::Command, transform: fn(clap::Command) -> clap::Command) -> clap::Command {
-    let names: Vec<_> = command
-        .get_subcommands()
-        .map(|child| child.get_name().to_owned())
-        .collect();
-    for name in names {
-        command = command.mut_subcommand(name, transform);
-    }
-
-    command
+    command.mut_subcommands(without_display_actions)
 }
 
 fn verbose_option() -> clap::Arg {

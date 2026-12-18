@@ -1555,19 +1555,23 @@ async fn streams_retry_before_their_body() {
             client::sequence()
                 .push(client::failed_connection())
                 .push(503)
-                .push("one\ntwo\n"),
+                .push("one\ntwo\n\nlast"),
         );
 
-        let chunks: Vec<_> = client::get("https://example.com/feed")
+        let chunks: Vec<Bytes> = client::get("https://example.com/feed")
             .retry(3, 1.second())
             .stream()
             .await
             .unwrap()
             .chunks()
+            .map(Result::unwrap)
             .collect()
             .await;
-        let chunks: Vec<Bytes> = chunks.into_iter().map(Result::unwrap).collect();
-        assert_eq!(chunks, ["one\n", "two\n"], "faked bodies arrive a line at a time");
+        assert_eq!(
+            chunks,
+            ["one\n", "two\n", "\n", "last"],
+            "faked bodies arrive a line at a time"
+        );
         http.assert_sent_count(3);
     })
     .await;

@@ -217,12 +217,12 @@ impl Sms {
     }
 
     /// Encrypt the message for a queued job, with the application key.
-    pub(super) fn encrypt(&self) -> Result<String> {
+    pub(super) fn encrypt(self) -> Result<String> {
         crate::crypt::encrypt(Sealed {
-            id: self.id.clone(),
-            from: self.from.clone(),
-            to: self.to.0.clone(),
-            text: self.text.clone(),
+            id: self.id,
+            from: self.from,
+            to: self.to.0,
+            text: self.text,
         })
     }
 

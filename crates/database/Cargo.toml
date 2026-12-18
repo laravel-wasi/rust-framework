@@ -53,7 +53,6 @@ sqlx-wasi = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-postgres = { workspace = true, optional = true }
-tokio-postgres-rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 tracing.workspace = true
 url.workspace = true
@@ -64,6 +63,10 @@ webpki-roots = { workspace = true, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rustls-native-certs = { workspace = true, optional = true }
 tempfile.workspace = true
+tokio-postgres-rustls = { workspace = true, optional = true, features = ["aws-lc-rs"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "wasi"))'.dependencies]
+tokio-postgres-rustls = { workspace = true, optional = true, features = ["ring"] }
 
 [dev-dependencies]
 # The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them

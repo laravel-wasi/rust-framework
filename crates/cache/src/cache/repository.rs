@@ -786,6 +786,8 @@ impl Repository {
             "cache",
             otel.name = operation,
             otel.kind = "client",
+            sentry.name = operation,
+            sentry.op = operation,
             otel.status_code = tracing::field::Empty,
             cache.store = %self.name,
             cache.key = key,

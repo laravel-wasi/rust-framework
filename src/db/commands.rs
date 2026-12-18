@@ -208,7 +208,7 @@ impl MigrateOptions {
         console: &mut Console,
     ) -> Result<u8> {
         let seeder = self.seed.seeder(seeders)?;
-        if !confirmed(self.force, console).await? {
+        if !console.confirm_to_proceed(self.force).await? {
             return Ok(1);
         }
 
@@ -526,22 +526,6 @@ pub(in crate::db) async fn on_database<F: Future>(
         Some(name) => manager.using_connection(name, future).await,
         None => future.await,
     }
-}
-
-pub(in crate::db) async fn confirmed(force: bool, console: &mut Console) -> Result<bool> {
-    if force || !crate::config().app.env.is_production() {
-        return Ok(true);
-    }
-
-    console.warn("The application is in production.");
-    let confirmed = console
-        .confirm("Are you sure you want to run this command?")
-        .default(false)
-        .await?;
-    if !confirmed {
-        console.info("Command cancelled.");
-    }
-    Ok(confirmed)
 }
 
 fn count(migrations: usize) -> String {

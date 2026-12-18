@@ -21,7 +21,7 @@ use super::driver::LastInsertId;
 use super::driver::{DatabaseError, DriverConn, DriverResult};
 use super::pools::Lease;
 use super::routing::RoutingState;
-use super::transaction::{Holder, Locked, Pinned};
+use super::transaction::{Holder, Locked, Pinned, State};
 use super::{Binding, Connection, Decode, Driver, Entry, FromRow, QueryInfo, Row, SqlSafeStr, SqlStr, Value};
 
 pub(super) enum Source<'c> {
@@ -885,8 +885,9 @@ impl<'c> Query<'c> {
                     match rows.try_next().await {
                         Ok(row) => {
                             if !observed {
-                                if let Some(state) = state.take() {
-                                    state.answered();
+                                if let Some(state) = state.as_deref_mut() {
+                                    // Dropping the stream can hide a later error or interrupt a write...
+                                    *state = State::NeedsVerification;
                                 }
                                 info.elapsed = started.elapsed().into();
                                 entry.record_query(&info);
@@ -1186,6 +1187,8 @@ pub(super) fn span(driver: Driver, sql: &str) -> tracing::Span {
         "db_query",
         otel.name = system,
         otel.kind = "client",
+        sentry.name = system,
+        sentry.op = "db",
         otel.status_code = tracing::field::Empty,
         db.system.name = system,
         db.operation.name = tracing::field::Empty,
@@ -1204,9 +1207,11 @@ pub(super) fn span(driver: Driver, sql: &str) -> tracing::Span {
         if let Some(collection) = collection {
             let name = format!("{operation} {collection}");
             span.record("otel.name", name.as_str());
+            span.record("sentry.name", name.as_str());
             span.record("db.collection.name", collection.as_str());
         } else {
             span.record("otel.name", operation.as_str());
+            span.record("sentry.name", operation.as_str());
         }
     }
 

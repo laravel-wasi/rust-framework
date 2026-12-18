@@ -14,4 +14,9 @@ pub struct Inertia {
     /// Whether to record Inertia requests for DevTools in the local environment on loopback.
     #[env("INERTIA_DEVTOOLS_ENABLED", default = false)]
     pub devtools: bool,
+    /// Hosts besides loopback, separated by commas, that DevTools also records in the local
+    /// environment, such as a tunnel's or a remote development environment's. `*.example.com`
+    /// matches every subdomain of `example.com`.
+    #[env("INERTIA_DEVTOOLS_HOSTS", separator = ",")]
+    pub devtools_hosts: Vec<String>,
 }

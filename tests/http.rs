@@ -68,6 +68,18 @@ async fn show_user(Params(user): Params<u64>) -> laravel::Result<String> {
     Ok(format!("User {}", name.or_abort(404)?))
 }
 
+struct PreviousPage;
+
+impl Middleware for PreviousPage {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let mut request = request.into_http();
+        request
+            .headers_mut()
+            .insert("referer", laravel::http::HeaderValue::from_static("/users/2"));
+        Ok(next.run(Request::from_http(request)).await)
+    }
+}
+
 struct LowercaseNames;
 
 impl Middleware for LowercaseNames {
@@ -154,6 +166,9 @@ fn app(debug: bool, trace: &Trace) -> Application {
                     route.get("/urls", urls);
                     route.get("/invoices/invoice-{invoice}", show_invoice);
                     route.post("/back", || async { Redirect::back() });
+                    route
+                        .post("/back/previous", || async { Redirect::back() })
+                        .middleware(PreviousPage);
                     route.post("/comments", || async {
                         Redirect::route(show_user, 2).with_fragment("comment-3")
                     });
@@ -249,45 +264,39 @@ async fn redirect_routes_fill_in_their_parameters() {
 async fn options_requests_are_answered_with_the_routes_methods() {
     let app = app(false, &Trace::default());
 
-    let allow = |response: &laravel::testing::TestResponse| {
-        let mut methods: Vec<String> = response
-            .header("allow")
-            .unwrap_or_default()
-            .split(',')
-            .map(|method| method.trim().to_owned())
-            .collect();
-        methods.sort();
-        methods
-    };
-
-    let options = app.request(laravel::http::Method::OPTIONS, "/users/1").await;
-    options.assert_ok();
-    assert_eq!(allow(&options), ["GET", "HEAD"]);
-
-    let wrong = app.delete("/users/1").await;
-    wrong.assert_status(405);
-    assert_eq!(allow(&wrong), ["GET", "HEAD"]);
+    app.request(Method::OPTIONS, "/users/1")
+        .await
+        .assert_ok()
+        .assert_header("allow", "GET, HEAD");
+    app.delete("/users/1")
+        .await
+        .assert_status(405)
+        .assert_header("allow", "GET, HEAD");
 }
 
 #[tokio::test]
-async fn routes_api_requests_under_the_api_prefix() {
-    let app = app(false, &Trace::default());
+async fn api_routes_use_the_api_prefix_without_the_web_group() {
+    let trace = Trace::default();
+    let app = app(false, &trace);
 
     app.get("/api/status")
         .await
         .assert_ok()
         .assert_json(json!({ "ok": true }));
+    assert_eq!(trace.take(), ["global (-)"]);
 }
 
 #[tokio::test]
-async fn unmatched_requests_render_a_not_found_page() {
-    let app = app(false, &Trace::default());
+async fn unmatched_requests_run_global_middleware_and_render_a_not_found_page() {
+    let trace = Trace::default();
+    let app = app(false, &trace);
 
     app.get("/nope")
         .await
         .assert_not_found()
         .assert_see("404")
         .assert_see("Not Found");
+    assert_eq!(trace.take(), ["global (-)"]);
 }
 
 #[tokio::test]
@@ -298,26 +307,6 @@ async fn middleware_runs_global_then_group_then_route() {
     app.get("/admin/open").await.assert_ok();
 
     assert_eq!(trace.take(), ["global (-)", "web (/admin/open)", "admin (/admin/open)"]);
-}
-
-#[tokio::test]
-async fn global_middleware_run_for_requests_no_route_matches() {
-    let trace = Trace::default();
-    let app = app(false, &trace);
-
-    app.get("/nope").await.assert_not_found();
-
-    assert_eq!(trace.take(), ["global (-)"]);
-}
-
-#[tokio::test]
-async fn api_routes_dont_get_the_web_group() {
-    let trace = Trace::default();
-    let app = app(false, &trace);
-
-    app.get("/api/status").await.assert_ok();
-
-    assert_eq!(trace.take(), ["global (-)"]);
 }
 
 #[tokio::test]
@@ -479,6 +468,127 @@ async fn redirects_back_home_from_other_sites(#[case] referer: &str) {
         .header("referer", referer)
         .await
         .assert_redirect_to("/");
+}
+
+#[tokio::test]
+async fn redirects_back_to_the_referer_middleware_set() {
+    let app = app(false, &Trace::default());
+
+    app.post("/back/previous")
+        .header("referer", "/users/1")
+        .await
+        .assert_redirect_to("/users/2");
+}
+
+#[tokio::test]
+async fn redirects_back_across_chained_global_middleware_and_tower_layers() {
+    struct RedirectBack;
+
+    impl Middleware for RedirectBack {
+        async fn handle(&self, _request: Request, _next: Next) -> laravel::Result<Response> {
+            Ok(Redirect::back().into_response())
+        }
+    }
+
+    struct ClearReferer;
+
+    impl Middleware for ClearReferer {
+        async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+            request.headers_mut().remove("referer");
+            Ok(next.run(request).await)
+        }
+    }
+
+    let set_referer_layer = || {
+        laravel::http::layer(axum::middleware::from_fn(
+            |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                request
+                    .headers_mut()
+                    .insert("referer", laravel::http::HeaderValue::from_static("/users/3"));
+                next.run(request).await
+            },
+        ))
+    };
+
+    let chained_global = Application::configure()
+        .replace_env(Env::default())
+        .with_middleware(|middleware, _| {
+            middleware.append(PreviousPage).append(RedirectBack);
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/back", || async { "ok" });
+            });
+        })
+        .create();
+
+    chained_global
+        .post("/api/back")
+        .header("referer", "/users/1")
+        .await
+        .assert_redirect_to("/users/2");
+
+    let route_layer = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(move |routing, _| {
+            routing.api(move |route: &mut Router| {
+                route
+                    .post("/back", || async { Redirect::back() })
+                    .middleware(set_referer_layer());
+                route
+                    .post("/back/cleared", || async { Redirect::back() })
+                    .middleware(ClearReferer);
+            });
+        })
+        .create();
+
+    route_layer
+        .post("/api/back")
+        .header("referer", "/users/1")
+        .await
+        .assert_redirect_to("/users/3");
+
+    route_layer
+        .post("/api/back/cleared")
+        .header("referer", "/users/1")
+        .await
+        .assert_redirect_to("/");
+
+    let global_layer = Application::configure()
+        .replace_env(Env::default())
+        .with_middleware(move |middleware, _| {
+            middleware.append(set_referer_layer());
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/back", || async { Redirect::back() });
+            });
+        })
+        .create();
+
+    global_layer
+        .post("/api/back")
+        .header("referer", "/users/1")
+        .await
+        .assert_redirect_to("/users/3");
+
+    let global_layer_before_middleware = Application::configure()
+        .replace_env(Env::default())
+        .with_middleware(move |middleware, _| {
+            middleware.append(set_referer_layer()).append(RedirectBack);
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/back", || async { "ok" });
+            });
+        })
+        .create();
+
+    global_layer_before_middleware
+        .post("/api/back")
+        .header("referer", "/users/1")
+        .await
+        .assert_redirect_to("/users/3");
 }
 
 #[tokio::test]
@@ -832,6 +942,173 @@ async fn json_key_budget_scales_with_limit_body() {
         .json(under_a_long_key(16 * 1024, 30))
         .await
         .assert_ok();
+
+    // Payloads packed with tiny non-empty objects or arrays also count against the budget so they
+    // cannot explode into hundreds of megabytes of container allocations under `LimitBody`.
+    let tiny_objects = format!("{{\"d\":[{}]}}", vec![r#"{"":0}"#; 45_000].join(","));
+    app.post("/api/default")
+        .header("content-type", "application/json")
+        .body(tiny_objects)
+        .await
+        .assert_status(413)
+        .assert_json(json!({ "message": "The POST data is too large." }));
+
+    let tiny_arrays = format!("{{\"d\":[{}]}}", vec!["[0]"; 170_000].join(","));
+    app.post("/api/default")
+        .header("content-type", "application/json")
+        .body(tiny_arrays)
+        .await
+        .assert_status(413)
+        .assert_json(json!({ "message": "The POST data is too large." }));
+}
+
+#[tokio::test]
+async fn lazy_json_input_validates_syntax_respects_object_transforms_and_tiny_limits() {
+    use laravel::http::middleware::LimitBody;
+    use laravel::http::{Middleware, Next, Request, Response};
+
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    struct Payload {
+        title: String,
+    }
+
+    struct InjectTitle;
+
+    impl Middleware for InjectTitle {
+        async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+            request.transform_input(|map| {
+                map.insert("title".into(), json!("injected"));
+            });
+            Ok(next.run(request).await)
+        }
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route
+                    .post("/tiny", |Json(body): Json<serde_json::Value>| async move {
+                        body.to_string()
+                    })
+                    .middleware(LimitBody::bytes(4));
+                route.post("/raw", |request: Request| async move {
+                    request.content().map_or(0, bytes::Bytes::len).to_string()
+                });
+                route
+                    .post(
+                        "/transformed",
+                        |Json(payload): Json<Payload>| async move { payload.title },
+                    )
+                    .middleware(InjectTitle);
+            });
+        })
+        .create();
+
+    app.post("/api/tiny")
+        .header("content-type", "application/json")
+        .body("{}")
+        .await
+        .assert_ok()
+        .assert_see("{}");
+
+    app.post("/api/raw")
+        .header("content-type", "application/json")
+        .body("{not json")
+        .await
+        .assert_status(400);
+
+    app.post("/api/transformed")
+        .header("content-type", "application/json")
+        .body("{}")
+        .await
+        .assert_ok()
+        .assert_see("injected");
+}
+
+#[tokio::test]
+async fn lazy_form_input_spoofs_by_the_last_method_field_and_respects_object_transforms() {
+    use laravel::http::{Middleware, Next, Request, Response};
+
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    struct Payload {
+        title: String,
+        tags: Vec<String>,
+    }
+
+    struct InjectTitle;
+
+    impl Middleware for InjectTitle {
+        async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+            request.transform_input(|map| {
+                map.insert("title".into(), json!("injected"));
+            });
+            Ok(next.run(request).await)
+        }
+    }
+
+    static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    struct CountBuilds;
+
+    impl Middleware for CountBuilds {
+        async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+            request.transform_input(|_| {
+                BUILT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            Ok(next.run(request).await)
+        }
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/posts", || async { "posted" });
+                route.post("/unread", || async { "unread" }).middleware(CountBuilds);
+                route.put("/posts", || async { "put" });
+                route
+                    .post("/transformed", |request: Request| async move {
+                        let payload: Payload = request.parse()?;
+                        Ok::<_, laravel::Error>(format!("{} {}", payload.title, payload.tags.join(",")))
+                    })
+                    .middleware(InjectTitle);
+            });
+        })
+        .create();
+
+    // `_method` is read from the form's fields as the parsed input would hold it...
+    for (body, expected) in [
+        ("_method=PUT", "put"),
+        ("_method=PATCH&_method=PUT", "put"),
+        ("_method[x]=1&_method=PUT", "put"),
+        ("_method=PUT&_method[x]=1", "posted"),
+        ("_method=PUT&_method[]=1", "posted"),
+        ("_method[=PUT", "put"),
+        ("_methods=PUT", "posted"),
+    ] {
+        app.post("/api/posts")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .await
+            .assert_ok()
+            .assert_see(expected);
+    }
+
+    // ...and the input is parsed when the route reads it, with every transform applied.
+    app.post("/api/transformed")
+        .form([("title", "sent"), ("tags[]", "a"), ("tags[]", "b")])
+        .await
+        .assert_ok()
+        .assert_see("injected a,b");
+
+    // A route that never reads the form never builds its input.
+    app.post("/api/unread")
+        .form([("title", "sent"), ("tags[]", "a")])
+        .await
+        .assert_ok()
+        .assert_see("unread");
+    assert_eq!(BUILT.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

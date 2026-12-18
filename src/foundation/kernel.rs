@@ -29,6 +29,8 @@ pub(super) struct Kernel {
     pub(super) app: Arc<App>,
     pub(super) proxies: TrustProxies,
     pub(super) health: Option<String>,
+    #[cfg(feature = "opentelemetry")]
+    pub(super) continue_incoming_traces: bool,
 }
 
 /// Wrap the router in the kernel. The kernel's parts (and the fast global middleware chain when
@@ -197,7 +199,7 @@ where
 /// The request's span, context, and log line, around everything else.
 ///
 /// The fast path (no trailing-slash check, no active request span or access log, not `/up` or
-/// live-reload) runs without allocating a `BoxFuture`.
+/// live-reload) runs without allocating a `BoxFuture` unless a handler registers an `on_finish` callback.
 #[derive(Clone)]
 struct KernelLayer(Arc<Kernel>);
 
@@ -222,6 +224,7 @@ struct KernelService<S> {
 struct ScopedFuture<F> {
     context: Context,
     fut: ManuallyDrop<F>,
+    finish_handed_off: bool,
 }
 
 impl<F> ScopedFuture<F> {
@@ -229,6 +232,7 @@ impl<F> ScopedFuture<F> {
         Self {
             context,
             fut: ManuallyDrop::new(fut),
+            finish_handed_off: false,
         }
     }
 }
@@ -250,6 +254,9 @@ impl<F> Drop for ScopedFuture<F> {
         self.context
             .clone()
             .sync_scope(|| unsafe { ManuallyDrop::drop(&mut self.fut) });
+        if !self.finish_handed_off {
+            self.context.close_finish();
+        }
     }
 }
 
@@ -269,13 +276,14 @@ where
 {
     type Output = Result<Response, Infallible>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
         // SAFETY: `fut` is structurally pinned and never moved out of `self`...
-        match unsafe { self.get_unchecked_mut() } {
+        match unsafe { self.as_mut().get_unchecked_mut() } {
             Self::Immediate(response) => Poll::Ready(Ok(response.take().expect("KernelFuture polled after Ready"))),
             Self::Fast { fut, id, cut_off } => {
                 let mut id = || id.take().expect("id taken once");
                 if cut_off.is_ready(&fut.context, cx) {
+                    fut.context.close_finish();
                     return Poll::Ready(Ok(with_request_id(stopped(), id())));
                 }
 
@@ -286,11 +294,28 @@ where
                         let mut response = response.map(|body| InContext::wrap(body, context.clone(), Span::none()));
                         warn_of_dropped_flash(&mut response, context, &Span::none());
 
+                        if let Some(finish) = context.finish() {
+                            let context = context.clone();
+                            let id = id();
+                            fut.finish_handed_off = true;
+                            self.set(Self::Slow(Box::pin(async move {
+                                let response = race_cut_off(&context, async {
+                                    finish.await;
+                                    response
+                                })
+                                .await
+                                .unwrap_or_else(stopped);
+                                Ok(with_request_id(response, id))
+                            })));
+                            return self.poll(cx);
+                        }
+
                         Poll::Ready(Ok(with_request_id(response, id())))
                     }
                     Poll::Ready(Err(never)) => match never {},
                     Poll::Pending => {
                         if cut_off.watch(&fut.context, cx) {
+                            fut.context.close_finish();
                             Poll::Ready(Ok(with_request_id(stopped(), id())))
                         } else {
                             Poll::Pending
@@ -385,7 +410,7 @@ where
         }
 
         let origin = lazy_origin(request.headers(), request.uri());
-        let span = request_span(&mut request, &id, origin.scheme_str());
+        let span = self.kernel.request_span(&mut request, &id, origin.scheme_str());
         if !span.is_disabled() {
             let (inner, kernel) = self.detach();
             return KernelFuture::Slow(Box::pin(async move {
@@ -486,7 +511,7 @@ where
     let span = if handling.health_check || handling.reload_stream {
         Span::none()
     } else {
-        request_span(&mut request, &id, origin.scheme_str())
+        kernel.request_span(&mut request, &id, origin.scheme_str())
     };
 
     respond(request, next, kernel, id, origin, span, handling).await
@@ -507,6 +532,7 @@ where
     S: Service<axum::extract::Request, Response = Response, Error = Infallible> + Send + 'static,
     S::Future: Send,
 {
+    let is_head = *request.method() == Method::HEAD;
     let has_span = !span.is_disabled();
     let context = kernel.context(&request, origin, &id);
     let line = (has_span || handling.log).then(|| RequestLine {
@@ -522,7 +548,7 @@ where
     } else if handling.reload_stream {
         crate::view::reload::stream(&context).map(|body| InContext::wrap(body, context.clone(), Span::none()))
     } else {
-        let scoped = context.clone().scope(call_next(next, request));
+        let scoped = context.clone().run_work(call_next(next, request));
         let response = if has_span {
             race_cut_off(&context, scoped.instrument(span.clone())).await
         } else {
@@ -530,7 +556,10 @@ where
         };
         match response {
             Some(response) => response.map(|body| InContext::wrap(body, context.clone(), span.clone())),
-            None => stopped(),
+            None => {
+                context.close_finish();
+                stopped()
+            }
         }
     };
 
@@ -553,11 +582,28 @@ where
         return response;
     };
 
-    // The server drops the body of a response that can't have one unread...
-    if matches!(status, 100..=199 | 204 | 304) {
+    // The server drops a body unread once it has sent the body's length, so it never polls the body...
+    // of a `HEAD` response, an empty one, or one whose status can't have a body...
+    let unsent = response.body().size_hint().exact().or_else(|| {
+        response
+            .headers()
+            .get(header::CONTENT_LENGTH)?
+            .to_str()
+            .ok()?
+            .parse()
+            .ok()
+    });
+    if is_head || unsent == Some(0) || matches!(status, 100..=199 | 204 | 304) {
         line.status = status;
     }
-    response.map(|body| Body::new(Logged { body, line, status }))
+    response.map(|body| {
+        Body::new(Logged {
+            body,
+            line,
+            status,
+            unsent,
+        })
+    })
 }
 
 /// Race `fut` against the shutdown cut-off without subscribing to the shutdown watch channel
@@ -587,37 +633,43 @@ where
     .await
 }
 
-/// The request's span, which its handler, its log lines, and its OpenTelemetry trace run in.
-fn request_span(request: &mut axum::extract::Request, id: &RequestId, scheme: &str) -> Span {
-    let method = request.method().as_str();
-    let path = request.uri().path();
-    let otel_method = super::telemetry::http_method(method);
-    let span = tracing::info_span!(
-        target: REQUEST_TARGET,
-        "request",
-        id = id.as_str(),
-        method = method,
-        path = path,
-        route = tracing::field::Empty,
-        otel.name = otel_method.name,
-        otel.kind = "server",
-        otel.status_code = tracing::field::Empty,
-        http.request.method = otel_method.attribute,
-        http.request.method_original = otel_method.original,
-        http.route = tracing::field::Empty,
-        http.response.status_code = tracing::field::Empty,
-        url.path = path,
-        url.scheme = scheme,
-    );
-    if !span.is_disabled() {
-        #[cfg(feature = "opentelemetry")]
-        super::telemetry::continue_trace(&span, request.headers());
-        request
-            .extensions_mut()
-            .insert(super::telemetry::RequestSpan(span.clone()));
-    }
+impl Kernel {
+    /// The request's span, which its handler, its log lines, and its OpenTelemetry trace run in.
+    fn request_span(&self, request: &mut axum::extract::Request, id: &RequestId, scheme: &str) -> Span {
+        let method = request.method().as_str();
+        let path = request.uri().path();
+        let otel_method = super::telemetry::http_method(method);
+        let span = tracing::info_span!(
+            target: REQUEST_TARGET,
+            "request",
+            id = id.as_str(),
+            method = method,
+            path = path,
+            route = tracing::field::Empty,
+            otel.name = otel_method.name,
+            otel.kind = "server",
+            sentry.name = otel_method.name,
+            sentry.op = "http.server",
+            otel.status_code = tracing::field::Empty,
+            http.request.method = otel_method.attribute,
+            http.request.method_original = otel_method.original,
+            http.route = tracing::field::Empty,
+            http.response.status_code = tracing::field::Empty,
+            url.path = path,
+            url.scheme = scheme,
+        );
+        if !span.is_disabled() {
+            #[cfg(feature = "opentelemetry")]
+            if self.continue_incoming_traces {
+                super::telemetry::continue_trace(&span, request.headers());
+            }
+            request
+                .extensions_mut()
+                .insert(super::telemetry::RequestSpan(span.clone()));
+        }
 
-    span
+        span
+    }
 }
 
 /// `499`, nginx's status for a client that closed the connection before the response was sent.
@@ -674,12 +726,13 @@ impl Drop for RequestLine {
     }
 }
 
-/// A response's body that writes the request's line once the body ends. A body that fails ends the
-/// response on the server's side, so its line keeps the response's status.
+/// A response's body that writes the request's line once the body ends or has yielded its length. A
+/// body that fails ends the response on the server's side, so its line keeps the response's status.
 struct Logged {
     body: Body,
     line: RequestLine,
     status: u16,
+    unsent: Option<u64>,
 }
 
 impl HttpBody for Logged {
@@ -689,8 +742,17 @@ impl HttpBody for Logged {
     fn poll_frame(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.body).poll_frame(cx);
-        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
-            this.line.status = this.status;
+        match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(unsent), Some(data)) = (&mut this.unsent, frame.data_ref()) {
+                    *unsent = unsent.saturating_sub(data.len() as u64);
+                    if *unsent == 0 {
+                        this.line.status = this.status;
+                    }
+                }
+            }
+            Poll::Ready(_) => this.line.status = this.status,
+            Poll::Pending => {}
         }
         polled
     }

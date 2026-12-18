@@ -124,6 +124,8 @@ impl Prepared {
             status = tracing::field::Empty,
             otel.name = otel_method.name,
             otel.kind = "client",
+            sentry.name = otel_method.name,
+            sentry.op = "http.client",
             otel.status_code = tracing::field::Empty,
             http.request.method = otel_method.attribute,
             http.request.method_original = otel_method.original,
@@ -197,7 +199,7 @@ impl Prepared {
             outcome => outcome,
         };
         if let Some((recording, sent)) = sent {
-            recording.record(&sent, outcome.as_ref().ok().map(StreamedResponse::so_far));
+            recording.record(sent, outcome.as_ref().ok().map(StreamedResponse::so_far));
         }
         log(
             head,

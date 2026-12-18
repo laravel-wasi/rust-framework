@@ -65,8 +65,20 @@ async fn each_task_runs_in_a_span_inside_the_commands() {
     assert_eq!(
         lines.find("heartbeat")["spans"],
         serde_json::json!([
-            { "name": "command", "command": "schedule:run", "otel.name": "schedule:run" },
-            { "name": "scheduled_task", "task": "heartbeat", "otel.name": "heartbeat" },
+            {
+                "name": "command",
+                "command": "schedule:run",
+                "otel.name": "schedule:run",
+                "sentry.name": "schedule:run",
+                "sentry.op": "console.command",
+            },
+            {
+                "name": "scheduled_task",
+                "task": "heartbeat",
+                "otel.name": "heartbeat",
+                "sentry.name": "heartbeat",
+                "sentry.op": "schedule.task",
+            },
         ])
     );
 }

@@ -416,12 +416,12 @@ impl<M: Searchable> Query<M> {
     /// Awaiting the page fails as [`get`](Self::get) does.
     #[track_caller]
     pub fn paginate(&self, per_page: u64) -> Paginate<Paginator<M>> {
-        let search = self.clone();
+        let search = self.unlimited();
         let caller = Location::caller();
         paginate_with(per_page, move |offset, limit| {
             Box::pin(
                 async move {
-                    match search.unlimited().prepare().await? {
+                    match search.prepare().await? {
                         Prepared::Database(query) => {
                             let total = query.count().await?;
                             let items = if offset < total {
@@ -456,12 +456,12 @@ impl<M: Searchable> Query<M> {
     /// Awaiting the page fails as [`get`](Self::get) does.
     #[track_caller]
     pub fn simple_paginate(&self, per_page: u64) -> Paginate<SimplePaginator<M>> {
-        let search = self.clone();
+        let search = self.unlimited();
         let caller = Location::caller();
         simple_paginate_with(per_page, move |offset, limit| {
             Box::pin(
                 async move {
-                    match search.unlimited().prepare().await? {
+                    match search.prepare().await? {
                         Prepared::Database(query) => query.offset(offset).limit(limit).get().await,
                         Prepared::Fused(rankings) => {
                             load(&search.base, rankings.window(offset, Some(limit)).keys).await
@@ -622,12 +622,11 @@ impl<M: Searchable> Query<M> {
                 min_similarity,
             } => Prepared::Database(Box::new(engine::database::semantic(
                 base,
-                index,
                 &self.filters,
                 vector,
                 min_similarity.unwrap_or(semantic::DEFAULT_MIN_SIMILARITY),
                 &request,
-            )?)),
+            ))),
             Ranking::Hybrid {
                 vector: Some(vector),
                 min_similarity,
@@ -641,7 +640,7 @@ impl<M: Searchable> Query<M> {
                 };
                 let text = engine::database::query(base.clone(), index, &self.filters, &[], &window)?;
                 let min_similarity = min_similarity.unwrap_or(semantic::DEFAULT_MIN_SIMILARITY);
-                let meaning = engine::database::semantic(base, index, &self.filters, vector, min_similarity, &window)?;
+                let meaning = engine::database::semantic(base, &self.filters, vector, min_similarity, &window);
                 Prepared::Fused(Rankings {
                     text: keys_of::<M>(&text.pluck(M::META.key).await?)?,
                     text_weight: *text_weight,

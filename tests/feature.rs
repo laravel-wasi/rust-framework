@@ -1130,8 +1130,8 @@ async fn flags_of_another_scope_or_kind_are_server_errors() -> laravel::Result<(
             [
                 features.activate(flag("billing_v2")).await,
                 features.activate(flag("purchase-button")).await,
-                features.activate_with(flag("new_api"), json!(true)).await,
                 feature::activate(flag("new_api")).await,
+                feature::activate_with(flag("new_api"), json!(true)).await,
             ]
         })
         .await;
@@ -1139,7 +1139,7 @@ async fn flags_of_another_scope_or_kind_are_server_errors() -> laravel::Result<(
     let expected = [
         "the `billing_v2` flag is checked for `core::feature::Team`, not `core::feature::Member`",
         "the `purchase-button` flag has a rich value, so it activates with `activate_with`",
-        "the `new_api` flag is a `bool`, so it activates with `activate`",
+        "the `new_api` flag is checked for `core::feature::Member`, not `laravel::feature::Global`",
         "the `new_api` flag is checked for `core::feature::Member`, not `laravel::feature::Global`",
     ];
     for (error, expected) in errors.into_iter().zip(expected) {
@@ -1226,6 +1226,29 @@ async fn an_admin_endpoint_changes_a_flag_by_name() -> laravel::Result<()> {
         .await
         .assert_no_content();
     assert_eq!(color().await?, None);
+
+    // A `bool` flag takes `true`, the only value that fits it.
+    let new_api_active = async || {
+        app.scope(async || Member { id: 1 }.features().active(new_api).await)
+            .await
+    };
+    assert!(!new_api_active().await?);
+    app.put("/api/members/1/flags/new_api")
+        .json(json!({ "value": "yes" }))
+        .await
+        .assert_status(422)
+        .assert_see("The value doesn't fit the `new_api` flag");
+    assert!(!new_api_active().await?);
+    app.put("/api/members/1/flags/new_api")
+        .json(json!({ "value": true }))
+        .await
+        .assert_no_content();
+    assert!(new_api_active().await?);
+    app.put("/api/members/1/flags/new_api")
+        .json(json!({ "value": null }))
+        .await
+        .assert_no_content();
+    assert!(!new_api_active().await?);
 
     Ok(())
 }

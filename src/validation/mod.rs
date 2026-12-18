@@ -125,8 +125,8 @@
 //!
 //! These rules read the request, such as its route parameters or its logged-in user:
 //!
-//! - `unique` with `ignore = user` or `ignore = route::<Team>("team")`.
-//! - `unique` and `exists` with a `filter` that reads `route::<Project>("project")`.
+//! - `unique` with `ignore = user`, `ignore = route`, or `ignore = route("team")`.
+//! - `unique` and `exists` with a `filter` that reads `route::<Project>("project")` or `route::<Project>()`.
 //! - `current_password`.
 //!
 //! [`Validate::validate`] and [`Rules::validate`] have no request, so these rules fail there with a
@@ -142,9 +142,9 @@ pub use laravel_http::validation::invalid;
 pub(crate) use laravel_http::validation::*;
 #[doc(inline)]
 pub use laravel_http::validation::{
-    Field, FromInput, InputNumber, InputObject, InputValue, IntoRules, InvalidInput, Message, Number, PasswordRule,
-    Rule, RuleError, RuleValue, Rules, Sometimes, Valid, ValidRequest, Validate, ValidatesRequest, ValidationError,
-    ValidationRule, regex,
+    Field, FromInput, InputNumber, InputObject, InputValue, IntoRuleChoice, IntoRules, InvalidInput, Message, Number,
+    PasswordRule, Rule, RuleError, RuleValue, Rules, Sometimes, Valid, ValidRequest, Validate, ValidatesRequest,
+    ValidationError, ValidationRule, regex,
 };
 
 /// Derives [`Validate`] from `#[validate(..)]` attributes on a named struct's fields.
@@ -165,7 +165,8 @@ pub use laravel_http::validation::{
 /// These attributes go on the struct itself:
 ///
 /// - `#[validate(anyone)]`, `#[validate(authenticated)]`, and `#[validate(authorize(..))]`
-///   implement [`ValidatesRequest`].
+///   implement [`ValidatesRequest`]. Add `rules = Self::rules` to any of them to supply
+///   [`ValidatesRequest::rules`] without writing the trait implementation.
 /// - `#[validate(form = "login")]` sets [`Validate::form`].
 ///
 /// ```

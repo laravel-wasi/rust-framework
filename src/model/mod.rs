@@ -635,7 +635,8 @@ pub use laravel_rust_model_macros::update;
 
 #[doc(hidden)]
 pub use self::route::{
-    __RouteScope, __Side, __bind, __find_by_route_key, __find_in_route, __route_field, __scope_owned, __scope_through,
+    __RouteBinding, __RouteScope, __Side, __bind, __find_by_route_key, __find_in_route, __matches_extractor,
+    __route_field, __scope_owned, __scope_through,
 };
 pub use self::users::Users;
 #[doc(hidden)]

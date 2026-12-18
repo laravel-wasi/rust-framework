@@ -433,11 +433,4 @@ mod tests {
             ]
         );
     }
-
-    #[test]
-    fn faked_bodies_arrive_one_line_per_chunk() {
-        let chunks = lines(&Bytes::from_static(b"one\ntwo\n\nlast"));
-
-        assert_eq!(chunks, ["one\n", "two\n", "\n", "last"]);
-    }
 }

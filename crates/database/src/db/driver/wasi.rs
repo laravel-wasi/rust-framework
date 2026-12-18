@@ -67,6 +67,21 @@ impl WasiConn {
         Ok(())
     }
 
+    pub(crate) async fn transaction_active(&mut self) -> Result<bool, DatabaseError> {
+        if self.transaction_depth == 0 || !self.transport.supports_interactive_transactions() {
+            return Ok(false);
+        }
+        match self.transport.is_autocommit() {
+            Some(true) => {
+                self.transaction_depth = 0;
+                Ok(false)
+            }
+            Some(false) => Ok(true),
+            // Fail closed when the transport cannot prove whether a backend transaction is still open.
+            None => Ok(false),
+        }
+    }
+
     pub(crate) async fn close(self) {}
 
     pub(crate) async fn execute_simple(&mut self, sql: &str) -> Result<DriverResult, DatabaseError> {

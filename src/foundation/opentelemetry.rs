@@ -100,7 +100,7 @@ pub(super) fn layer(provider: &SdkTracerProvider, config: &Config) -> BoxedLayer
     let not_the_sdk = filter_fn(|metadata| !metadata.target().starts_with("opentelemetry"));
 
     tracing_opentelemetry::layer()
-        .with_tracer(provider.tracer("laravel"))
+        .with_tracer(WithoutSentryFields(provider.tracer("laravel")))
         .with_threads(false)
         .with_tracked_inactivity(false)
         .with_filter(spans.or(events).and(not_the_sdk))
@@ -286,4 +286,73 @@ pub(super) fn shut_down(provider: &SdkTracerProvider) {
             || tracing::warn!(target: "laravel::opentelemetry", %error, "Spans couldn't be exported before exiting"),
         );
     }
+}
+
+/// The SDK's tracer, leaving out the `sentry.name` and `sentry.op` fields that Laravel's spans
+/// carry for Sentry's `tracing` layer. They repeat the span's name, so exporting them would send
+/// each value twice.
+struct WithoutSentryFields(opentelemetry_sdk::trace::Tracer);
+
+impl opentelemetry::trace::Tracer for WithoutSentryFields {
+    type Span = SpanWithoutSentryFields;
+
+    fn build_with_context(
+        &self,
+        mut builder: opentelemetry::trace::SpanBuilder,
+        parent_cx: &opentelemetry::Context,
+    ) -> Self::Span {
+        if let Some(attributes) = &mut builder.attributes {
+            attributes.retain(|attribute| !is_sentry_field(&attribute.key));
+        }
+
+        SpanWithoutSentryFields(self.0.build_with_context(builder, parent_cx))
+    }
+}
+
+struct SpanWithoutSentryFields(opentelemetry_sdk::trace::Span);
+
+impl opentelemetry::trace::Span for SpanWithoutSentryFields {
+    fn add_event_with_timestamp<T>(&mut self, name: T, timestamp: std::time::SystemTime, attributes: Vec<KeyValue>)
+    where
+        T: Into<std::borrow::Cow<'static, str>>,
+    {
+        self.0.add_event_with_timestamp(name, timestamp, attributes);
+    }
+
+    fn span_context(&self) -> &opentelemetry::trace::SpanContext {
+        self.0.span_context()
+    }
+
+    fn is_recording(&self) -> bool {
+        self.0.is_recording()
+    }
+
+    fn set_attribute(&mut self, attribute: KeyValue) {
+        if !is_sentry_field(&attribute.key) {
+            self.0.set_attribute(attribute);
+        }
+    }
+
+    fn set_status(&mut self, status: opentelemetry::trace::Status) {
+        self.0.set_status(status);
+    }
+
+    fn update_name<T>(&mut self, new_name: T)
+    where
+        T: Into<std::borrow::Cow<'static, str>>,
+    {
+        self.0.update_name(new_name);
+    }
+
+    fn add_link(&mut self, span_context: opentelemetry::trace::SpanContext, attributes: Vec<KeyValue>) {
+        self.0.add_link(span_context, attributes);
+    }
+
+    fn end_with_timestamp(&mut self, timestamp: std::time::SystemTime) {
+        self.0.end_with_timestamp(timestamp);
+    }
+}
+
+fn is_sentry_field(key: &opentelemetry::Key) -> bool {
+    matches!(key.as_str(), "sentry.name" | "sentry.op")
 }
