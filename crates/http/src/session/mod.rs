@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 pub use self::drivers::{Drivers, DriversInternals};
 pub use self::forgery::{PreventRequestForgery, TokenMismatch};
 pub use self::middleware::StartSession;
+#[cfg(feature = "inertia")]
 pub(crate) use self::redirect::previous_url;
 use self::store::FileStore;
 pub use self::store::{Identity, MemoryStore, SessionStore, Write};
