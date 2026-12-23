@@ -774,6 +774,10 @@ Laravel provides helpers to classify common database errors across PostgreSQL, M
 | `db::is_check_violation(&error)` | `CHECK` constraint violation |
 | `db::is_lost_connection(&error)` | Dropped connection, server restart, or failed-over read-only primary |
 
+If Laravel loses the connection while running a query, it reconnects and tries the query once more. This applies to both reads and writes, except for cursors and queries inside a transaction.
+
+If the database commits a write before the connection drops, the retry can apply it twice. For example, to prevent duplicate orders, give each order a unique reference and enforce it with a unique index.
+
 <a name="transactions"></a>
 ## Transactions
 

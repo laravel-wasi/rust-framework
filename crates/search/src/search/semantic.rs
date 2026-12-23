@@ -61,26 +61,50 @@ impl Embedder {
 /// the application has no embedder.
 pub(crate) fn no_embedder(what: &str, model: &str) -> crate::Error {
     crate::error::fail(format!(
-        "a {what} of `{model}` needs embeddings, and the application has no embedder; register one with \
-         `app.search().embed_with(..)` that calls your embedding provider"
+        "a {what} of `{model}` needs embeddings, and the application has no embedder; enable the `ai` feature on \
+         `laravel-rust` or register one with `app.search().embed_with(..)`"
     ))
 }
 
-/// The embeddings of `texts` from the application's embedder, at most [`BATCH`] at a time, after
-/// checking that there's one for each text with the dimensions that `index`'s model declares.
-pub(crate) async fn embed(index: &Index, model: &str, what: &str, texts: Vec<String>) -> Result<Vec<Vector>> {
-    let Some(embedder) = Embedder::current() else {
-        return Err(no_embedder(what, model));
+/// The embeddings of `texts` from the application's embedder (or the AI SDK's default embedder
+/// when the `ai` feature is enabled), at most [`BATCH`] at a time, after checking that there's
+/// one for each text with the dimensions that `index`'s model declares.
+pub(crate) async fn embed(
+    index: &Index,
+    model: &str,
+    what: &str,
+    texts: Vec<String>,
+    for_query: bool,
+) -> Result<Vec<Vector>> {
+    let custom_embedder = Embedder::current();
+    let ai_embedder = if custom_embedder.is_none() {
+        Context::current().and_then(|ctx| ctx.try_part::<crate::db::TextEmbedder>().cloned())
+    } else {
+        None
     };
+    if custom_embedder.is_none() && ai_embedder.is_none() {
+        return Err(no_embedder(what, model));
+    }
     let Some(dimensions) = index.dimensions else {
         return Err(no_embedding_field(what, model));
     };
     let mut all = Vec::with_capacity(texts.len());
     for batch in texts.chunks(BATCH) {
         let count = batch.len();
-        let vectors = (embedder.0)(batch.to_vec())
-            .await
-            .with_context(|| format!("embedding {count} texts for `{model}`"))?;
+        let vectors = if let Some(embedder) = &custom_embedder {
+            (embedder.0)(batch.to_vec())
+                .await
+                .with_context(|| format!("embedding {count} texts for `{model}`"))?
+        } else if let Some(ai) = &ai_embedder {
+            ai.embed(batch.to_vec(), Some(dimensions), for_query)
+                .await
+                .with_context(|| format!("embedding {count} texts for `{model}`"))?
+                .into_iter()
+                .map(Vector::from)
+                .collect()
+        } else {
+            return Err(no_embedder(what, model));
+        };
         if vectors.len() != count {
             return Err(crate::error::fail(format!(
                 "the embedder returned {} embeddings for {count} texts of `{model}`; return one embedding for each \

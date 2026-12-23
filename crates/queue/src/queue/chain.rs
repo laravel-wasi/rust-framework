@@ -216,13 +216,13 @@ impl Chain {
         values: &Values,
         delay: Option<Duration>,
         member_of: Option<BatchId>,
-    ) -> Result<JobId> {
+    ) -> Result<Option<JobId>> {
         let manager = QueueManager::of(context.services());
         let (payload, connection, queue) = self.into_payload(&manager, job, values, member_of)?;
         let id = payload.id;
 
-        send(manager, payload, connection, queue, delay).await?;
-        Ok(id)
+        let pushed = send(manager, payload, connection, queue, delay).await?;
+        Ok(pushed.then_some(id))
     }
 
     fn into_payload(
@@ -320,8 +320,9 @@ pub enum ChainDispatched {
 
 /// A chain of jobs on its way to the queue.
 ///
-/// Await the chain to dispatch its first step. Awaiting returns a [`ChainDispatched`] for that
-/// step. The errors and panics of awaiting are listed on [`queue::chain`](super::chain).
+/// Await the chain to dispatch its first step. Awaiting returns `Some(ChainDispatched)` for that
+/// step, or `None` when the first job is unique and another dispatch already holds its lock. The
+/// errors and panics of awaiting are listed on [`queue::chain`](super::chain).
 ///
 /// The queue dispatches each job once the job before it succeeds or deletes itself. A job that
 /// releases itself runs again before the chain continues. A job that fails for good stops the
@@ -433,7 +434,7 @@ impl PendingChain {
         Ok(chain)
     }
 
-    async fn send(self) -> Result<ChainDispatched> {
+    async fn send(self) -> Result<Option<ChainDispatched>> {
         let mut rest = self.chain?;
         let context = Context::expect_for("laravel::queue::chain()", self.caller);
         let delay = self.delay.map(|delay| delay.remaining());
@@ -446,7 +447,7 @@ impl PendingChain {
             Link::Job(first) => rest
                 .dispatch(first, &context, &context.values(), delay, None)
                 .await
-                .map(ChainDispatched::Job),
+                .map(|id| id.map(ChainDispatched::Job)),
             Link::Batch { batch } => {
                 if delay.is_some() {
                     return Err(crate::error::fail("a chain starting with a batch can't have a delay"));
@@ -455,15 +456,15 @@ impl PendingChain {
                 batch
                     .dispatch_after_commit(context, Some((rest, None)))
                     .await
-                    .map(ChainDispatched::Batch)
+                    .map(|id| Some(ChainDispatched::Batch(id)))
             }
         }
     }
 }
 
 impl IntoFuture for PendingChain {
-    type Output = Result<ChainDispatched>;
-    type IntoFuture = BoxFuture<'static, Result<ChainDispatched>>;
+    type Output = Result<Option<ChainDispatched>>;
+    type IntoFuture = BoxFuture<'static, Result<Option<ChainDispatched>>>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.send())

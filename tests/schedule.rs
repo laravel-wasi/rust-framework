@@ -2044,3 +2044,35 @@ fn misplaced_job_options_stop_startup() {
         .to_string();
     assert!(bad_queue.contains("only supported for scheduled jobs"), "{bad_queue}");
 }
+
+#[test]
+fn running_a_large_scheduled_task_keeps_the_scheduler_off_the_stack() {
+    // A test thread's stack is 2 MiB, unless `RUST_MIN_STACK` raises it...
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = configure()
+                        .with_schedule(|schedule, _| {
+                            schedule
+                                .call(|| async {
+                                    let rows = std::hint::black_box([0_u8; 256 * 1024]);
+                                    tokio::task::yield_now().await;
+                                    assert_eq!(rows.len(), 256 * 1024);
+                                })
+                                .every_minute()
+                                .name("large");
+                        })
+                        .create();
+
+                    app.command("schedule:run").await.assert_successful();
+                });
+        })
+        .unwrap()
+        .join()
+        .expect("running a scheduled task shouldn't overflow the stack");
+}

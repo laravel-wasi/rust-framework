@@ -16,6 +16,7 @@ use crate::context::Internals as _;
 use crate::error::ErrorInternals as _;
 use crate::{Error, Result};
 
+use super::builder::{PendingVector, vector_text};
 #[cfg(any(feature = "database-mysql", feature = "database-sqlite", feature = "database-wasi"))]
 use super::driver::LastInsertId;
 use super::driver::{DatabaseError, DriverConn, DriverResult};
@@ -277,13 +278,51 @@ pub struct ResultSet {
     pub result: QueryResult,
 }
 
+type TextEmbedderFn =
+    Arc<dyn Fn(Vec<String>, Option<u32>, bool) -> BoxFuture<'static, Result<Vec<Vec<f32>>>> + Send + Sync>;
+
+/// Framework-internal hook registered by the `ai` feature so vector queries and semantic search
+/// can embed plain strings automatically.
+#[derive(Clone)]
+pub struct TextEmbedder {
+    embed: TextEmbedderFn,
+}
+
+impl fmt::Debug for TextEmbedder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("TextEmbedder").finish_non_exhaustive()
+    }
+}
+
+impl TextEmbedder {
+    /// Wrap an async batch embedding callback (`(inputs, dimensions, for_query) -> vectors`).
+    pub fn new<F, Fut>(embed: F) -> Self
+    where
+        F: Fn(Vec<String>, Option<u32>, bool) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<Vec<f32>>>> + Send + 'static,
+    {
+        Self {
+            embed: Arc::new(move |inputs, dimensions, for_query| Box::pin(embed(inputs, dimensions, for_query))),
+        }
+    }
+
+    /// Embed `inputs` with an optional target `dimensions` count and document/query retrieval hint.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error reported by the underlying embedding provider callback.
+    pub async fn embed(&self, inputs: Vec<String>, dimensions: Option<u32>, for_query: bool) -> Result<Vec<Vec<f32>>> {
+        (self.embed)(inputs, dimensions, for_query).await
+    }
+}
+
 struct ReadyQuery<'c> {
     source: Source<'c>,
     sql: SqlStr,
     params: std::result::Result<Vec<Value<'static>>, String>,
+    pending_vectors: Vec<PendingVector>,
     force_write: bool,
     bindings: Vec<Binding>,
-    replay: bool,
     location: &'static Location<'static>,
 }
 
@@ -299,6 +338,9 @@ enum QueryState<'c> {
 /// [`select`](Self::select), go to a read replica when the connection has one, unless a transaction,
 /// a sticky write, or [`use_write_connection`](Self::use_write_connection) sends them to the writer.
 /// Writes, such as [`insert`](Self::insert), and every `_returning` method use the writer.
+///
+/// If the connection drops, Laravel retries the query once on a new connection, except for
+/// cursors and queries in a transaction. A write can run twice if the server lost the reply.
 #[must_use = "a query does nothing until it is executed"]
 pub struct Query<'c>(QueryState<'c>);
 
@@ -312,7 +354,6 @@ impl fmt::Debug for Query<'_> {
                 .field("sql", &ready.sql.as_str())
                 .field("bindings", &ready.bindings)
                 .field("force_write", &ready.force_write)
-                .field("replay", &ready.replay)
                 .finish_non_exhaustive(),
             QueryState::Failed(error) => f.debug_tuple("Query::Failed").field(error).finish(),
         }
@@ -326,9 +367,9 @@ impl<'c> Query<'c> {
             source,
             sql: sql.into_sql_str(),
             params: Ok(Vec::new()),
+            pending_vectors: Vec::new(),
             force_write: false,
             bindings: Vec::new(),
-            replay: false,
             location: Location::caller(),
         })))
     }
@@ -398,6 +439,13 @@ impl<'c> Query<'c> {
         self
     }
 
+    pub(crate) fn with_pending_vectors(mut self, pending: Vec<PendingVector>) -> Self {
+        if let QueryState::Ready(ready) = &mut self.0 {
+            ready.pending_vectors = pending;
+        }
+        self
+    }
+
     /// Map rows with [`FromRow`], reporting mapping errors at the query's call site instead of inside the mapping code.
     pub(crate) fn row_mapper<T: FromRow>(&self) -> impl Fn(&Row) -> Result<T> + Send + use<T> {
         let reader = self.row_reader();
@@ -415,17 +463,6 @@ impl<'c> Query<'c> {
                 connection: None,
             },
         }
-    }
-
-    /// Run the query once more, on a new connection, when the connection is lost while it runs.
-    ///
-    /// Use it only for a query that's safe to run twice, because the server may have run the first
-    /// attempt before the connection broke. Queries in a transaction and cursors never run twice.
-    pub fn retry_on_lost_connection(mut self) -> Self {
-        if let QueryState::Ready(ready) = &mut self.0 {
-            ready.replay = true;
-        }
-        self
     }
 
     /// Run this query on the writer, such as a `SELECT ... FOR UPDATE`. Writes and queries in a
@@ -800,6 +837,7 @@ impl<'c> Query<'c> {
         let span = span(ready.source.entry().driver, ready.sql.as_str());
         let stream = async_stream::try_stream! {
             let mut ready = ready;
+            resolve_pending_vectors(&mut ready).await?;
             let (mut info, entry, params) = start(&mut ready, true)?;
             let precision = entry.config.time_precision;
 
@@ -995,8 +1033,76 @@ fn validate_params(driver: Driver, params: &[Value<'static>]) -> std::result::Re
     Ok(())
 }
 
+async fn resolve_pending_vectors(ready: &mut ReadyQuery<'_>) -> Result<()> {
+    if ready.pending_vectors.is_empty() {
+        return Ok(());
+    }
+
+    let pending = std::mem::take(&mut ready.pending_vectors);
+    let embedder = crate::context::Context::current()
+        .and_then(|ctx| ctx.try_part::<TextEmbedder>().cloned())
+        .ok_or_else(|| {
+            crate::error::fail(
+                "passing a text string to `similar_to`, `cosine_distance`, or `db::vector` requires the `ai` feature on `laravel-rust`",
+            )
+            .at(ready.location)
+        })?;
+
+    // Partition by `for_query` and deduplicate identical strings so reusing a distance expression...
+    // across `select`, `filter`, and `order_by` makes a single embedding request...
+    let mut resolved: Vec<Option<String>> = vec![None; pending.len()];
+    for for_query in [true, false] {
+        let mut unique_texts: Vec<String> = Vec::new();
+        let mut slot_map: Vec<(usize, usize)> = Vec::new();
+
+        for (pending_idx, item) in pending.iter().enumerate() {
+            if item.for_query != for_query {
+                continue;
+            }
+            let text_idx = if let Some(pos) = unique_texts.iter().position(|t| t == item.text.as_ref()) {
+                pos
+            } else {
+                let pos = unique_texts.len();
+                unique_texts.push(item.text.to_string());
+                pos
+            };
+            slot_map.push((pending_idx, text_idx));
+        }
+
+        if unique_texts.is_empty() {
+            continue;
+        }
+
+        let vectors = embedder
+            .embed(unique_texts, None, for_query)
+            .await
+            .map_err(|error| error.at(ready.location))?;
+        let formatted: Vec<String> = vectors.iter().map(|v| vector_text(v)).collect();
+
+        for (pending_idx, text_idx) in slot_map {
+            let Some(text) = formatted.get(text_idx) else {
+                return Err(
+                    crate::error::fail("embedding provider returned fewer vectors than requested").at(ready.location),
+                );
+            };
+            resolved[pending_idx] = Some(text.clone());
+        }
+    }
+
+    if let Ok(params) = &mut ready.params {
+        for (item, formatted) in pending.into_iter().zip(resolved) {
+            if let (Some(slot), Some(text)) = (params.get_mut(item.index), formatted) {
+                *slot = Value::Text(Some(text.into()));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 async fn run_query(mut ready: ReadyQuery<'_>, op: QueryOp) -> Result<QueryOutput> {
     let read = op.is_read();
+    resolve_pending_vectors(&mut ready).await?;
     let (mut info, entry, params) = start(&mut ready, read)?;
     let precision = entry.config.time_precision;
     let sql = ready.sql;
@@ -1024,9 +1130,6 @@ async fn run_query(mut ready: ReadyQuery<'_>, op: QueryOp) -> Result<QueryOutput
     let result = match (result, pooled) {
         (Err(error), Some(connection)) if super::is_lost_connection(&error) => {
             connection.disconnect();
-            if !ready.replay {
-                return Err(error);
-            }
             let (mut session, _) = Source::Connection(connection)
                 .acquire(read, ready.force_write)
                 .await

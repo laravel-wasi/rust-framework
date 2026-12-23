@@ -187,6 +187,15 @@ pub trait ReceivesMail {
     ///
     /// Return `None` to skip email for this notifiable.
     fn mail_address(&self) -> Option<Address>;
+
+    /// The language this notifiable reads email in, such as `es`.
+    ///
+    /// Unless you implement this method, it's the language that the notifiable's
+    /// [address](Address::with_locale) prefers. `None` uses the language of the code that sends the
+    /// notification.
+    fn preferred_locale(&self) -> Option<String> {
+        self.mail_address()?.locale().map(ToOwned::to_owned)
+    }
 }
 
 /// A notifiable that receives notification text messages, such as a user.
@@ -210,6 +219,13 @@ pub trait ReceivesSms {
     ///
     /// Return `None` to skip text messages for this notifiable.
     fn sms_number(&self) -> Option<PhoneNumber>;
+
+    /// The language this notifiable reads text messages in, such as `es`.
+    ///
+    /// `None` uses the language of the code that sends the notification.
+    fn preferred_locale(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A notification channel that a package adds, such as Discord.
@@ -282,11 +298,22 @@ pub trait ReceivesSlack {
     ///
     /// Return `None` to skip Slack for this notifiable.
     fn slack_route(&self) -> Option<crate::slack::Route>;
+
+    /// The language this notifiable reads Slack messages in, such as `es`.
+    ///
+    /// `None` uses the language of the code that sends the notification.
+    fn preferred_locale(&self) -> Option<String> {
+        None
+    }
 }
 
 impl<N: ReceivesSlack> Receives<Slack> for N {
     fn route(&self) -> Option<crate::slack::Route> {
         self.slack_route()
+    }
+
+    fn preferred_locale(&self) -> Option<String> {
+        ReceivesSlack::preferred_locale(self)
     }
 }
 
@@ -317,6 +344,13 @@ pub trait Receives<C: Channel> {
     ///
     /// Return `None` to skip the channel for this notifiable.
     fn route(&self) -> Option<C::Route>;
+
+    /// The language this notifiable reads messages on the channel in, such as `es`.
+    ///
+    /// `None` uses the language of the code that sends the notification.
+    fn preferred_locale(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A notification's message on a package [`Channel`] for one notifiable.
@@ -433,8 +467,15 @@ impl<T, N, C: sealed::Channels<T, N>> Channels<T, N> for C {}
 
 /// The channels that one notifiable receives, as [`Notification::channels`] picks them.
 pub struct Selected<T, N> {
-    channels: Vec<(TypeId, &'static str, sealed::Prepare<T, N>)>,
+    channels: Vec<SelectedChannel<T, N>>,
     notification: PhantomData<fn(&T, &N)>,
+}
+
+struct SelectedChannel<T, N> {
+    id: TypeId,
+    name: &'static str,
+    preferred_locale: fn(&N) -> Option<String>,
+    prepare: sealed::Prepare<T, N>,
 }
 
 impl<T, N> Selected<T, N> {
@@ -454,9 +495,14 @@ impl<T, N> Selected<T, N> {
     }
 
     fn push<C: Delivers<T, N>>(&mut self) -> &mut Self {
-        let channel = TypeId::of::<C>();
-        if !self.channels.iter().any(|(added, ..)| *added == channel) {
-            self.channels.push((channel, C::NAME, C::prepare));
+        let id = TypeId::of::<C>();
+        if !self.channels.iter().any(|added| added.id == id) {
+            self.channels.push(SelectedChannel {
+                id,
+                name: C::NAME,
+                preferred_locale: C::preferred_locale,
+                prepare: C::prepare,
+            });
         }
         self
     }
@@ -464,7 +510,7 @@ impl<T, N> Selected<T, N> {
 
 impl<T, N> fmt::Debug for Selected<T, N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let names: Vec<&str> = self.channels.iter().map(|(_, name, _)| *name).collect();
+        let names: Vec<&str> = self.channels.iter().map(|channel| channel.name).collect();
         f.debug_tuple("Selected").field(&names).finish()
     }
 }
@@ -510,6 +556,7 @@ pub use laravel_core::notification::Notifiables;
 pub fn to<'a, N: Sync>(notifiables: impl Notifiables<'a, N>) -> PendingNotification<'a, N> {
     PendingNotification {
         notifiables: notifiables.into_notifiables(),
+        locale: None,
     }
 }
 
@@ -519,9 +566,43 @@ pub fn to<'a, N: Sync>(notifiables: impl Notifiables<'a, N>) -> PendingNotificat
 #[must_use = "a notification is sent only by `send` or `queue`"]
 pub struct PendingNotification<'a, N> {
     notifiables: Vec<&'a N>,
+    locale: Option<String>,
 }
 
 impl<'a, N: Sync> PendingNotification<'a, N> {
+    /// Build every message in this language, whichever one the notifiables prefer.
+    ///
+    /// Without a call to `locale`, each message is in the language that its notifiable prefers on
+    /// that channel, such as [`ReceivesMail::preferred_locale`], or else in the sender's language.
+    ///
+    /// The request or job that sends the notification keeps its own language. A package channel's
+    /// [`send`](Channel::send) runs in this language too, also on a queue worker.
+    ///
+    /// ```no_run
+    /// use laravel::lang;
+    /// use laravel::mail::{Address, Message};
+    /// use laravel::notification::{self, Mail, Notification, ReceivesMail, ToMail};
+    ///
+    /// # pub struct User { pub email: String, pub locale: String }
+    /// # impl ReceivesMail for User {
+    /// #     fn mail_address(&self) -> Option<Address> { Some(Address::new(&self.email)) }
+    /// # }
+    /// # struct Deployed;
+    /// # impl Notification<User> for Deployed { type Channels = Mail; }
+    /// # impl ToMail<User> for Deployed {
+    /// #     fn mail(&self, _: &User) -> laravel::Result<impl laravel::mail::Mailable> {
+    /// #         Ok(Message::new().subject(lang::get!("Deployed")))
+    /// #     }
+    /// # }
+    /// # async fn example(user: User) -> laravel::Result<()> {
+    /// notification::to(&user).locale(&user.locale).queue(Deployed).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn locale(mut self, locale: impl Into<String>) -> Self {
+        self.locale = Some(locale.into());
+        self
+    }
+
     /// Send the notification now and wait for each provider to accept each message.
     ///
     /// Awaiting the returned [`PendingSend`] picks each notifiable's channels and builds every
@@ -546,6 +627,7 @@ impl<'a, N: Sync> PendingNotification<'a, N> {
     pub fn send<T: Notification<N>>(self, notification: T) -> PendingSend<'a, N, T> {
         PendingSend {
             notifiables: self.notifiables,
+            locale: self.locale,
             notification,
             caller: Location::caller(),
         }
@@ -596,6 +678,7 @@ impl<'a, N: Sync> PendingNotification<'a, N> {
     pub fn queue<T: Notification<N>>(self, notification: T) -> PendingQueue<'a, N, T> {
         PendingQueue {
             notifiables: self.notifiables,
+            locale: self.locale,
             notification,
             placement: Placement::default(),
             caller: Location::caller(),
@@ -617,6 +700,7 @@ impl<N> fmt::Debug for PendingNotification<'_, N> {
 #[must_use = "a notification is sent only when awaited"]
 pub struct PendingSend<'a, N, T> {
     notifiables: Vec<&'a N>,
+    locale: Option<String>,
     notification: T,
     caller: &'static Location<'static>,
 }
@@ -628,14 +712,14 @@ impl<'a, N: Sync, T: Notification<N>> IntoFuture for PendingSend<'a, N, T> {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             let context = Context::expect_for("laravel::notification::send()", self.caller);
-            let deliveries = prepare(&context, &self.notification, &self.notifiables)?;
+            let deliveries = prepare(&context, self.locale.as_deref(), &self.notification, &self.notifiables)?;
 
             if let Some(recording) = context.part::<Fakes>().active() {
                 recording.record(self.notification, with_routes::<N, T>(deliveries), false);
                 return Ok(());
             }
-            for message in deliveries.into_iter().flat_map(|(_, messages)| messages) {
-                message.send(&context).await?;
+            for (context, message) in deliveries.into_iter().flat_map(|(_, messages)| messages) {
+                context.clone().scope(message.send(&context)).await?;
             }
 
             Ok(())
@@ -659,6 +743,7 @@ impl<N, T> fmt::Debug for PendingSend<'_, N, T> {
 #[must_use = "a notification is queued only when awaited"]
 pub struct PendingQueue<'a, N, T> {
     notifiables: Vec<&'a N>,
+    locale: Option<String>,
     notification: T,
     placement: Placement,
     caller: &'static Location<'static>,
@@ -697,11 +782,11 @@ impl<'a, N: Sync, T: Notification<N>> IntoFuture for PendingQueue<'a, N, T> {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             let context = Context::expect_for("laravel::notification::queue()", self.caller);
-            let deliveries = prepare(&context, &self.notification, &self.notifiables)?;
+            let deliveries = prepare(&context, self.locale.as_deref(), &self.notification, &self.notifiables)?;
 
             if let Some(recording) = context.part::<Fakes>().active() {
                 for (_, messages) in &deliveries {
-                    for message in messages {
+                    for (_, message) in messages {
                         message.queue_placement(&context, &self.placement)?;
                     }
                 }
@@ -713,8 +798,9 @@ impl<'a, N: Sync, T: Notification<N>> IntoFuture for PendingQueue<'a, N, T> {
                 };
                 return crate::queue::after_commit(record).await;
             }
-            for message in deliveries.into_iter().flat_map(|(_, messages)| messages) {
-                message.queue(&context, &self.placement, type_name::<T>()).await?;
+            for (context, message) in deliveries.into_iter().flat_map(|(_, messages)| messages) {
+                let queue = message.queue(&context, &self.placement, type_name::<T>());
+                context.clone().scope(queue).await?;
             }
 
             Ok(())
@@ -732,21 +818,33 @@ impl<N, T> fmt::Debug for PendingQueue<'_, N, T> {
     }
 }
 
+/// A message, with the context in its language that builds and delivers it.
+type Localized = (Context, sealed::Prepared);
+
 /// Pick each notifiable's channels and build their messages, leaving out notifiables that
-/// receive none.
+/// receive none. The messages are in `locale`, or else the language the notifiable prefers.
 fn prepare<'n, N, T: Notification<N>>(
     context: &Context,
+    locale: Option<&str>,
     notification: &T,
     notifiables: &[&'n N],
-) -> Result<Vec<(&'n N, Vec<sealed::Prepared>)>> {
+) -> Result<Vec<(&'n N, Vec<Localized>)>> {
     let mut deliveries = Vec::new();
     for notifiable in notifiables {
         let mut selected = Selected::new();
         notification.channels(notifiable, &mut selected);
 
         let mut messages = Vec::new();
-        for (.., prepare) in selected.channels {
-            messages.extend(prepare(notification, notifiable, context)?);
+        for channel in selected.channels {
+            let locale = locale
+                .map(ToOwned::to_owned)
+                .or_else(|| (channel.preferred_locale)(notifiable));
+            let context = context.clone().with_locale(locale);
+            let message = context
+                .clone()
+                .sync_scope(|| (channel.prepare)(notification, notifiable, &context))?;
+
+            messages.extend(message.map(|message| (context, message)));
         }
         if !messages.is_empty() {
             deliveries.push((*notifiable, messages));
@@ -757,12 +855,12 @@ fn prepare<'n, N, T: Notification<N>>(
 }
 
 /// Each notifiable's messages, with where each listed channel reaches the notifiable, for the fake.
-fn with_routes<N, T: Notification<N>>(deliveries: Vec<(&N, Vec<sealed::Prepared>)>) -> Vec<sealed::Delivery> {
+fn with_routes<N, T: Notification<N>>(deliveries: Vec<(&N, Vec<Localized>)>) -> Vec<sealed::Delivery> {
     deliveries
         .into_iter()
         .map(|(notifiable, messages)| sealed::Delivery {
             routes: <T::Channels as sealed::Channels<T, N>>::routes(notifiable),
-            messages,
+            messages: messages.into_iter().map(|(_, message)| message).collect(),
         })
         .collect()
 }
@@ -915,6 +1013,8 @@ mod sealed {
 
         fn route(notifiable: &N) -> Route;
 
+        fn preferred_locale(notifiable: &N) -> Option<String>;
+
         /// Build the notifiable's message, or `None` when the notifiable can't receive the channel.
         fn prepare(notification: &T, notifiable: &N, context: &Context) -> Result<Option<Prepared>>;
     }
@@ -924,6 +1024,10 @@ mod sealed {
 
         fn route(notifiable: &N) -> Route {
             Route::Mail(notifiable.mail_address())
+        }
+
+        fn preferred_locale(notifiable: &N) -> Option<String> {
+            ReceivesMail::preferred_locale(notifiable)
         }
 
         fn prepare(notification: &T, notifiable: &N, context: &Context) -> Result<Option<Prepared>> {
@@ -945,6 +1049,10 @@ mod sealed {
             Route::Sms(notifiable.sms_number())
         }
 
+        fn preferred_locale(notifiable: &N) -> Option<String> {
+            ReceivesSms::preferred_locale(notifiable)
+        }
+
         fn prepare(notification: &T, notifiable: &N, context: &Context) -> Result<Option<Prepared>> {
             let Some(number) = notifiable.sms_number() else {
                 return Ok(None);
@@ -964,6 +1072,10 @@ mod sealed {
             let route = serde_json::to_value(<N as Receives<C>>::route(notifiable)).unwrap_or_default();
 
             Route::Channel(C::NAME, route)
+        }
+
+        fn preferred_locale(notifiable: &N) -> Option<String> {
+            <N as Receives<C>>::preferred_locale(notifiable)
         }
 
         fn prepare(notification: &T, notifiable: &N, _: &Context) -> Result<Option<Prepared>> {

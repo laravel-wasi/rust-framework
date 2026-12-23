@@ -463,7 +463,7 @@ async fn embed_rows<M: Searchable>(
         return Ok(());
     }
 
-    let vectors = semantic::embed(index, M::META.name, "sync", texts).await?;
+    let vectors = semantic::embed(index, M::META.name, "sync", texts, false).await?;
     for (position, vector) in embedded.into_iter().zip(vectors) {
         if in_table {
             store(&models[position], Some(vector)).await?;

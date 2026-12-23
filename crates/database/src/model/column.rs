@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use super::Model;
 use crate::db::{
-    Builder, Condition, Decode, Direction, Expr, InOrderOfColumn, IntoColumn, IntoExpr, Json, JsonElement, Order,
-    OrderColumn, Selection, Value, Vector, col,
+    Builder, Condition, Decode, Direction, Expr, InOrderOfColumn, IntoColumn, IntoExpr, IntoVector, Json, JsonElement,
+    Order, OrderColumn, Selection, Value, Vector, col,
 };
 use crate::time::{Timestamp, ZonedDateTime, civil};
 
@@ -563,7 +563,7 @@ impl<M, T: __Vector> Column<M, T> {
     /// Returns the cosine distance between this vector column and `embedding`, as
     /// [`Expr::cosine_distance`].
     #[must_use]
-    pub fn cosine_distance(self, embedding: &[f32]) -> Expr {
+    pub fn cosine_distance(self, embedding: impl IntoVector) -> Expr {
         self.expr().cosine_distance(embedding)
     }
 }

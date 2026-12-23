@@ -732,7 +732,7 @@ fn vector_distances_follow_each_dialect() {
     let nearest = |connection: Connection| {
         connection
             .table("documents")
-            .order_by(col("embedding").cosine_distance(&[1.0, 0.0]).desc())
+            .order_by(col("embedding").cosine_distance([1.0, 0.0]).desc())
     };
     assert_sql(
         &nearest(mariadb()),
@@ -742,7 +742,7 @@ fn vector_distances_follow_each_dialect() {
     assert_sql(
         &mariadb()
             .table("documents")
-            .filter(col("embedding").eq(db::vector(&[1.0, 0.0]))),
+            .filter(col("embedding").eq(db::vector([1.0, 0.0]))),
         "select * from `documents` where `embedding` = vec_fromtext(?)",
         &[text("[1,0]")],
     );
@@ -756,7 +756,7 @@ fn vector_distances_follow_each_dialect() {
         assert_error(
             &connection
                 .table("documents")
-                .filter(col("embedding").eq(db::vector(&[1.0, 0.0]))),
+                .filter(col("embedding").eq(db::vector([1.0, 0.0]))),
             "vectors run only on PostgreSQL with pgvector and on MariaDB 11.7 or later",
         );
     }
@@ -2317,12 +2317,12 @@ async fn vectors_run_on_mariadb() -> laravel::Result<()> {
         let documents = || db::table("qb_documents");
         documents()
             .insert([
-                values! { title: "same", embedding: db::vector(&[1.0, 0.0, 0.0]) },
-                values! { title: "close", embedding: db::vector(&[1.0, 1.0, 0.0]) },
-                values! { title: "opposite", embedding: db::vector(&[-1.0, 0.0, 0.0]) },
+                values! { title: "same", embedding: db::vector([1.0, 0.0, 0.0]) },
+                values! { title: "close", embedding: db::vector([1.0, 1.0, 0.0]) },
+                values! { title: "opposite", embedding: db::vector([-1.0, 0.0, 0.0]) },
             ])
             .await?;
-        let similar = documents().similar_to("embedding", &[1.0, 0.0, 0.0], 0.5).pluck::<String>("title").await?;
+        let similar = documents().similar_to("embedding", [1.0, 0.0, 0.0], 0.5).pluck::<String>("title").await?;
         assert_eq!(similar, ["same", "close"]);
 
         let close: Option<db::Vector> = documents().filter(col("title").eq("close")).value("embedding").await?;
@@ -2380,11 +2380,11 @@ async fn vectors_run_on_postgres_with_pgvector() -> laravel::Result<()> {
         let documents = || db::table("qb_documents");
         documents()
             .insert([
-                values! { title: "same", embedding: db::vector(&[1.0, 0.0, 0.0]) },
-                values! { title: "close", embedding: db::vector(&[1.0, 1.0, 0.0]) },
-                values! { title: "unrelated", embedding: db::vector(&[0.0, 0.0, 1.0]) },
-                values! { title: "opposite", embedding: db::vector(&[-1.0, 0.0, 0.0]) },
-                values! { title: "unembedded", embedding: db::vector(&[0.0, 1.0, 0.0]) },
+                values! { title: "same", embedding: db::vector([1.0, 0.0, 0.0]) },
+                values! { title: "close", embedding: db::vector([1.0, 1.0, 0.0]) },
+                values! { title: "unrelated", embedding: db::vector([0.0, 0.0, 1.0]) },
+                values! { title: "opposite", embedding: db::vector([-1.0, 0.0, 0.0]) },
+                values! { title: "unembedded", embedding: db::vector([0.0, 1.0, 0.0]) },
             ])
             .await?;
         let missing: Option<&[f32]> = None;
@@ -2394,17 +2394,17 @@ async fn vectors_run_on_postgres_with_pgvector() -> laravel::Result<()> {
             .await?;
         let query = [1.0_f32, 0.0, 0.0];
         let nearest = documents()
-            .order_by(col("embedding").cosine_distance(&query))
+            .order_by(col("embedding").cosine_distance(query))
             .pluck::<String>("title")
             .await?;
         assert_eq!(nearest, ["same", "close", "unrelated", "opposite", "unembedded"]);
         let farthest = documents()
-            .order_by(col("embedding").cosine_distance(&query).desc())
+            .order_by(col("embedding").cosine_distance(query).desc())
             .pluck::<String>("title")
             .await?;
         assert_eq!(farthest, ["opposite", "unrelated", "close", "same", "unembedded"]);
 
-        let similar = documents().similar_to("embedding", &query, 0.5).pluck::<String>("title").await?;
+        let similar = documents().similar_to("embedding", query, 0.5).pluck::<String>("title").await?;
         assert_eq!(similar, ["same", "close"]);
 
         let close: Option<db::Vector> = documents().filter(col("title").eq("close")).value("embedding").await?;
@@ -2446,7 +2446,7 @@ async fn vectors_run_on_postgres_with_pgvector() -> laravel::Result<()> {
         assert_eq!(near.as_deref(), Some("unrelated,raw"));
         documents().filter(col("title").eq("raw")).delete().await?;
 
-        let distance = col("embedding").cosine_distance(&query);
+        let distance = col("embedding").cosine_distance(query);
         let ranked: Vec<(String, f64)> = documents()
             .select(("title", distance.clone().alias("distance")))
             .filter(!col("embedding").is_null())
@@ -2714,7 +2714,7 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
         &postgres()
             .table("documents")
             .filter(col("tenant_id").eq(1_i64))
-            .filter(col("embedding").cosine_distance(&[0.1, 0.2]).le(0.3_f64) | col("title").contains("urgent")),
+            .filter(col("embedding").cosine_distance([0.1, 0.2]).le(0.3_f64) | col("title").contains("urgent")),
         concat!(
             r#"select * from "documents" where "tenant_id" = $1 "#,
             r#"and (("embedding" <=> $2::vector) <= $3 or "title"::text ilike $4)"#,
@@ -2727,7 +2727,7 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
         &mariadb()
             .table("documents")
             .filter(col("tenant_id").eq(1_i64))
-            .filter(col("embedding").cosine_distance(&[0.1, 0.2]).le(0.3_f64) | col("title").contains("urgent")),
+            .filter(col("embedding").cosine_distance([0.1, 0.2]).le(0.3_f64) | col("title").contains("urgent")),
         concat!(
             "select * from `documents` where `tenant_id` = ? ",
             "and (vec_distance_cosine(`embedding`, vec_fromtext(?)) <= ? or `title` like ?)",

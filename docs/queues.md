@@ -469,7 +469,7 @@ pub async fn store(Valid(form): Valid<NewPodcast>) -> laravel::Result<Redirect> 
 }
 ```
 
-Awaiting `dispatch` returns the job's `JobId`, matching the ID exposed by `attempt.id()` and the [failed jobs](#failed-jobs) commands. You may dispatch jobs from route handlers, console commands, scheduled tasks, event listeners, or other jobs.
+Awaiting `dispatch` returns `Some(JobId)` when the job was pushed (or held for a database transaction to commit), matching the ID exposed by `attempt.id()` and the [failed jobs](#failed-jobs) commands, or `None` when a [unique job](#unique-jobs) already holds its lock. You may dispatch jobs from route handlers, console commands, scheduled tasks, event listeners, or other jobs.
 
 <a name="connections-queues-and-delays"></a>
 ### Connections, queues, and delays
@@ -544,7 +544,7 @@ let jobs = subscriber_ids.into_iter().map(|subscriber_id| NotifySubscriber {
 queue::bulk(jobs).on_queue("notifications").await?;
 ```
 
-`queue::bulk` accepts a single job, an iterator of jobs of the same type, or a tuple of jobs of different types, returning their `JobId`s in order. If pushing fails partway through, earlier jobs in the batch may already be queued. When you need to track a group of jobs together or run callbacks once they complete, use a [job batch](#job-batches) instead.
+`queue::bulk` accepts a single job, an iterator of jobs of the same type, or a tuple of jobs of different types, returning `Vec<Option<JobId>>` in order with `None` for any unique job skipped because its lock is held. If pushing fails partway through, earlier jobs in the batch may already be queued. When you need to track a group of jobs together or run callbacks once they complete, use a [job batch](#job-batches) instead.
 
 <a name="unique-jobs"></a>
 ### Unique jobs

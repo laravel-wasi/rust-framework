@@ -10,11 +10,11 @@ use tracing::Instrument;
 use super::database::{self, FailedJob};
 use super::events::{JobFailed, JobInfo, JobOutcome, JobProcessed};
 use super::job::__Registration;
-use super::payload::{ContextValues, Outcome, Payload, Place, Ran, unix_now};
+use super::payload::{Outcome, Payload, Place, Ran, unix_now};
 use super::{
     ErasedDriver, ErasedJob, Failed, HEARTBEAT, JobId, JobOptions, JobTimedOut, QueueManager, Reservation, ReservedJob,
 };
-use crate::context::{Context, Internals};
+use crate::context::{Context, Internals, Values};
 use crate::event::emit;
 use crate::foundation::telemetry::untraced;
 use crate::rate_limit::TooManyAttempts;
@@ -409,7 +409,7 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    async fn attempt(&mut self) -> Option<(Outcome, Option<ContextValues>)> {
+    async fn attempt(&mut self) -> Option<(Outcome, Option<Arc<Values>>)> {
         if let Some(error) = exhausted(self.job, &self.payload, &self.options, self.errors.as_ref())
             .instrument(untraced())
             .await
@@ -454,7 +454,7 @@ impl Run<'_> {
         ran
     }
 
-    async fn settle(&self, outcome: Outcome, context: Option<&ContextValues>) -> Result<(JobOutcome, Option<Error>)> {
+    async fn settle(&self, outcome: Outcome, context: Option<&Arc<Values>>) -> Result<(JobOutcome, Option<Error>)> {
         let (settled, error) = match outcome {
             Outcome::Succeeded => (self.delete(JobOutcome::Succeeded).await?, None),
             Outcome::Deleted | Outcome::Skipped => (self.delete(JobOutcome::Deleted).await?, None),
@@ -483,7 +483,7 @@ impl Run<'_> {
         &self,
         error: Error,
         retry: bool,
-        context: Option<&ContextValues>,
+        context: Option<&Arc<Values>>,
     ) -> Result<(JobOutcome, Error)> {
         let limited = error
             .downcast_ref::<TooManyAttempts>()
@@ -569,7 +569,7 @@ impl Run<'_> {
         }
     }
 
-    async fn fail(&self, error: &Error, context: Option<&ContextValues>) -> Result<JobOutcome> {
+    async fn fail(&self, error: &Error, context: Option<&Arc<Values>>) -> Result<JobOutcome> {
         let (job, payload, place) = (self.job, &self.payload, self.place);
         match job.fail(error).instrument(untraced()).await? {
             Failed::Lost => {

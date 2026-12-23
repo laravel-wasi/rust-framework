@@ -532,9 +532,11 @@ impl<M: Searchable> Query<M> {
             Mode::Semantic | Mode::Hybrid => {
                 // The `discard` engine finds nothing, so it doesn't embed the terms...
                 let vector = match index.dimensions {
-                    Some(_) if !engine::discards() => semantic::embed(&index, model, what, vec![self.terms.clone()])
-                        .await?
-                        .pop(),
+                    Some(_) if !engine::discards() => {
+                        semantic::embed(&index, model, what, vec![self.terms.clone()], true)
+                            .await?
+                            .pop()
+                    }
                     _ => None,
                 };
                 let (text_weight, semantic_weight) = self.weights.unwrap_or((1.0, 1.0));

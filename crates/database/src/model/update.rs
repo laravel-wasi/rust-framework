@@ -174,16 +174,10 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
         let step = Box::new(move |model: &mut M, current: Expr| {
             let field = column.__get_mut(model);
             *field = apply(field.clone(), amount.clone());
-            let value = M::META
-                .columns
-                .iter()
-                .find(|field| field.name == column.name())
-                .map(|field| (field.value)(model).into_owned())
-                .expect("a model's column is in its `META`");
             Arithmetic {
                 column: column.name(),
                 expr: write(current, amount),
-                value,
+                value: column_value(model, column.name()),
             }
         });
         self.arithmetic.push((column.name(), step));
@@ -235,12 +229,14 @@ impl<'a, M: Model> IntoFuture for UpdateBuilder<'a, M> {
             let key = key_of(model);
             let mut updated = model.clone();
             let mut set = Vec::new();
+            let track_columns = !arithmetic.is_empty() || M::META.updated_at.is_some();
             for value in values.resolve().await? {
-                if !arithmetic.is_empty() {
+                if track_columns {
                     value.columns(&mut set);
                 }
                 value.apply(&mut updated);
             }
+            let updated_at_set = M::META.updated_at.is_some_and(|stamp| set.contains(&stamp.name));
             for parent in parents {
                 parent(&mut updated)?;
             }
@@ -255,7 +251,7 @@ impl<'a, M: Model> IntoFuture for UpdateBuilder<'a, M> {
             applied.retain(|arithmetic| !set.contains(&arithmetic.column));
 
             let before = model.__without_relations();
-            let event = write_changes(&mut updated, key, before, applied, location).await?;
+            let event = write_changes(&mut updated, key, before, applied, updated_at_set, location).await?;
             *model = updated;
             dispatch_updated(event).await
         };
@@ -467,7 +463,7 @@ pub async fn save<M: Model>(
     arithmetic: Vec<Arithmetic>,
     location: &'static Location<'static>,
 ) -> Result<()> {
-    let event = write_changes(model, key, before, arithmetic, location).await?;
+    let event = write_changes(model, key, before, arithmetic, false, location).await?;
     dispatch_updated(event).await
 }
 
@@ -476,6 +472,7 @@ async fn write_changes<M: Model>(
     key: M::Key,
     before: M,
     arithmetic: Vec<Arithmetic>,
+    updated_at_set: bool,
     location: &'static Location<'static>,
 ) -> Result<Option<Updated<M>>> {
     (M::META.keep_ciphertexts)(model, &before);
@@ -493,19 +490,20 @@ async fn write_changes<M: Model>(
         .updated_at
         .filter(|stamp| !changes.changed_by(model, stamp.name))
     {
+        Some(stamp) if updated_at_set => Some((stamp.name, column_value(model, stamp.name))),
         Some(stamp) => {
             // The model holds the time the database stores, so it equals its fresh copy...
             let precision = query.on.connection()?.configuration().time_precision;
             let now = crate::db::truncate_timestamp(crate::now().timestamp(), precision);
             (stamp.set)(model, now);
-            Some((stamp.name, now))
+            Some((stamp.name, Value::Timestamp(Some(now))))
         }
         None => None,
     };
     let changes = changes.to(model.clone());
     let mut values = changes.values();
-    if let Some((column, now)) = stamp {
-        values = values.set(column, now);
+    if let Some((column, value)) = stamp {
+        values = values.set(column, value);
     }
     for arithmetic in arithmetic {
         let unchanged_by_hook = changes
@@ -528,6 +526,15 @@ async fn dispatch_updated<M: Model>(event: Option<Updated<M>>) -> Result<()> {
         fire(event).await?;
     }
     Ok(())
+}
+
+fn column_value<M: Model>(model: &M, column: &'static str) -> Value<'static> {
+    M::META
+        .columns
+        .iter()
+        .find(|field| field.name == column)
+        .map(|field| (field.value)(model).into_owned())
+        .expect("a model's column is in its `META`")
 }
 
 /// Updates `model`'s row with `values`, like a query's `update_values`.

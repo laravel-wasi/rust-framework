@@ -110,6 +110,11 @@ path = "tests/suite_d7_wasi.rs"
 name = "storage_wasi"
 path = "tests/suite_storage_wasi.rs"
 
+[[test]]
+name = "ai"
+path = "tests/ai.rs"
+required-features = ["ai"]
+
 [features]
 default = ["runtime-native", "inertia", "minijinja"]
 ## Native Tokio multi-thread runtime (default).
@@ -119,7 +124,7 @@ runtime-wasi = ["laravel_core/runtime-wasi", "laravel_rt/runtime-wasi"]
 ## Cloudflare Workers runtime (`wasm32-unknown-unknown`, JS-backed scheduling + Workers bindings).
 runtime-workers = ["laravel_core/runtime-workers", "laravel_rt/runtime-workers"]
 ## WASI/Workers SQL transport database backend (`sqlx-wasi`).
-database-wasi = ["database", "dep:sqlx-wasi", "laravel_core/database-wasi", "laravel_database/database-wasi", "laravel_cache/database-wasi", "laravel_queue/database-wasi", "laravel_events/database-wasi", "laravel_workflow/database-wasi", "laravel_schedule/database-wasi", "laravel_feature/database-wasi"]
+database-wasi = ["database", "dep:sqlx-wasi", "laravel_core/database-wasi", "laravel_database/database-wasi", "laravel_cache/database-wasi", "laravel_queue/database-wasi", "laravel_events/database-wasi", "laravel_workflow/database-wasi", "laravel_schedule/database-wasi", "laravel_feature/database-wasi", "laravel_ai?/database-wasi"]
 ## Storage disks on `wasm32-wasip2`, served by the laravel-wasi host through `laravel-wasi:blob`. A component built
 ## with it starts on that host only.
 host-blob = ["laravel_http/host-blob"]
@@ -129,17 +134,17 @@ host-crypto = ["laravel_core/host-crypto"]
 ## S3-compatible object storage, with the AWS default credential chain.
 s3 = ["dep:aws-sdk-s3", "dep:aws-smithy-http-client", "laravel_http/s3", "laravel_queue/s3", "laravel_notifications/s3"]
 ## First-party Inertia support: `laravel::inertia`.
-inertia = ["dep:inertia-laravel-rust", "laravel_core/inertia", "laravel_database/inertia", "laravel_http/inertia", "laravel_queue/inertia", "laravel_events/inertia", "laravel_notifications/inertia", "laravel_workflow/inertia", "laravel_schedule/inertia", "laravel_feature/inertia"]
+inertia = ["dep:inertia-laravel-rust", "laravel_core/inertia", "laravel_database/inertia", "laravel_http/inertia", "laravel_queue/inertia", "laravel_events/inertia", "laravel_notifications/inertia", "laravel_workflow/inertia", "laravel_schedule/inertia", "laravel_feature/inertia", "laravel_ai?/inertia"]
 ## The built-in view engine: MiniJinja, for `.html` views in Jinja's syntax.
 minijinja = ["dep:minijinja", "laravel_http/minijinja", "laravel_feature/minijinja"]
 ## Named, lazy database connections: `laravel::db`. Enable it through a driver feature below.
-database = ["dep:fake", "dep:laravel-rust-model-macros", "laravel_core/database", "laravel_database/database", "laravel_cache/database", "laravel_http/database", "laravel_queue/database", "laravel_events/database", "laravel_notifications/database", "laravel_workflow/database", "laravel_schedule/database", "laravel_feature/database"]
+database = ["dep:fake", "dep:laravel-rust-model-macros", "laravel_core/database", "laravel_database/database", "laravel_cache/database", "laravel_http/database", "laravel_queue/database", "laravel_events/database", "laravel_notifications/database", "laravel_workflow/database", "laravel_schedule/database", "laravel_feature/database", "laravel_ai?/database"]
 ## SQLite database connections.
-database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_cache/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite", "laravel_events/database-sqlite", "laravel_notifications/database-sqlite", "laravel_workflow/database-sqlite", "laravel_schedule/database-sqlite", "laravel_feature/database-sqlite", "laravel_search?/database-sqlite"]
+database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_cache/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite", "laravel_events/database-sqlite", "laravel_notifications/database-sqlite", "laravel_workflow/database-sqlite", "laravel_schedule/database-sqlite", "laravel_feature/database-sqlite", "laravel_search?/database-sqlite", "laravel_ai?/database-sqlite"]
 ## PostgreSQL database connections.
-database-postgres = ["database", "laravel_core/database-postgres", "laravel_database/database-postgres", "laravel_cache/database-postgres", "laravel_http/database-postgres", "laravel_queue/database-postgres", "laravel_events/database-postgres", "laravel_notifications/database-postgres", "laravel_workflow/database-postgres", "laravel_schedule/database-postgres", "laravel_feature/database-postgres", "laravel_search?/database-postgres"]
+database-postgres = ["database", "laravel_core/database-postgres", "laravel_database/database-postgres", "laravel_cache/database-postgres", "laravel_http/database-postgres", "laravel_queue/database-postgres", "laravel_events/database-postgres", "laravel_notifications/database-postgres", "laravel_workflow/database-postgres", "laravel_schedule/database-postgres", "laravel_feature/database-postgres", "laravel_search?/database-postgres", "laravel_ai?/database-postgres"]
 ## MySQL and MariaDB database connections.
-database-mysql = ["database", "laravel_core/database-mysql", "laravel_database/database-mysql", "laravel_cache/database-mysql", "laravel_http/database-mysql", "laravel_queue/database-mysql", "laravel_events/database-mysql", "laravel_notifications/database-mysql", "laravel_workflow/database-mysql", "laravel_schedule/database-mysql", "laravel_feature/database-mysql", "laravel_search?/database-mysql"]
+database-mysql = ["database", "laravel_core/database-mysql", "laravel_database/database-mysql", "laravel_cache/database-mysql", "laravel_http/database-mysql", "laravel_queue/database-mysql", "laravel_events/database-mysql", "laravel_notifications/database-mysql", "laravel_workflow/database-mysql", "laravel_schedule/database-mysql", "laravel_feature/database-mysql", "laravel_search?/database-mysql", "laravel_ai?/database-mysql"]
 ## Named, lazy Redis connections: `laravel::redis`, and the `redis` cache store, session driver and queue driver.
 redis = ["laravel_redis/redis", "laravel_cache/redis", "laravel_http/redis", "laravel_queue/redis"]
 ## A local Reverb WebSocket server, which the `reverb:start` command runs.
@@ -150,6 +155,8 @@ sqs = ["dep:aws-sdk-sqs", "dep:aws-smithy-http-client", "laravel_queue/sqs", "la
 ses = ["laravel_queue/ses", "laravel_notifications/ses"]
 ## Full-text search over models: `laravel::search`, with the `database` engine. Enable a database driver feature too.
 search = ["dep:laravel_search", "database", "laravel-rust-model-macros/search"]
+## AI agents, text generation, structured output, tools, and streaming: `laravel::ai`.
+ai = ["dep:laravel_ai"]
 ## Export traces to OpenTelemetry over OTLP, configured by the standard `OTEL_*` variables.
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry", "laravel_core/opentelemetry", "laravel_client/opentelemetry", "laravel_http/opentelemetry", "laravel_queue/opentelemetry"]
 
@@ -166,6 +173,7 @@ laravel_cache.workspace = true
 laravel_redis.workspace = true
 laravel_reverb = { workspace = true, optional = true }
 laravel_search = { workspace = true, optional = true }
+laravel_ai = { workspace = true, optional = true }
 laravel_database.workspace = true
 laravel_console.workspace = true
 laravel_core.workspace = true
@@ -279,7 +287,7 @@ members = ["crates/*", "macros/*"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -290,31 +298,33 @@ documentation = "https://docs.rs/laravel-rust"
 readme = "README.md"
 
 [workspace.dependencies]
-laravel_feature = { package = "laravel-rust-feature", path = "crates/feature", version = "=0.4.0", default-features = false }
-laravel_schedule = { package = "laravel-rust-schedule", path = "crates/schedule", version = "=0.4.0", default-features = false }
-laravel_workflow = { package = "laravel-rust-workflow", path = "crates/workflow", version = "=0.4.0", default-features = false }
-laravel_notifications = { package = "laravel-rust-notifications", path = "crates/notifications", version = "=0.4.0", default-features = false }
-laravel_events = { package = "laravel-rust-events", path = "crates/events", version = "=0.4.0", default-features = false }
-laravel_queue = { package = "laravel-rust-queue", path = "crates/queue", version = "=0.4.0", default-features = false }
-laravel_http = { package = "laravel-rust-http", path = "crates/http", version = "=0.4.0", default-features = false }
-laravel_client = { package = "laravel-rust-client", path = "crates/client", version = "=0.4.0", default-features = false }
-laravel_cache = { package = "laravel-rust-cache", path = "crates/cache", version = "=0.4.0", default-features = false }
-laravel_search = { package = "laravel-rust-search", path = "crates/search", version = "=0.4.0", default-features = false }
-laravel_reverb = { package = "laravel-rust-reverb", path = "crates/reverb", version = "=0.4.0", default-features = false }
-laravel_redis = { package = "laravel-rust-redis", path = "crates/redis", version = "=0.4.0", default-features = false }
-laravel_database = { package = "laravel-rust-database", path = "crates/database", version = "=0.4.0", default-features = false }
-laravel_console = { package = "laravel-rust-console", path = "crates/console", version = "=0.4.0", default-features = false }
-laravel_core = { package = "laravel-rust-core", path = "crates/core", version = "=0.4.0", default-features = false }
-laravel_rt = { package = "laravel-wasi-rt", path = "crates/rt", version = "=0.4.0", default-features = false }
-laravel_wasi_entry = { package = "laravel-wasi-entry", path = "crates/wasi", version = "=0.4.0" }
-laravel_workers_entry = { package = "laravel-workers-entry", path = "crates/workers", version = "=0.4.0" }
-laravel-rust-macro-support = { path = "macros/support", version = "=0.4.0" }
-laravel-rust-macros = { path = "macros/core", version = "=0.4.0" }
-laravel-rust-database-macros = { path = "macros/database", version = "=0.4.0" }
-laravel-rust-model-macros = { path = "macros/model", version = "=0.4.0" }
-laravel-rust-http-macros = { path = "macros/http", version = "=0.4.0" }
-laravel-rust-validation-macros = { path = "macros/validation", version = "=0.4.0" }
-laravel-rust-queue-macros = { path = "macros/queue", version = "=0.4.0" }
+laravel_feature = { package = "laravel-rust-feature", path = "crates/feature", version = "=0.5.0", default-features = false }
+laravel_schedule = { package = "laravel-rust-schedule", path = "crates/schedule", version = "=0.5.0", default-features = false }
+laravel_workflow = { package = "laravel-rust-workflow", path = "crates/workflow", version = "=0.5.0", default-features = false }
+laravel_notifications = { package = "laravel-rust-notifications", path = "crates/notifications", version = "=0.5.0", default-features = false }
+laravel_events = { package = "laravel-rust-events", path = "crates/events", version = "=0.5.0", default-features = false }
+laravel_queue = { package = "laravel-rust-queue", path = "crates/queue", version = "=0.5.0", default-features = false }
+laravel_http = { package = "laravel-rust-http", path = "crates/http", version = "=0.5.0", default-features = false }
+laravel_client = { package = "laravel-rust-client", path = "crates/client", version = "=0.5.0", default-features = false }
+laravel_cache = { package = "laravel-rust-cache", path = "crates/cache", version = "=0.5.0", default-features = false }
+laravel_search = { package = "laravel-rust-search", path = "crates/search", version = "=0.5.0", default-features = false }
+laravel_ai = { package = "laravel-rust-ai", path = "crates/ai", version = "=0.5.0", default-features = false }
+laravel_reverb = { package = "laravel-rust-reverb", path = "crates/reverb", version = "=0.5.0", default-features = false }
+laravel_redis = { package = "laravel-rust-redis", path = "crates/redis", version = "=0.5.0", default-features = false }
+laravel_database = { package = "laravel-rust-database", path = "crates/database", version = "=0.5.0", default-features = false }
+laravel_console = { package = "laravel-rust-console", path = "crates/console", version = "=0.5.0", default-features = false }
+laravel_core = { package = "laravel-rust-core", path = "crates/core", version = "=0.5.0", default-features = false }
+laravel_rt = { package = "laravel-wasi-rt", path = "crates/rt", version = "=0.5.0", default-features = false }
+laravel_wasi_entry = { package = "laravel-wasi-entry", path = "crates/wasi", version = "=0.5.0" }
+laravel_workers_entry = { package = "laravel-workers-entry", path = "crates/workers", version = "=0.5.0" }
+laravel-rust-macro-support = { path = "macros/support", version = "=0.5.0" }
+laravel-rust-macros = { path = "macros/core", version = "=0.5.0" }
+laravel-rust-database-macros = { path = "macros/database", version = "=0.5.0" }
+laravel-rust-model-macros = { path = "macros/model", version = "=0.5.0" }
+laravel-rust-http-macros = { path = "macros/http", version = "=0.5.0" }
+laravel-rust-validation-macros = { path = "macros/validation", version = "=0.5.0" }
+laravel-rust-queue-macros = { path = "macros/queue", version = "=0.5.0" }
+laravel-rust-ai-macros = { path = "macros/ai", version = "=0.5.0" }
 
 aes = "0.9"
 aes-gcm = "0.11"
@@ -345,6 +355,7 @@ deunicode = "1"
 dotenvy = "0.15"
 email_address = { version = "0.2.9", default-features = false }
 fake = "5.1"
+fixed_decimal = "0.7"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 hex = "0.4"
@@ -354,6 +365,8 @@ http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1.6", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1.5", default-features = false, features = ["tokio", "service"] }
+icu_locale_core = "2"
+icu_plurals = "2"
 idna = "1"
 indexmap = { version = "2", features = ["serde"] }
 inertia-laravel-rust = { version = "0.1.2", default-features = false }
@@ -395,7 +408,7 @@ sha1 = "0.11"
 sha2 = "0.11"
 shlex = "2"
 signal-hook = { version = "0.3.18", default-features = false }
-sqlx-wasi = { path = "crates/sqlx-wasi", version = "=0.4.0" }
+sqlx-wasi = { path = "crates/sqlx-wasi", version = "=0.5.0" }
 subtle = "2"
 syn = { version = "2", default-features = false, features = ["derive", "full", "parsing", "proc-macro", "printing", "visit-mut"] }
 sync_wrapper = "1"

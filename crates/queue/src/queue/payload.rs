@@ -51,6 +51,9 @@ pub struct Payload {
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub(crate) hidden_context: Map<String, Value>,
     pub(crate) dispatched_at: i64,
+    /// The language that `lang::set_locale` chose where the job was dispatched, if it chose one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) locale: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,10 +80,8 @@ pub struct Ran {
     pub outcome: Outcome,
     pub chain: Chain,
     pub batch: BatchChanges,
-    pub(crate) context: Option<ContextValues>,
+    pub(crate) context: Option<Arc<Values>>,
 }
-
-pub(crate) type ContextValues = (Map<String, Value>, Map<String, Value>);
 
 impl Ran {
     fn ended(outcome: Outcome) -> Self {
@@ -113,8 +114,9 @@ impl Payload {
             display_name: None,
             data: job.data,
             context: values.logged.clone(),
-            hidden_context: values.hidden().clone(),
+            hidden_context: values.hidden.clone(),
             dispatched_at: unix_now(),
+            locale: values.locale.clone(),
             group: None,
             deduplication_id: None,
             debounce_id: job.debounce_id,
@@ -202,12 +204,11 @@ impl Payload {
                 (Some(Requested::Delete), Ok(())) => Outcome::Deleted,
                 (None, Ok(())) => Outcome::Succeeded,
             };
-            let values = Context::expect("a queued job").values();
             Ran {
                 outcome,
                 chain,
                 batch,
-                context: Some((values.logged.clone(), values.hidden().clone())),
+                context: Some(Context::expect("a queued job").values()),
             }
         })
         .await
@@ -218,7 +219,7 @@ impl Payload {
         outcome: &Outcome,
         chain: Chain,
         mut changes: BatchChanges,
-        context: Option<&ContextValues>,
+        context: Option<&Arc<Values>>,
     ) -> Result<()> {
         let ended = match outcome {
             Outcome::Succeeded | Outcome::Deleted => Some(Ended::Succeeded),
@@ -328,7 +329,7 @@ impl Payload {
         )
     }
 
-    pub(crate) async fn run_failed_hook(&self, place: Place<'_>, error: &Error, values: Option<&ContextValues>) {
+    pub(crate) async fn run_failed_hook(&self, place: Place<'_>, error: &Error, values: Option<&Arc<Values>>) {
         self.in_context_with(values, async {
             let context = Context::expect("a failed job's chain");
             if let Some(id) = self.batch {
@@ -367,7 +368,7 @@ impl Payload {
         .await;
     }
 
-    pub(crate) async fn report(&self, error: Error, values: Option<&ContextValues>) {
+    pub(crate) async fn report(&self, error: Error, values: Option<&Arc<Values>>) {
         self.in_context_with(values, async { Context::expect("a failed job").report(error) })
             .await;
     }
@@ -378,13 +379,19 @@ impl Payload {
 
     /// Run `future` in a fresh context with `values`, the values a run of the job ended with, or
     /// without them, the values the job was dispatched with.
-    pub(crate) async fn in_context_with<F: Future>(&self, values: Option<&ContextValues>, future: F) -> F::Output {
+    pub(crate) async fn in_context_with<F: Future>(&self, values: Option<&Arc<Values>>, future: F) -> F::Output {
         let context = Context::expect("a queued job").fresh();
-        let (logged, hidden) = values.map_or_else(
-            || (self.context.clone(), self.hidden_context.clone()),
-            |(logged, hidden)| (logged.clone(), hidden.clone()),
+        let values = values.map_or_else(
+            || {
+                Arc::new(Values {
+                    logged: self.context.clone(),
+                    hidden: self.hidden_context.clone(),
+                    locale: self.locale.clone(),
+                })
+            },
+            Arc::clone,
         );
-        context.restore_values(logged, hidden);
+        context.restore_values(values);
 
         context.run_work(future).await
     }

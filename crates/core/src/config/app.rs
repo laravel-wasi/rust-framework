@@ -39,6 +39,13 @@ pub struct App {
     /// The encryption cipher.
     #[env("APP_CIPHER", default = Cipher::Aes256Cbc)]
     pub cipher: Cipher,
+    /// The language the application speaks, such as `en` or `pt_BR`, unless
+    /// [`lang::set_locale`](crate::lang::set_locale) chooses another for a request.
+    #[env("APP_LOCALE", default = "en")]
+    pub locale: String,
+    /// The language whose translation is used when the current language has none for a text.
+    #[env("APP_FALLBACK_LOCALE", default = "en")]
+    pub fallback_locale: String,
     /// Query parameters, separated by commas, that may be added to or changed on any
     /// [signed URL](crate::url::signed_route) without invalidating it. For example, an email
     /// service might add `utm_source` to every link.
@@ -180,6 +187,8 @@ impl fmt::Debug for App {
             .field("key", &self.key.as_ref().map(|_| "[redacted]"))
             .field("previous_keys", &format!("[{} redacted]", self.previous_keys.len()))
             .field("cipher", &self.cipher)
+            .field("locale", &self.locale)
+            .field("fallback_locale", &self.fallback_locale)
             .field("signed_url_ignore", &self.signed_url_ignore)
             .field("base_path", &self.base_path)
             .field("laravel_cloud", &self.laravel_cloud)

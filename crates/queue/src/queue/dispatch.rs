@@ -1,12 +1,15 @@
 use super::QueueManagerInternals as _;
 use std::future::IntoFuture;
 use std::panic::Location;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
 use super::chain::{EncodedJob, IntoJobs, Link};
 use super::debounce;
+use super::fake::RecordOutcome;
 use super::job::__Registration;
 use super::payload::Payload;
 use super::{Job, JobId, QueueManager};
@@ -19,8 +22,9 @@ use crate::time::MomentInternals as _;
 /// A job on its way to the queue.
 ///
 /// Choose where the job goes, then await the `PendingDispatch` to push the job. Awaiting returns
-/// the job's [`JobId`]. The errors and panics of awaiting are listed on
-/// [`queue::dispatch`](super::dispatch).
+/// `Some(JobId)` when the job was pushed (or held for a database transaction to commit), and
+/// `None` when another dispatch already holds the job's unique lock. The errors and panics of
+/// awaiting are listed on [`queue::dispatch`](super::dispatch).
 ///
 /// Inside a database transaction, Laravel holds the job until the transaction commits, and
 /// discards the job if the transaction rolls back, so a worker never runs the job against
@@ -126,7 +130,7 @@ impl<J: Job> PendingDispatch<J> {
         self
     }
 
-    async fn send(self) -> Result<JobId> {
+    async fn send(self) -> Result<Option<JobId>> {
         let context = Context::expect_for("laravel::queue::dispatch()", self.caller);
         let manager = QueueManager::of(context.services());
         let (connection, queue) =
@@ -138,41 +142,60 @@ impl<J: Job> PendingDispatch<J> {
         payload.display_name = self.display_name;
         let id = payload.id;
 
-        send(manager, payload, connection, queue, delay).await?;
-        Ok(id)
+        let pushed = send(manager, payload, connection, queue, delay).await?;
+        Ok(pushed.then_some(id))
     }
+}
+
+async fn push_one(
+    manager: &QueueManager,
+    mut payload: Payload,
+    connection: &str,
+    queue: &str,
+    delay: Option<Duration>,
+) -> Result<bool> {
+    let (delay, claim) = debounce::claim(&mut payload, delay).await?;
+    match manager.fakes.record(&payload, connection, queue, delay) {
+        RecordOutcome::Recorded => return Ok(true),
+        RecordOutcome::Suppressed => return Ok(false),
+        RecordOutcome::NotFaked => {}
+    }
+
+    let pushed = manager.push(connection, queue, &mut payload, delay).await;
+    if pushed.is_err()
+        && let Some(claim) = claim
+    {
+        claim.release().await;
+    }
+    pushed
 }
 
 // Boxed so the drivers it reaches compile once, in this crate, rather than in every crate that dispatches...
 // rustc compiles an awaited `async fn`'s body in each crate that awaits it...
 pub(super) fn send(
     manager: Inject<QueueManager>,
-    mut payload: Payload,
+    payload: Payload,
     connection: String,
     queue: String,
     delay: Option<Duration>,
-) -> BoxFuture<'static, Result<()>> {
-    let push = move || async move {
-        let (delay, claim) = debounce::claim(&mut payload, delay).await?;
-        if manager.fakes.record(&payload, &connection, &queue, delay) {
-            return Ok(());
-        }
+) -> BoxFuture<'static, Result<bool>> {
+    Box::pin(async move {
+        let pushed = Arc::new(AtomicBool::new(true));
+        let recorded = Arc::clone(&pushed);
+        super::after_commit(move || async move {
+            let ok = push_one(&manager, payload, &connection, &queue, delay).await?;
+            recorded.store(ok, Ordering::Relaxed);
+            Ok(())
+        })
+        .await?;
 
-        let pushed = manager.push(&connection, &queue, &mut payload, delay).await;
-        if pushed.is_err()
-            && let Some(claim) = claim
-        {
-            claim.release().await;
-        }
-        pushed.map(drop)
-    };
-
-    Box::pin(super::after_commit(push))
+        Ok(pushed.load(Ordering::Relaxed))
+    })
 }
 
 impl<J: Job> IntoFuture for PendingDispatch<J> {
-    type Output = Result<JobId>;
-    type IntoFuture = BoxFuture<'static, Result<JobId>>;
+    type Output = Result<Option<JobId>>;
+    type IntoFuture = BoxFuture<'static, Result<Option<JobId>>>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.send())
@@ -185,7 +208,7 @@ pub fn dispatch_borrowed<J: Job>(
     connection: Option<&str>,
     queue: Option<&str>,
     caller: &'static Location<'static>,
-) -> BoxFuture<'static, Result<JobId>> {
+) -> BoxFuture<'static, Result<Option<JobId>>> {
     let context = Context::expect_for("laravel::schedule::Schedule::job()", caller);
     let manager = QueueManager::of(context.services());
     let routed = manager.route(connection, queue.or(J::options().queue));
@@ -197,16 +220,17 @@ pub fn dispatch_borrowed<J: Job>(
         let payload = Payload::new(encoded?, &values);
         let id = payload.id;
 
-        send(manager, payload, connection, queue, None).await?;
-        Ok(id)
+        let pushed = send(manager, payload, connection, queue, None).await?;
+        Ok(pushed.then_some(id))
     })
 }
 
 /// Several jobs on their way to the queue together.
 ///
 /// Await the `PendingBulk` to push the jobs in as few round trips as the connection's driver
-/// allows. Awaiting returns the jobs' [`JobId`]s in order. The errors and panics of awaiting are
-/// listed on [`queue::bulk`](super::bulk).
+/// allows. Awaiting returns each job's [`JobId`] in order, with `None` for any unique job skipped
+/// because another dispatch already holds its lock. The errors and panics of awaiting are listed
+/// on [`queue::bulk`](super::bulk).
 ///
 /// Each job keeps its own options and middleware, and goes to its own queue unless
 /// [`on_queue`](Self::on_queue) chooses one queue for all of them. Inside a database transaction,
@@ -260,7 +284,7 @@ impl PendingBulk {
         self
     }
 
-    async fn send(self) -> Result<Vec<JobId>> {
+    async fn send(self) -> Result<Vec<Option<JobId>>> {
         let jobs = self
             .jobs?
             .into_iter()
@@ -282,32 +306,48 @@ impl PendingBulk {
             payloads.push((payload, connection, queue));
         }
 
-        super::after_commit(move || send_bulk(manager, payloads)).await?;
+        let pushed: Arc<[AtomicBool]> = (0..payloads.len()).map(|_| AtomicBool::new(true)).collect();
+        let recorded = Arc::clone(&pushed);
+        super::after_commit(move || send_bulk(manager, payloads, recorded)).await?;
 
-        Ok(ids)
+        Ok(ids
+            .into_iter()
+            .zip(pushed.iter())
+            .map(|(id, pushed)| pushed.load(Ordering::Relaxed).then_some(id))
+            .collect())
     }
 }
 
 impl IntoFuture for PendingBulk {
-    type Output = Result<Vec<JobId>>;
-    type IntoFuture = BoxFuture<'static, Result<Vec<JobId>>>;
+    type Output = Result<Vec<Option<JobId>>>;
+    type IntoFuture = BoxFuture<'static, Result<Vec<Option<JobId>>>>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.send())
     }
 }
 
-async fn send_bulk(manager: Inject<QueueManager>, payloads: Vec<(Payload, String, String)>) -> Result<()> {
+async fn send_bulk(
+    manager: Inject<QueueManager>,
+    payloads: Vec<(Payload, String, String)>,
+    pushed: Arc<[AtomicBool]>,
+) -> Result<()> {
     let mut target: Option<(String, String)> = None;
     let mut group = Vec::new();
-    for (payload, connection, queue) in payloads {
+    for (index, (payload, connection, queue)) in payloads.into_iter().enumerate() {
         let alone = payload.unique.is_some() || payload.debounce_id.is_some() || manager.runs_inline(&connection)?;
         if alone {
             flush(&manager, target.take(), &mut group).await?;
-            send(manager.clone(), payload, connection, queue, None).await?;
+            if !push_one(&manager, payload, &connection, &queue, None).await? {
+                pushed[index].store(false, Ordering::Relaxed);
+            }
             continue;
         }
-        if manager.fakes.record(&payload, &connection, &queue, Duration::ZERO) {
+        if manager
+            .fakes
+            .record(&payload, &connection, &queue, Duration::ZERO)
+            .is_faked()
+        {
             continue;
         }
 
@@ -341,7 +381,7 @@ pub(super) async fn run_now<J: Job>(job: J, caller: &'static Location<'static>) 
     let mut payload = Payload::new(EncodedJob::new(job)?, &context.values());
     payload.debounce_id = None;
     payload.unique = None;
-    if manager.fakes.record(&payload, "sync", queue, Duration::ZERO) {
+    if manager.fakes.record(&payload, "sync", queue, Duration::ZERO).is_faked() {
         return Ok(());
     }
 

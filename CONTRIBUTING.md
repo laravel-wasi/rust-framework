@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for helping improve Laravel for Rust! The best way to contribute is to open an [issue](https://github.com/laravel/rust-framework/issues). You may report a bug you've run into or suggest a feature you'd like to see.
+Thank you for helping improve Laravel Rust! The best way to contribute is to open an [issue](https://github.com/laravel/rust-framework/issues). You may report a bug you've run into or suggest a feature you'd like to see.
 
 ## How an issue becomes a change
 

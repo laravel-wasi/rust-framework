@@ -200,7 +200,11 @@ async fn push(
 
         let chain = match chain.into_bulk_payload(manager, values, Some(id)) {
             Ok(Ok((payload, connection, queue))) => {
-                if manager.fakes.record(&payload, &connection, &queue, Duration::ZERO) {
+                if manager
+                    .fakes
+                    .record(&payload, &connection, &queue, Duration::ZERO)
+                    .is_faked()
+                {
                     continue;
                 }
                 if !bulk.goes_to(&connection, &queue) {

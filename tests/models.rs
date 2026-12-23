@@ -2690,6 +2690,15 @@ async fn an_update_keeps_an_updated_at_that_the_code_sets() -> laravel::Result<(
 
             assert_eq!(user.updated_at, imported);
             assert_eq!(user.fresh().await?.map(|user| user.updated_at), Some(imported));
+
+            update!(user {
+                name: "Taylor O.",
+                updated_at: imported
+            })
+            .await?;
+
+            assert_eq!(user.updated_at, imported);
+            assert_eq!(user.fresh().await?.map(|user| user.updated_at), Some(imported));
             Ok(())
         })
         .await

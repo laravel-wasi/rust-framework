@@ -460,6 +460,8 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
         "feature:purge",
         "key",
         "key:generate",
+        "lang",
+        "lang:publish",
         "mail",
         "mail:send",
         "make",

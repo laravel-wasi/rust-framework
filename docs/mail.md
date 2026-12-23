@@ -190,6 +190,30 @@ pub struct OrderShipped {
 }
 ```
 
+When the subject depends on more than its placeholders, such as a condition or a [plural](localization.md#plurals), write a method and name it as the `subject`:
+
+```rust
+use laravel::lang;
+
+#[derive(Mailable)]
+#[mail(subject = Self::subject)]
+pub struct CartReminder {
+    pub name: String,
+    pub items: u32,
+}
+
+impl CartReminder {
+    fn subject(&self) -> String {
+        lang::choice!(
+            self.items,
+            ":name, you left :count item in your cart",
+            ":name, you left :count items in your cart",
+            name = self.name,
+        )
+    }
+}
+```
+
 If you prefer to write a dedicated plain-text template instead of using the generated text body, pass `text` alongside `view` (or specify `text` on its own to send a plain-text-only email):
 
 ```rust

@@ -167,9 +167,7 @@ impl Store for DatabaseStore {
         let row = values
             .clone()
             .select(["value", "expiration"])
-            .into_query()
-            .retry_on_lost_connection()
-            .select_one_as::<(String, Timestamp)>()
+            .first::<(String, Timestamp)>()
             .await?;
         let Some((value, expiration)) = row else {
             return Ok(None);
@@ -290,9 +288,7 @@ impl Store for DatabaseStore {
             .values()?
             .select(["key", "value", "expiration"])
             .filter(col("key").is_in(keys))
-            .into_query()
-            .retry_on_lost_connection()
-            .select_as::<(String, String, Timestamp)>()
+            .get::<(String, String, Timestamp)>()
             .await?;
         let now = now();
         let found: HashMap<String, String> = rows

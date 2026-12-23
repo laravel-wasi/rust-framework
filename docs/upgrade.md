@@ -6,6 +6,46 @@ When upgrading across multiple versions, apply each version section between your
 
 ---
 
+<a name="v0-5-0"></a>
+## v0.5.0
+
+### Breaking API changes
+
+#### Dispatching a job returns an `Option`
+
+Awaiting a dispatch now tells you whether Laravel queued the job. It returns `None` when a [unique job](queues.md#unique-jobs) is skipped because another dispatch already holds its lock:
+
+| Call | Before | After |
+| --- | --- | --- |
+| `queue::dispatch(job).await?` | `JobId` | `Option<JobId>` |
+| `queue::bulk(jobs).await?` | `Vec<JobId>` | `Vec<Option<JobId>>` |
+| `queue::chain(jobs).await?` | `ChainDispatched` | `Option<ChainDispatched>` |
+
+Calls that ignore the returned value don't change. If you store or return the ID, handle `None`. A job that isn't unique always returns `Some`.
+
+**What to search for:** `JobId`, `ChainDispatched`, and `let` bindings of `queue::dispatch`, `queue::bulk`, and `queue::chain` across `src/` and `tests/`.
+
+#### `retry_on_lost_connection` has been removed
+
+Laravel now retries queries after a lost connection by default, so `Query::retry_on_lost_connection` no longer exists. Remove each call to it.
+
+**What to search for:** `retry_on_lost_connection` across `src/`, `database/`, and `tests/`.
+
+#### `config::app::App` has `locale` and `fallback_locale` fields
+
+`laravel::config::app::App` gains `locale` and `fallback_locale`, read from `APP_LOCALE` and `APP_FALLBACK_LOCALE`. Both default to `en`. A struct literal that lists every field no longer compiles. Add both fields, or fill the fields you don't set with `..App::from_env(env)`.
+
+**What to search for:** `App {` across `src/` and `tests/`.
+
+---
+
+### Behavioral changes and optional cleanups
+
+- **Lost database connections.** If the connection drops while a query runs, Laravel reconnects and runs the query once more. This includes writes, but not cursors or queries inside a transaction. If the database committed a write before the connection dropped, the retry can apply it twice. Protect writes that must not repeat, such as creating an order, with a unique index.
+- **IPv6 rate limits.** Guest limits and login throttling now count every address in an IPv6 `/64` network together. IPv4 limits still apply per address. If you build your own rate limit keys from `request.ip()`, use `request.ip_network()` to get the same behavior.
+
+---
+
 <a name="v0-4-0"></a>
 ## v0.4.0
 
@@ -42,6 +82,32 @@ Keys that earlier versions stored are in uppercase, and a `Ulid` is now bound in
 `laravel::config::search::TypesenseEngine` gains `embedding_api_key`, read from `TYPESENSE_EMBEDDING_API_KEY`. A struct literal that lists every field no longer compiles. Add `embedding_api_key: None`, or fill the fields you don't set with `..TypesenseEngine::from_env(env)`.
 
 **What to search for:** `TypesenseEngine {` across `src/` and `tests/`.
+
+#### Scoped route bindings require a relationship
+
+A [nested model](models.md#nested-models) is scoped to its parent when the child parameter uses a custom key, such as `/users/{user}/blog/{post:slug}`, or when the route or group calls `scope_bindings`. When a handler binds both models and no relationship connects them, earlier versions looked up the child without its parent. Laravel now responds with a `500` error that names both models. Because the route still compiles, the error appears only when a request hits the route. Scoped broadcast channels fail with a `500` when the bound models have no relationship, and a hand-written `RouteModel` implementation fails with a `500` whenever it is bound as a scoped child.
+
+If the child belongs to the parent, add the [relationship](model-relationships.md) between them. If the two models are unrelated, such as a shared period in `/groups/{group}/periods/{period:number}`, call `without_scoped_bindings` on the route or group:
+
+```rust
+route
+    .put("/groups/{group}/periods/{period:number}", groups::periods::update)
+    .without_scoped_bindings();
+```
+
+**What to search for:** route paths that nest a `{child:key}` parameter under another parameter, `scope_bindings`, and `impl RouteModel` across `src/`.
+
+#### `RequestGuard::user` takes `&mut Request`
+
+`laravel::auth::RequestGuard::user` now takes `request: &mut Request` instead of `request: &Request` so guards can attach verified credentials, such as token scopes, to `request.extensions_mut()`. Update your `RequestGuard` implementations to accept `&mut Request`.
+
+**What to search for:** `impl RequestGuard for` across `src/` and `tests/`.
+
+#### `S3Disk` has `prefix`, `connect_timeout`, and `timeout` fields
+
+`laravel::config::filesystems::S3Disk` gains `prefix`, `connect_timeout`, and `timeout`. `S3Disk::from_env` reads `prefix` from `AWS_PREFIX`. A struct literal that lists every field no longer compiles. Add `prefix: String::new()`, `connect_timeout: None`, and `timeout: None`, or fill the fields you don't set with `..S3Disk::from_env(env)` or `..S3Disk::new(bucket, region)`.
+
+**What to search for:** `S3Disk {` across `src/` and `tests/`.
 
 ---
 

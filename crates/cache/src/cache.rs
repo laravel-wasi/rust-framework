@@ -65,6 +65,11 @@ fn next_store_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Create an isolated in-memory repository for a scoped framework fake.
+pub fn memory_repository(name: &str) -> Repository {
+    Repository::new(name, "".into(), Arc::new(MemoryStore::default()), next_store_id())
+}
+
 /// Methods that Laravel's own crates use to build and check a [`CacheManager`].
 ///
 /// The `laravel` crate doesn't export this trait, so applications can't call these methods.

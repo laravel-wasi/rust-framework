@@ -790,9 +790,10 @@ pub fn manager() -> Inject<QueueManager> {
 /// the job's connection, queue, and delay. The `dispatch` method that [`#[job]`](macro@job) adds
 /// to each job calls this function.
 ///
-/// Awaiting returns the dispatch's [`JobId`], even if a unique job already holds the lock and
-/// Laravel skips this dispatch. Inside a database transaction, Laravel waits for the transaction
-/// to commit before taking the lock or pushing the job, and discards the job on rollback.
+/// Awaiting returns `Some(JobId)` when the job is pushed, or `None` when another dispatch already
+/// holds the job's unique lock. Inside a database transaction, Laravel waits for the transaction
+/// to commit before taking the lock or pushing the job, returning `Some(JobId)` immediately and
+/// discarding the job on rollback.
 ///
 /// # Errors
 ///
@@ -815,10 +816,10 @@ pub fn dispatch<J: Job>(job: J) -> PendingDispatch<J> {
 /// dispatched once the job before it succeeds. `jobs` is a job, a tuple of jobs of any types, an
 /// iterable of jobs of one type, or a batch, and [`then`](PendingChain::then) adds more steps.
 ///
-/// Awaiting returns a [`ChainDispatched`] that identifies the first step. The rest of the chain
-/// travels in each job's payload, so the worker that runs a job dispatches the next one. A job
-/// may add steps to its chain while it runs, with [`Attempt::prepend_to_chain`] and
-/// [`Attempt::append_to_chain`].
+/// Awaiting returns `Some(ChainDispatched)` for the first step, or `None` when the first job is
+/// unique and another dispatch already holds its lock. The rest of the chain travels in each job's
+/// payload, so the worker that runs a job dispatches the next one. A job may add steps to its
+/// chain while it runs, with [`Attempt::prepend_to_chain`] and [`Attempt::append_to_chain`].
 ///
 /// # Errors
 ///
@@ -846,10 +847,11 @@ pub fn chain<Kind>(jobs: impl IntoJobs<Kind>) -> PendingChain {
 /// connection's driver allows. `jobs` is a job, a tuple of jobs of any types, or an iterable of
 /// jobs of one type. This function consumes and encodes an iterable immediately.
 ///
-/// Awaiting returns the jobs' [`JobId`]s in order. Unlike a [`batch`], the jobs aren't tracked
-/// together, so they don't need the batches tables. Unique and debounced jobs are pushed
-/// individually. Inside a database transaction, the jobs wait for the transaction to commit, and
-/// Laravel discards them if the transaction rolls back.
+/// Awaiting returns each job's [`JobId`] in order, with `None` for any unique job skipped because
+/// another dispatch already holds its lock. Unlike a [`batch`], the jobs aren't tracked together,
+/// so they don't need the batches tables. Unique and debounced jobs are pushed individually.
+/// Inside a database transaction, the jobs wait for the transaction to commit, and Laravel
+/// discards them if the transaction rolls back.
 ///
 /// # Errors
 ///

@@ -1761,15 +1761,16 @@ async fn a_throttled_login_skips_the_credential_check_and_reports_the_wait() {
     app.freeze_time();
     for _ in 0..2 {
         app.post("/throttled-login")
-            .with_ip([203, 0, 113, 9])
+            .with_ip("2001:db8::1".parse::<std::net::IpAddr>().unwrap())
             .json(json!({ "email": "taylor@example.com", "password": "wrong-password" }))
             .await
             .assert_invalid(&["email"]);
     }
 
     let fake = app.scope(async || laravel::event::fake()).await;
+    let ip = "2001:db8::2".parse::<std::net::IpAddr>().unwrap();
     app.post("/throttled-login")
-        .with_ip([203, 0, 113, 9])
+        .with_ip(ip)
         .json(json!({ "email": "TAYLOR@example.com", "password": "secret-password" }))
         .await
         .assert_invalid(&["email"]);
@@ -1779,7 +1780,7 @@ async fn a_throttled_login_skips_the_credential_check_and_reports_the_wait() {
         .assert_dispatched_times::<events::LoginThrottled>(1);
     let throttled = &fake.dispatched::<events::LoginThrottled>()[0];
     assert_eq!(throttled.login, "TAYLOR@example.com");
-    assert_eq!(throttled.ip, std::net::IpAddr::from([203, 0, 113, 9]));
+    assert_eq!(throttled.ip, ip);
     assert_eq!(throttled.retry_after, 30.seconds());
 }
 
@@ -3343,4 +3344,56 @@ async fn optional_request_guard_works_without_a_session_guard_and_integrates_wit
         .header("authorization", "Bearer taylor@example.com")
         .await
         .assert_status(429);
+}
+
+#[tokio::test]
+async fn validate_works_on_stateless_routes() {
+    async fn api_user(auth: Auth<User>) -> laravel::Result<String> {
+        Ok(auth.user().await?.map_or_else(|| "guest".to_owned(), |user| user.email))
+    }
+
+    let users = Arc::new(Users::default());
+    let app = configure(&users)
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.post("/validate", validate_credentials);
+                route.post("/login", login);
+                route.get("/user", api_user);
+                route
+                    .post("/guarded-validate", validate_credentials)
+                    .middleware(Authenticate::via::<EmailTokens>());
+            });
+        })
+        .create();
+    let secret = laravel::str::random(24);
+    let password = app.scope(async || hash::make(&secret).await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+
+    app.post("/api/validate")
+        .json(json!({ "email": "taylor@example.com", "password": &secret }))
+        .await
+        .assert_ok()
+        .assert_see("true");
+    app.post("/api/validate")
+        .json(json!({ "email": "taylor@example.com", "password": "wrong-password" }))
+        .await
+        .assert_ok()
+        .assert_see("false");
+
+    app.post("/api/guarded-validate")
+        .header("authorization", "Bearer taylor@example.com")
+        .json(json!({ "email": "taylor@example.com", "password": &secret }))
+        .await
+        .assert_ok()
+        .assert_see("true");
+
+    app.get("/api/user")
+        .await
+        .assert_internal_server_error()
+        .assert_see("this route has no request guard and no session");
+    app.post("/api/login")
+        .json(json!({ "email": "taylor@example.com", "password": &secret }))
+        .await
+        .assert_internal_server_error()
+        .assert_see("`Auth::attempt` needs a session");
 }

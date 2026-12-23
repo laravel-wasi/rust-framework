@@ -1475,13 +1475,13 @@ async fn vector_columns_run_on_postgres_with_pgvector() -> laravel::Result<()> {
         .await?;
     db.table("sb_documents")
         .insert([
-            values! { embedding: db::vector(&[1.0, 0.0, 0.0]) },
-            values! { embedding: db::vector(&[0.0, 1.0, 0.0]) },
+            values! { embedding: db::vector([1.0, 0.0, 0.0]) },
+            values! { embedding: db::vector([0.0, 1.0, 0.0]) },
         ])
         .await?;
     let nearest: Vec<i64> = db
         .table("sb_documents")
-        .similar_to("embedding", &[0.9, 0.1, 0.0], 0.5)
+        .similar_to("embedding", [0.9, 0.1, 0.0], 0.5)
         .pluck("id")
         .await?;
     assert_eq!(nearest, [1]);

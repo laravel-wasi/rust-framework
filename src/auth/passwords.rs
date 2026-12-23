@@ -16,6 +16,7 @@ use crate::cache::{CacheManager, Repository};
 use crate::crypt::{Encrypter, hmac};
 use crate::error::{Error, Result};
 use crate::hash::{self, Password};
+use crate::lang;
 use crate::mail::{self, Address, Mailable, Message};
 use crate::routing::HandlerId;
 use crate::routing::url::route_to;
@@ -318,7 +319,7 @@ impl Mailable for ResetPasswordEmail {
         let minutes = LIFETIME.as_secs() / 60;
 
         Ok(Message::new()
-            .subject("Reset your password")
+            .subject(lang::get!("Reset your password"))
             .view(view("laravel::auth.reset-password", data! { url => self.url, minutes })))
     }
 }
@@ -346,5 +347,5 @@ fn now() -> u128 {
 }
 
 fn invalid() -> Error {
-    InvalidInput::new().with("email", INVALID).into()
+    InvalidInput::new().with("email", lang::get!(INVALID)).into()
 }

@@ -1156,6 +1156,15 @@ fn register(
             .map_err(|error| StartupError::Search(error.to_string()))?;
         registrar.part(engines);
     }
+    #[cfg(feature = "ai")]
+    {
+        let settings = config.get::<crate::config::ai::Ai>().cloned().unwrap_or_default();
+        let registry = laravel_ai::ai::registry(std::mem::take(&mut registrar.ai), &settings)
+            .map_err(|error| StartupError::Ai(error.to_string()))?;
+        registrar.part(registry);
+        #[cfg(feature = "database")]
+        registrar.part(laravel_ai::ai::db_text_embedder());
+    }
     let queue_drivers = std::mem::take(&mut registrar.queue)
         .register(&registrar.services)
         .map_err(StartupError::Queue)?;
@@ -1243,6 +1252,7 @@ fn assemble(
         middleware,
         mut routing,
         views,
+        translations,
         logging: log_layers,
         errors,
         head,
@@ -1253,6 +1263,9 @@ fn assemble(
         ..
     } = registrar;
     let views = views.build(&config);
+    let translations =
+        crate::lang::Translations::load(&config.app.base_path.join("lang"), &translations, config.app.debug)
+            .map_err(StartupError::Translations)?;
 
     let encrypter = Encrypter::from_config(&config.app);
     let handler = Arc::new(ErrorHandler::new(errors, &config));
@@ -1290,6 +1303,7 @@ fn assemble(
         parts.insert(table);
         parts.insert(Boot::new(Weak::clone(shared), providers, booted));
         parts.insert(views);
+        parts.insert(translations);
         parts.insert_shared(assets);
         parts.insert(head);
         parts.insert(crate::task::ticks::Ticking::default());
@@ -1414,6 +1428,9 @@ pub enum StartupError {
     /// The configured search engine names a driver that isn't registered.
     #[error("the application's search engine is invalid: {0}")]
     Search(String),
+    /// The configured AI provider settings are invalid.
+    #[error("the application's AI configuration is invalid: {0}")]
+    Ai(String),
     /// The default queue connection isn't defined, a connection is invalid, or two jobs share a name.
     #[error("the application's queue is invalid: {0}")]
     Queue(String),
@@ -1447,6 +1464,9 @@ pub enum StartupError {
     /// Bcrypt's rounds are out of the range it accepts.
     #[error("the application's password hashing is invalid: {0}")]
     Hashing(String),
+    /// A translation file in `lang` can't be read or holds an invalid translation.
+    #[error("the application's translations are invalid: {0}")]
+    Translations(String),
     /// Environment variables are set to values that are invalid for their settings.
     #[error(transparent)]
     Env(#[from] InvalidEnv),

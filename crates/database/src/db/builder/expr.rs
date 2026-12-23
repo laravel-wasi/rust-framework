@@ -46,8 +46,81 @@ pub fn expr(value: impl IntoExpr) -> Expr {
     value.into_expr()
 }
 
-/// Turn an embedding into a vector value that you may store in a vector column. Vector values work
-/// on PostgreSQL with the pgvector extension and on MariaDB 11.7 or later.
+/// A vector embedding or text string accepted by [`vector`], [`Expr::cosine_distance`],
+/// [`Column::cosine_distance`](crate::model::Column::cosine_distance), and
+/// [`Builder::similar_to`](super::Builder::similar_to).
+///
+/// Passing floats (`&[f32]`, `Vec<f32>`, [`Vector`]) binds the vector directly. Passing a string
+/// (`&str`, `String`) embeds the text automatically with caching when the query runs (requires the
+/// `ai` Cargo feature).
+pub trait IntoVector {
+    /// Convert this value into a SQL vector expression.
+    fn into_vector(self) -> Expr;
+}
+
+impl IntoVector for &[f32] {
+    fn into_vector(self) -> Expr {
+        Expr(ExprKind::Vector(self.into()))
+    }
+}
+
+impl<const N: usize> IntoVector for &[f32; N] {
+    fn into_vector(self) -> Expr {
+        Expr(ExprKind::Vector(self.as_slice().into()))
+    }
+}
+
+impl<const N: usize> IntoVector for [f32; N] {
+    fn into_vector(self) -> Expr {
+        Expr(ExprKind::Vector(self.as_slice().into()))
+    }
+}
+
+impl IntoVector for &Vec<f32> {
+    fn into_vector(self) -> Expr {
+        Expr(ExprKind::Vector(self.as_slice().into()))
+    }
+}
+
+impl IntoVector for Vec<f32> {
+    fn into_vector(self) -> Expr {
+        Expr(ExprKind::Vector(self.into()))
+    }
+}
+
+impl IntoVector for &Vector {
+    fn into_vector(self) -> Expr {
+        Expr(ExprKind::Vector(self.0.as_slice().into()))
+    }
+}
+
+impl IntoVector for Vector {
+    fn into_vector(self) -> Expr {
+        Expr(ExprKind::Vector(self.0.into()))
+    }
+}
+
+impl IntoVector for &str {
+    fn into_vector(self) -> Expr {
+        Expr(ExprKind::TextVector(Arc::from(self)))
+    }
+}
+
+impl IntoVector for String {
+    fn into_vector(self) -> Expr {
+        Expr(ExprKind::TextVector(Arc::from(self)))
+    }
+}
+
+impl IntoVector for &String {
+    fn into_vector(self) -> Expr {
+        Expr(ExprKind::TextVector(Arc::from(self.as_str())))
+    }
+}
+
+/// Turn an embedding (or a text string when the `ai` feature is enabled) into a vector value that
+/// you may store in a vector column. Vector values work on PostgreSQL with the pgvector extension
+/// and on MariaDB 11.7 or later.
 ///
 /// ```
 /// use laravel::db::{self, values};
@@ -58,8 +131,8 @@ pub fn expr(value: impl IntoExpr) -> Expr {
 /// let missing: Option<Vec<f32>> = None;
 /// let cleared = values! { embedding: missing.as_deref().map(db::vector) };
 /// ```
-pub fn vector(embedding: &[f32]) -> Expr {
-    Expr(ExprKind::Vector(embedding.into()))
+pub fn vector(embedding: impl IntoVector) -> Expr {
+    embedding.into_vector()
 }
 
 /// An embedding stored in a vector column.
@@ -521,6 +594,7 @@ impl Requalify<'_> {
             | ExprKind::Excluded(_)
             | ExprKind::Null
             | ExprKind::Vector(_)
+            | ExprKind::TextVector(_)
             | ExprKind::Random
             | ExprKind::Raw(_) => {}
         }
@@ -616,6 +690,7 @@ pub(crate) enum ExprKind {
     /// An untyped SQL `null`, which the database types from where it goes, such as a vector column.
     Null,
     Vector(Arc<[f32]>),
+    TextVector(Arc<str>),
     CosineDistance(Box<Expr>, Box<Expr>),
     Random,
     /// `case when matches[0] then 0 when .. else matches.len() end`, the position of the first
@@ -726,6 +801,7 @@ impl Expr {
             | ExprKind::Relevance(_)
             | ExprKind::Null
             | ExprKind::Vector(_)
+            | ExprKind::TextVector(_)
             | ExprKind::Random
             | ExprKind::RowNumber(..)
             | ExprKind::Raw(_) => false,
@@ -1037,7 +1113,7 @@ impl Expr {
     ///     .limit(10);
     /// ```
     #[must_use]
-    pub fn cosine_distance(self, embedding: &[f32]) -> Self {
+    pub fn cosine_distance(self, embedding: impl IntoVector) -> Self {
         Self(ExprKind::CosineDistance(Box::new(self), Box::new(vector(embedding))))
     }
 

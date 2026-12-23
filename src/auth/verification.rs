@@ -13,6 +13,7 @@ use super::events::EmailVerified;
 use super::{Auth, MustVerifyEmail, Provider, Registry};
 use crate::error::{Error, Result};
 use crate::http::Request;
+use crate::lang;
 use crate::mail::{self, Address, Mailable, Message};
 use crate::routing::HandlerId;
 use crate::routing::signed::temporary_signed_route_to;
@@ -227,7 +228,7 @@ impl Mailable for VerificationEmail {
         let minutes = LIFETIME.as_secs() / 60;
 
         Ok(Message::new()
-            .subject("Verify your email address")
+            .subject(lang::get!("Verify your email address"))
             .view(view("laravel::auth.verify-email", data! { url => self.url, minutes })))
     }
 }

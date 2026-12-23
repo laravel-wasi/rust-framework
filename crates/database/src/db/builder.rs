@@ -15,12 +15,12 @@ use std::sync::Arc;
 use super::Connection;
 
 pub use self::compile::Sql;
-pub(crate) use self::compile::{Fragment, Parameters, render, search_language, sql_name};
+pub(crate) use self::compile::{Fragment, Parameters, PendingVector, render, search_language, sql_name, vector_text};
 pub use self::execute::{IntoRows, IntoUpdates, MultipleRecordsFound, RecordNotFound};
 pub use self::expr::{
     Condition, Direction, Expr, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoSelections,
-    Operator, Order, OrderColumn, Raw, Search, Selection, Source, Values, Vector, all, any, any_present, col, excluded,
-    exists, expr, random, search, vector,
+    IntoVector, Operator, Order, OrderColumn, Raw, Search, Selection, Source, Values, Vector, all, any, any_present,
+    col, excluded, exists, expr, random, search, vector,
 };
 pub use self::internals::{BuilderInternals, ColumnTest, ConditionInternals, ExprInternals, OrderInternals, Test};
 pub(crate) use self::model::{Creates, Entries, InlineColumn, Loader, Timestamps};
@@ -725,7 +725,7 @@ impl<M> Builder<M> {
     /// let embedding: Vec<f32> = vec![0.12, -0.53, 0.88];
     /// let documents = db::table("documents").similar_to("embedding", &embedding, 0.4).limit(10);
     /// ```
-    pub fn similar_to(self, column: impl IntoColumn, embedding: &[f32], min_similarity: f64) -> Self {
+    pub fn similar_to(self, column: impl IntoColumn, embedding: impl IntoVector, min_similarity: f64) -> Self {
         let distance = column.into_column().cosine_distance(embedding);
         self.filter(distance.clone().le(1.0 - min_similarity))
             .order_by(distance)

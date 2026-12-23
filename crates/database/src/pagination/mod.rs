@@ -358,7 +358,7 @@ impl<T> Paginator<T> {
         let current = self.current_page();
         let mut links = vec![Link::Page {
             url: self.previous_page_url(),
-            label: Cow::Borrowed("&laquo; Previous"),
+            label: Cow::Owned(format!("&laquo; {}", crate::lang::translate("Previous"))),
             page: (current > 1).then(|| current - 1),
             active: false,
         }];
@@ -375,7 +375,7 @@ impl<T> Paginator<T> {
         }
         links.push(Link::Page {
             url: self.next_page_url(),
-            label: Cow::Borrowed("Next &raquo;"),
+            label: Cow::Owned(format!("{} &raquo;", crate::lang::translate("Next"))),
             page: self.has_more_pages().then(|| current + 1),
             active: false,
         });

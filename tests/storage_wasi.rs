@@ -68,6 +68,41 @@ async fn streaming_read_and_write() {
 }
 
 #[tokio::test]
+async fn module_functions_use_the_default_disk() {
+    let app = boot();
+    app.scope(async || {
+        // No disk is served yet, and that is an error rather than a panic.
+        assert!(storage::get("notes/hello.txt").await.is_err());
+
+        let name = laravel::config().filesystems.default.clone();
+        let disk = storage::register_backend(name, Arc::new(MemoryBlobBackend::new()));
+
+        storage::put("notes/hello.txt", "Hello").await.unwrap();
+        assert_eq!(disk.get("notes/hello.txt").await.unwrap(), "Hello");
+        assert_eq!(storage::get("notes/hello.txt").await.unwrap(), "Hello");
+        assert_eq!(storage::size("notes/hello.txt").await.unwrap(), 5);
+
+        storage::move_to("notes/hello.txt", "archive/hello.txt").await.unwrap();
+        assert!(storage::missing("notes/hello.txt").await.unwrap());
+        assert!(storage::directory_exists("archive").await.unwrap());
+
+        let chunks = [Ok::<Bytes, std::io::Error>(Bytes::from_static(br#"{"count":42}"#))];
+        storage::write_stream("item.json", futures_util::stream::iter(chunks))
+            .await
+            .unwrap();
+        let item: serde_json::Value = storage::json("item.json").await.unwrap();
+        assert_eq!(item["count"], 42);
+
+        let files: Vec<String> = storage::all_files("").unwrap().try_collect().await.unwrap();
+        assert_eq!(files, ["archive/hello.txt", "item.json"]);
+
+        storage::delete("item.json").await.unwrap();
+        assert!(!storage::exists("item.json").await.unwrap());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn copy_move_cross_disk_and_self_transfer_guard() {
     let app = boot();
     app.scope(async || {

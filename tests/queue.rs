@@ -272,7 +272,7 @@ async fn fakes_record_jobs_with_where_they_were_sent() {
             .assert_not_pushed::<Renamed>();
 
         let pushed = queue.pushed::<ProcessPodcast>();
-        assert_eq!(pushed[0].id(), id);
+        assert_eq!(Some(pushed[0].id()), id);
         assert_eq!(pushed[0].connection(), "database");
         assert_eq!(pushed[0].delay(), 5.minutes());
         assert_eq!(pushed[0].delay(), std::time::Duration::from_secs(300));
@@ -341,12 +341,15 @@ async fn bulk_dispatches_push_each_job_where_it_goes_in_order() {
             .unwrap();
 
         let podcasts = queue.pushed::<ProcessPodcast>();
-        assert_eq!([podcasts[0].id(), podcasts[1].id()], [ids[0], ids[2]]);
+        assert_eq!([Some(podcasts[0].id()), Some(podcasts[1].id())], [ids[0], ids[2]]);
         assert_eq!(
             podcasts.iter().map(|job| job.podcast_id).collect::<Vec<_>>(),
             [1, 2, 3, 5]
         );
-        assert_eq!([podcasts[2].id(), podcasts[3].id()], iterator_ids.as_slice());
+        assert_eq!(
+            [Some(podcasts[2].id()), Some(podcasts[3].id())],
+            iterator_ids.as_slice()
+        );
         assert!(podcasts[2..].iter().all(|job| job.queue() == "imports"));
         assert!(
             podcasts[..2]
@@ -359,7 +362,7 @@ async fn bulk_dispatches_push_each_job_where_it_goes_in_order() {
             .map(|job| job.queue().to_owned())
             .collect();
         assert_eq!(pings, ["default", "urgent"]);
-        assert_eq!(queue.pushed::<Ping>()[0].id(), ids[1]);
+        assert_eq!(Some(queue.pushed::<Ping>()[0].id()), ids[1]);
 
         let batch = queue::bulk(queue::batch([Ping])).await.unwrap_err();
         assert!(batch.to_string().contains("not batches"), "{batch}");
@@ -628,7 +631,7 @@ pub(crate) mod database {
             payload,
             serde_json::json!({
                 "version": 1,
-                "id": first.to_string(),
+                "id": first.unwrap().to_string(),
                 "job": "queue::queue::ProcessPodcast",
                 "data": { "podcast_id": 42, "outcome": null },
                 "context": { "tenant": "acme" },
@@ -714,7 +717,10 @@ pub(crate) mod database {
             ["podcasts", "default", "podcasts", "default", "urgent", "urgent"]
         );
         let first_ids: Vec<_> = stored[..4].iter().map(|(_, id)| id.clone()).collect();
-        assert_eq!(first_ids, ids.iter().map(ToString::to_string).collect::<Vec<_>>());
+        assert_eq!(
+            first_ids,
+            ids.iter().map(|id| id.unwrap().to_string()).collect::<Vec<_>>()
+        );
     }
 
     #[cfg(feature = "database-sqlite")]

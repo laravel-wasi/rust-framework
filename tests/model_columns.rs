@@ -773,7 +773,7 @@ async fn typed_columns_support_json_temporal_distinct_and_vector_helpers() -> la
     }
 
     // SQLite doesn't execute vector distance, so verify the column helper compiles...
-    let _distance = SymDoc::embedding.cosine_distance(&[0.1, 0.2, 0.3]);
+    let _distance = SymDoc::embedding.cosine_distance([0.1, 0.2, 0.3]);
 
     let app = laravel::Application::configure()
         .replace_env(laravel::config::Env::from_iter([("DATABASE_URL", "sqlite::memory:")]))

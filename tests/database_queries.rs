@@ -670,7 +670,7 @@ fn observers_can_reenter_hook_registration_without_holding_framework_locks() -> 
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
-async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escape_mode() -> laravel::Result<()> {
+async fn postgres_retries_pooled_queries_once_and_preserves_session_settings() -> laravel::Result<()> {
     let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?)
         .initialize("SET standard_conforming_strings = off")
         .initialize("SET TIME ZONE 'Asia/Tokyo'");
@@ -680,6 +680,8 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
         .query(
             "DROP SEQUENCE IF EXISTS laravel_disconnect_sequence CASCADE;
         CREATE SEQUENCE laravel_disconnect_sequence;
+        DROP TABLE IF EXISTS laravel_retried;
+        CREATE TABLE laravel_retried (attempt bigint);
         CREATE OR REPLACE FUNCTION laravel_disconnect_once() RETURNS bigint LANGUAGE plpgsql AS $$
         DECLARE attempt bigint; BEGIN attempt := nextval('laravel_disconnect_sequence');
         IF attempt = 1 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
@@ -687,18 +689,16 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
         )
         .unprepared()
         .await?;
-    let error = connection
-        .query("SELECT laravel_disconnect_once()")
-        .scalar::<i64>()
-        .await
-        .unwrap_err();
-    assert!(db::is_lost_connection(&error));
+    connection
+        .query("INSERT INTO laravel_retried VALUES (laravel_disconnect_once())")
+        .insert()
+        .await?;
     assert_eq!(
         connection
-            .query("SELECT last_value FROM laravel_disconnect_sequence")
+            .query("SELECT attempt FROM laravel_retried")
             .scalar::<i64>()
             .await?,
-        Some(1)
+        Some(2)
     );
     connection
         .query("ALTER SEQUENCE laravel_disconnect_sequence RESTART WITH 1")
@@ -708,10 +708,23 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
         connection
             .query("SELECT laravel_disconnect_once() + $1")
             .bind(7_i64)
-            .retry_on_lost_connection()
             .scalar::<i64>()
             .await?,
         Some(9)
+    );
+    // The sequence survives a disconnect, so a third attempt would succeed.
+    let error = connection
+        .query("SELECT pg_terminate_backend(pg_backend_pid()) WHERE nextval('laravel_disconnect_sequence') < 5")
+        .select()
+        .await
+        .unwrap_err();
+    assert!(db::is_lost_connection(&error));
+    assert_eq!(
+        connection
+            .query("SELECT last_value FROM laravel_disconnect_sequence")
+            .scalar::<i64>()
+            .await?,
+        Some(4)
     );
     assert_eq!(
         connection.query("SHOW TimeZone").scalar::<String>().await?.as_deref(),
@@ -739,10 +752,7 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
         .query("ALTER SEQUENCE laravel_disconnect_sequence RESTART WITH 1")
         .statement()
         .await?;
-    let mut cursor = connection
-        .query("SELECT laravel_disconnect_once()")
-        .retry_on_lost_connection()
-        .cursor();
+    let mut cursor = connection.query("SELECT laravel_disconnect_once()").cursor();
     assert!(cursor.try_next().await.is_err());
     assert!(cursor.try_next().await?.is_none());
     drop(cursor);
@@ -758,13 +768,7 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
         .statement()
         .await?;
     let mut tx = connection.begin().await?;
-    assert!(
-        tx.query("SELECT laravel_disconnect_once()")
-            .retry_on_lost_connection()
-            .select()
-            .await
-            .is_err()
-    );
+    assert!(tx.query("SELECT laravel_disconnect_once()").select().await.is_err());
     tx.rollback().await?;
     assert_eq!(
         connection
@@ -774,7 +778,7 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
         Some(1)
     );
     connection
-        .query("DROP FUNCTION laravel_disconnect_once(); DROP SEQUENCE laravel_disconnect_sequence")
+        .query("DROP TABLE laravel_retried; DROP FUNCTION laravel_disconnect_once(); DROP SEQUENCE laravel_disconnect_sequence")
         .unprepared()
         .await?;
     connection.close().await;
@@ -1028,7 +1032,33 @@ async fn mysql_treats_a_read_only_or_unavailable_server_as_a_lost_connection() -
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
-async fn mysql_reuses_a_connection_between_queries_and_transactions_without_pinging_it() -> laravel::Result<()> {
+async fn mysql_retries_a_query_on_a_closed_pooled_connection() -> laravel::Result<()> {
+    let manager = DatabaseManager::new(&Database::default(), "/tmp");
+    let url = std::env::var("LARAVEL_TEST_MYSQL_URL")?;
+    let connection = manager.connect(ConnectionConfig::new(url.clone()))?;
+    let admin = manager.connect(ConnectionConfig::new(url))?;
+    let id = connection
+        .query("SELECT CONNECTION_ID()")
+        .scalar::<u64>()
+        .await?
+        .unwrap();
+    admin
+        .query(AssertSqlSafe(format!("KILL CONNECTION {id}")))
+        .unprepared()
+        .await?;
+    let next = connection
+        .query("SELECT CONNECTION_ID()")
+        .scalar::<u64>()
+        .await?
+        .unwrap();
+    assert_ne!(next, id);
+    Ok(())
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn mysql_pings_a_reused_connection_only_after_a_second_idle() -> laravel::Result<()> {
     let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?);
     config.max_connections = 1;
     let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
@@ -1060,6 +1090,9 @@ async fn mysql_reuses_a_connection_between_queries_and_transactions_without_ping
         connection.query("SELECT CONNECTION_ID()").scalar::<u64>().await?,
         before_id
     );
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(pings().await?, after + 1);
 
     // Dropping an uncommitted root transaction closes that connection and opens a fresh one...
     drop(connection.begin().await?);

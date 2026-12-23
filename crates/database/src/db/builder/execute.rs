@@ -112,6 +112,9 @@ impl Execution {
         for value in sql.bindings {
             query = query.bind(value);
         }
+        if !sql.pending_vectors.is_empty() {
+            query = query.with_pending_vectors(sql.pending_vectors);
+        }
         if self.use_write_connection {
             query = query.use_write_connection();
         }

@@ -1,6 +1,42 @@
 # Laravel Rust Changelog
 
-## [Unreleased](https://github.com/laravel/rust-framework/compare/v0.4.0...0.x)
+## [Unreleased](https://github.com/laravel/rust-framework/compare/v0.5.0...0.x)
+
+## [v0.5.0](https://github.com/laravel/rust-framework/compare/v0.4.0...v0.5.0) - 2026-12-22
+
+### AI SDK
+
+Enable the `ai` feature to [build with AI models](docs/ai.md) from providers such as Laravel Cloud, Anthropic, OpenAI, and Gemini. You can define agents with tools and structured output, stream responses to the browser, generate images and audio, transcribe recordings, create embeddings, and classify content. [#909](https://github.com/laravel/rust-framework/pull/909)
+
+Vector queries such as `similar_to` also accept plain text when the feature is enabled, and Laravel [generates the embedding](docs/ai.md#querying-embeddings) for you.
+
+### Localization
+
+Laravel can now [show your application in other languages](docs/localization.md). Write translations in JSON files such as `lang/es.json`, and retrieve them with `lang::get!` and `lang::choice!`. You can also translate validation messages and Laravel's other text, and send mail and notifications in each recipient's language. Set the default and fallback languages with `APP_LOCALE` and `APP_FALLBACK_LOCALE`. [#309](https://github.com/laravel/rust-framework/pull/309)
+
+### Unique job dispatch results
+
+Awaiting `queue::dispatch`, `queue::bulk`, or `queue::chain` now returns `Option<JobId>`, `Vec<Option<JobId>>`, and `Option<ChainDispatched>`, yielding `None` when a unique job is skipped because another dispatch already holds its lock. The [upgrade guide](docs/upgrade.md#v0-5-0) shows what to change.
+
+### IPv6 rate limits
+
+Laravel now [limits guest requests](docs/rate-limiting.md) by IPv6 `/64` network and login attempts by login and network. IPv4 limits still apply per address. Use `request.ip_network()` for the same behavior in custom limits.
+
+### Lost database connections
+
+Before reusing a database connection, Laravel now pings it if it has been idle for more than one second instead of one minute. Laravel sends no pings while the pool is idle.
+
+Laravel now retries reads and writes once on a new connection if the database connection drops. Remove calls to `retry_on_lost_connection()`. Laravel skips the retry for cursors and queries inside transactions. If the database committed a write before the connection dropped, the retry can apply it twice.
+
+### Changed
+
+* `Auth::validate` now works on routes without a session, such as stateless `/api/*` login endpoints and routes authenticated by a `RequestGuard`, whenever the application registers a session guard for the user type.
+
+### Fixed
+
+* `update!` and `UpdateBuilder` now keep an explicit `updated_at` value even when it equals the value the model already holds, instead of replacing it with the current time.
+* Scoped futures and panic-catching wrappers now keep large futures off the stack in debug builds, preventing stack overflows on 2 MiB worker and test threads when running scheduled tasks, nested `Context::scope` calls, or synchronous queue jobs.
+* `#[derive(Section)]` fields combining `separator` with a string `default` now split the default on the separator instead of failing to compile.
 
 ## [v0.4.0](https://github.com/laravel/rust-framework/compare/v0.3.0...v0.4.0) - 2026-12-16
 

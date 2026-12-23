@@ -893,21 +893,34 @@ impl Deref for Fakes {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordOutcome {
+    NotFaked,
+    Recorded,
+    Suppressed,
+}
+
+impl RecordOutcome {
+    pub(super) fn is_faked(self) -> bool {
+        self != Self::NotFaked
+    }
+}
+
 impl Fakes {
-    pub(super) fn record(&self, payload: &Payload, connection: &str, queue: &str, delay: Duration) -> bool {
+    pub(super) fn record(&self, payload: &Payload, connection: &str, queue: &str, delay: Duration) -> RecordOutcome {
         let Some(recording) = self.active() else {
-            return false;
+            return RecordOutcome::NotFaked;
         };
         let now = crate::clock::system_timestamp();
         let mut state = recording.state();
         if !state.selects(&payload.job) {
-            return false;
+            return RecordOutcome::NotFaked;
         }
 
         if let Some(unique) = &payload.unique {
             let key = unique.key(&payload.job);
             if state.unique.get(&key).is_some_and(|until| now < *until) {
-                return true;
+                return RecordOutcome::Suppressed;
             }
             state
                 .unique
@@ -920,7 +933,7 @@ impl Fakes {
             queue: queue.to_owned(),
             delay,
         });
-        true
+        RecordOutcome::Recorded
     }
 
     pub(super) fn record_batch(&self, batch: &BatchSpec) -> bool {

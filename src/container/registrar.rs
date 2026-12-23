@@ -75,11 +75,14 @@ pub struct Registrar {
     pub(crate) social: crate::auth::social::Drivers,
     #[cfg(feature = "search")]
     pub(crate) search: crate::search::Drivers,
+    #[cfg(feature = "ai")]
+    pub(crate) ai: crate::ai::Drivers,
     pub(crate) routing: Routing,
     pub(crate) middleware: MiddlewareConfig,
     #[cfg(feature = "reverb")]
     pub(crate) reverb: crate::reverb::ReverbConfig,
     pub(crate) views: ViewConfig,
+    pub(crate) translations: Vec<crate::embed::Embedded>,
     pub(crate) logging: LogLayers,
     pub(crate) errors: Errors,
     pub(crate) head: HeadConfig,
@@ -103,6 +106,7 @@ impl Registrar {
     pub(crate) fn new(config: Arc<Config>) -> Self {
         Self {
             views: ViewConfig::new(&config),
+            translations: Vec::new(),
             services: Bindings::new(config),
             events: Dispatcher::default(),
             sessions: Drivers::default(),
@@ -114,6 +118,8 @@ impl Registrar {
             social: crate::auth::social::Drivers::default(),
             #[cfg(feature = "search")]
             search: crate::search::Drivers::default(),
+            #[cfg(feature = "ai")]
+            ai: crate::ai::Drivers::default(),
             routing: Routing::default(),
             middleware: MiddlewareConfig::default(),
             #[cfg(feature = "reverb")]
@@ -272,6 +278,12 @@ impl Registrar {
         &mut self.search
     }
 
+    /// Returns the AI provider drivers, to register a custom text generation provider.
+    #[cfg(feature = "ai")]
+    pub const fn ai(&mut self) -> &mut crate::ai::Drivers {
+        &mut self.ai
+    }
+
     /// Returns the workflow store drivers, to register a named store that keeps workflow runs. The
     /// driver's factory creates the store when a run first needs it.
     ///
@@ -399,6 +411,14 @@ impl Registrar {
     /// These register before the application's view callbacks.
     pub const fn views(&mut self) -> &mut ViewConfig {
         &mut self.views
+    }
+
+    /// Adds a package's translations: the JSON files, such as `es.json`, of a directory embedded
+    /// with [`embed!`](crate::embed!), as in `app.translations(laravel::embed!("lang"))`. The
+    /// application's own files in `lang` replace a package's translation of the same text.
+    pub fn translations(&mut self, translations: crate::embed::Embedded) -> &mut Self {
+        self.translations.push(translations);
+        self
     }
 
     /// Returns the log layers, to register `tracing` layers. These register before the

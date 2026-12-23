@@ -1064,6 +1064,130 @@ pub fn default_disk() -> Result<Disk> {
     manager().default_disk()
 }
 
+macro_rules! default_disk_operation {
+    ($( $(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),*) -> $output:ty; )*) => { $(
+        $(#[$meta])*
+        ///
+        /// # Errors
+        ///
+        /// Fails when the host serves no default disk, or when the [`Disk`] method of the same name
+        /// fails.
+        ///
+        /// # Panics
+        ///
+        /// Panics outside an application context.
+        #[track_caller]
+        pub fn $name($($arg: $ty),*) -> impl Future<Output = $output> {
+            let disk = default_disk();
+
+            crate::error::returned_here(async move { disk?.$name($($arg),*).await })
+        }
+    )* };
+}
+
+default_disk_operation! {
+    /// Writes `contents` to `path` on the default disk, replacing any file there. See [`Disk::put`].
+    fn put(path: &str, contents: impl Contents) -> Result<()>;
+    /// Reads a file of up to 8 MiB from the default disk. See [`Disk::get`].
+    fn get(path: &str) -> Result<Bytes>;
+    /// Reads a file of up to `limit` bytes from the default disk. See [`Disk::get_with_limit`].
+    fn get_with_limit(path: &str, limit: u64) -> Result<Bytes>;
+    /// Opens a file on the default disk, read in one chunk. See [`Disk::read_stream`].
+    fn read_stream(path: &str) -> Result<ReadFile>;
+    /// Whether a file exists on the default disk. See [`Disk::exists`].
+    fn exists(path: &str) -> Result<bool>;
+    /// Whether a file is missing from the default disk. See [`Disk::missing`].
+    fn missing(path: &str) -> Result<bool>;
+    /// Deletes a file from the default disk. See [`Disk::delete`].
+    fn delete(path: &str) -> Result<()>;
+    /// A file's size, MIME type, and modification time on the default disk. See [`Disk::metadata`].
+    fn metadata(path: &str) -> Result<Metadata>;
+    /// A file's size in bytes on the default disk. See [`Disk::size`].
+    fn size(path: &str) -> Result<u64>;
+    /// When a file on the default disk was last modified. See [`Disk::last_modified`].
+    fn last_modified(path: &str) -> Result<Option<SystemTime>>;
+    /// A file's MIME type on the default disk. See [`Disk::mime_type`].
+    fn mime_type(path: &str) -> Result<Option<String>>;
+    /// Copies a file to `destination` on the default disk. See [`Disk::copy`].
+    fn copy(path: &str, destination: &str) -> Result<()>;
+    /// Moves a file to `destination` on the default disk. See [`Disk::move_to`].
+    fn move_to(path: &str, destination: &str) -> Result<()>;
+    /// Does nothing but check the path, as [`Disk::make_directory`] does.
+    fn make_directory(path: &str) -> Result<()>;
+    /// Whether a directory exists on the default disk. See [`Disk::directory_exists`].
+    fn directory_exists(path: &str) -> Result<bool>;
+    /// Deletes a directory and everything in it from the default disk. See [`Disk::delete_directory`].
+    fn delete_directory(path: &str) -> Result<()>;
+}
+
+/// Writes a stream to `path` on the default disk. See [`Disk::write_stream`].
+///
+/// # Errors
+///
+/// Fails when the host serves no default disk, or when [`Disk::write_stream`] fails.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
+pub fn write_stream<S, E>(path: &str, stream: S) -> impl Future<Output = Result<()>> + Send
+where
+    S: Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
+    E: Into<crate::Error> + Send + 'static,
+{
+    let disk = default_disk();
+
+    crate::error::returned_here(async move { disk?.write_stream(path, stream).await })
+}
+
+macro_rules! default_disk_listing {
+    ($( $(#[$meta:meta])* fn $name:ident; )*) => { $(
+        $(#[$meta])*
+        ///
+        /// # Errors
+        ///
+        /// Fails when the host serves no default disk. The stream yields invalid-path and listing
+        /// errors as items.
+        ///
+        /// # Panics
+        ///
+        /// Panics outside an application context.
+        #[track_caller]
+        pub fn $name(path: &str) -> Result<EntryStream> {
+            Ok(default_disk()?.$name(path))
+        }
+    )* };
+}
+
+default_disk_listing! {
+    /// The files directly in a directory on the default disk. See [`Disk::files`].
+    fn files;
+    /// The files in a directory and its subdirectories on the default disk. See [`Disk::all_files`].
+    fn all_files;
+    /// The directories directly in a directory on the default disk. See [`Disk::directories`].
+    fn directories;
+    /// The directories in a directory and its subdirectories on the default disk. See
+    /// [`Disk::all_directories`].
+    fn all_directories;
+}
+
+/// Reads a JSON file of up to 8 MiB on the default disk as a `T`. See [`Disk::json`].
+///
+/// # Errors
+///
+/// Fails when the host serves no default disk, when the file can't be read, or when the file isn't
+/// JSON that matches `T`.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
+pub fn json<T: serde::de::DeserializeOwned>(path: &str) -> impl Future<Output = Result<T>> + Send {
+    let disk = default_disk();
+
+    crate::error::returned_here(async move { disk?.json(path).await })
+}
+
 /// Replaces `name` with an in-memory [`FakeDisk`] for tests.
 ///
 /// # Errors

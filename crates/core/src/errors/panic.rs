@@ -3,9 +3,9 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::{Arc, Once};
-
-use futures_util::FutureExt;
+use std::task::{self, Poll};
 
 use crate::error::{Error, Result, Trace};
 
@@ -78,14 +78,40 @@ pub fn catch_unwind_sync<R>(function: impl FnOnce() -> R) -> std::thread::Result
     quietly(|| std::panic::catch_unwind(AssertUnwindSafe(function)))
 }
 
+struct CatchUnwind<F>(F);
+
+impl<F: Future> Future for CatchUnwind<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `self.0` is structurally pinned and never moved out.
+        let future = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
+        quietly(|| std::panic::catch_unwind(AssertUnwindSafe(|| future.poll(cx))))
+            .map_or_else(|panic| Poll::Ready(Err(panic)), |poll| poll.map(Ok))
+    }
+}
+
+struct Catch<F>(CatchUnwind<F>);
+
+impl<T, F: Future<Output = Result<T>>> Future for Catch<F> {
+    type Output = Result<T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `self.0` is structurally pinned and never moved out.
+        let future = unsafe { self.map_unchecked_mut(|this| &mut this.0) };
+        future
+            .poll(cx)
+            .map(|result| result.unwrap_or_else(|panic| Err(into_error(&*panic))))
+    }
+}
+
 /// Runs `future`, catching a panic without printing it, for a caller that reports the panic.
 ///
 /// The future may move between threads, so each poll goes quiet on the thread that polls it.
-pub async fn catch_unwind<F: Future>(future: F) -> std::thread::Result<F::Output> {
+pub fn catch_unwind<F: Future>(future: F) -> impl Future<Output = std::thread::Result<F::Output>> {
     capture_locations();
 
-    let mut caught = std::pin::pin!(AssertUnwindSafe(future).catch_unwind());
-    std::future::poll_fn(|cx| quietly(|| caught.as_mut().poll(cx))).await
+    CatchUnwind(future)
 }
 
 /// Runs `fallible`, which reports a failure by panicking, and returns the panic's message.
@@ -103,10 +129,10 @@ pub(crate) fn message(panic: &(dyn Any + Send)) -> Option<&str> {
 }
 
 /// Runs `future`, turning a panic into an error that points to where it panicked.
-pub async fn catch<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
-    catch_unwind(future)
-        .await
-        .unwrap_or_else(|panic| Err(into_error(&*panic)))
+pub fn catch<T>(future: impl Future<Output = Result<T>>) -> impl Future<Output = Result<T>> {
+    capture_locations();
+
+    Catch(CatchUnwind(future))
 }
 
 pub fn into_error(panic: &(dyn Any + Send)) -> Error {

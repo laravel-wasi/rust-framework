@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use futures_util::future::BoxFuture;
-use serde_json::{Map, Value};
 
 #[doc(hidden)]
 pub use self::body::{CutOff, InContext};
@@ -51,6 +50,8 @@ pub struct Context {
     state: Arc<State>,
     finish: Option<Arc<Finish>>,
     building: Option<BuildScope>,
+    /// The language of the email or notification being built, which wins over the shared values.
+    locale: Option<Arc<Mutex<String>>>,
     #[cfg(feature = "database")]
     transaction: Option<crate::db::callbacks::Scope>,
     #[cfg(feature = "database")]
@@ -477,6 +478,14 @@ impl Context {
         }
     }
 
+    /// The values that every clone of this context shares.
+    fn shared_values(&self) -> Arc<Values> {
+        match self.state.cold.get() {
+            Some(cold) => Arc::clone(&cold.values.lock().unwrap_or_else(PoisonError::into_inner)),
+            None => Arc::clone(&EMPTY_VALUES),
+        }
+    }
+
     fn finish_slot(&self) -> &Finish {
         self.finish.as_deref().unwrap_or(&self.state.finish)
     }
@@ -543,6 +552,7 @@ impl Context {
     /// # }
     /// ```
     pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        let future = Box::pin(future);
         #[cfg(feature = "database")]
         return crate::db::defaults::scope(
             self.database_defaults.clone(),
@@ -604,6 +614,19 @@ pub trait Internals: Sized {
 
     /// Closes the finish queue and drops any unrun callbacks, such as on shutdown cut-off.
     fn close_finish(&self);
+
+    /// This context in the language `locale`, for work such as building one user's email. It shares
+    /// everything else with the original, whose language doesn't change. Without a `locale`, it
+    /// keeps this context's language.
+    #[must_use]
+    fn with_locale(self, locale: Option<String>) -> Self;
+
+    /// The language chosen with [`with_locale`](Self::with_locale) or `lang::set_locale`, if any.
+    fn locale(&self) -> Option<String>;
+
+    /// Changes the language, but only for the work that [`with_locale`](Self::with_locale) covers
+    /// when it's called inside some.
+    fn set_locale(&self, locale: String);
 
     /// A new context for the same application, in this context's database transaction, so a job
     /// run now with `dispatch_sync` sees its caller's rows.
@@ -669,6 +692,9 @@ pub trait Internals: Sized {
     /// Panics when the application wasn't built with a `T`, which is a bug in the framework.
     fn part<T: Send + Sync + 'static>(&self) -> &T;
 
+    /// Look up an optional framework part `T` (such as one registered by an optional Cargo feature).
+    fn try_part<T: Send + Sync + 'static>(&self) -> Option<&T>;
+
     /// Reports `error` to the application's reporter, and records it for the request's test response.
     fn report(&self, error: crate::Error);
 
@@ -706,11 +732,12 @@ pub trait Internals: Sized {
     /// values here, for example.
     fn local<T: Default + Send + Sync + 'static>(&self) -> Arc<T>;
 
-    /// The values the context carries, which `laravel::context::add` and its siblings change.
+    /// The values the context carries, which `laravel::context::add` and its siblings change, and
+    /// the language that [`locale`](Self::locale) returns.
     fn values(&self) -> Arc<Values>;
 
     /// Replaces the values the context carries, as a queued job does with the values of its dispatcher.
-    fn restore_values(&self, logged: Map<String, Value>, hidden: Map<String, Value>);
+    fn restore_values(&self, values: Arc<Values>);
 
     /// The context's read and write routing for the database connection `id`.
     #[cfg(feature = "database")]
@@ -728,6 +755,7 @@ impl Internals for Context {
             }),
             finish: None,
             building: None,
+            locale: None,
             #[cfg(feature = "database")]
             transaction: None,
             #[cfg(feature = "database")]
@@ -745,6 +773,7 @@ impl Internals for Context {
             }),
             finish: None,
             building: None,
+            locale: None,
             #[cfg(feature = "database")]
             transaction: None,
             #[cfg(feature = "database")]
@@ -774,6 +803,27 @@ impl Internals for Context {
 
     fn close_finish(&self) {
         self.finish_slot().close();
+    }
+
+    fn with_locale(mut self, locale: Option<String>) -> Self {
+        if let Some(locale) = locale {
+            self.locale = Some(Arc::new(Mutex::new(locale)));
+        }
+        self
+    }
+
+    fn locale(&self) -> Option<String> {
+        match &self.locale {
+            Some(locale) => Some(locale.lock().unwrap_or_else(PoisonError::into_inner).clone()),
+            None => self.shared_values().locale.clone(),
+        }
+    }
+
+    fn set_locale(&self, locale: String) {
+        match &self.locale {
+            Some(scoped) => *scoped.lock().unwrap_or_else(PoisonError::into_inner) = locale,
+            None => self.change_values(|values| values.locale = Some(locale)),
+        }
     }
 
     fn fresh(&self) -> Self {
@@ -841,6 +891,10 @@ impl Internals for Context {
         self.state.app.part()
     }
 
+    fn try_part<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.state.app.try_part()
+    }
+
     fn report(&self, error: crate::Error) {
         let reported = self.state.app.reporter.report(&error);
 
@@ -899,14 +953,16 @@ impl Internals for Context {
     }
 
     fn values(&self) -> Arc<Values> {
-        match self.state.cold.get() {
-            Some(cold) => Arc::clone(&cold.values.lock().unwrap_or_else(PoisonError::into_inner)),
-            None => Arc::clone(&EMPTY_VALUES),
+        let mut values = self.shared_values();
+        if self.locale.is_some() {
+            Arc::make_mut(&mut values).locale = self.locale();
         }
+
+        values
     }
 
-    fn restore_values(&self, logged: Map<String, Value>, hidden: Map<String, Value>) {
-        self.change_values(|values| *values = Values { logged, hidden });
+    fn restore_values(&self, values: Arc<Values>) {
+        *self.state.cold().values.lock().unwrap_or_else(PoisonError::into_inner) = values;
     }
 
     #[cfg(feature = "database")]
@@ -918,6 +974,10 @@ impl Internals for Context {
 impl App {
     pub fn part<T: Send + Sync + 'static>(&self) -> &T {
         self.parts.get().unwrap_or_else(|| Self::missing::<T>())
+    }
+
+    pub fn try_part<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.parts.get()
     }
 
     #[cold]

@@ -600,6 +600,7 @@ async fn configured_proxies_report_the_client() {
         .with_routing(|routing, _| {
             routing.api(|route: &mut Router| {
                 route.get("/ip", |request: Request| async move { request.ip().to_string() });
+                route.get("/network", |request: Request| async move { request.ip_network() });
             });
         })
         .with_middleware(|middleware, _| {
@@ -616,6 +617,11 @@ async fn configured_proxies_report_the_client() {
         .header("x-forwarded-for", "203.0.113.7")
         .await
         .assert_see("127.0.0.1");
+    app.get("/api/network")
+        .with_ip([10, 0, 0, 1])
+        .header("x-forwarded-for", "2001:db8:1:2:abcd::9")
+        .await
+        .assert_see("2001:db8:1:2::/64");
 }
 
 #[tokio::test]

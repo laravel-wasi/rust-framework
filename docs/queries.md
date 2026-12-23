@@ -524,22 +524,22 @@ A query that uses another database's method fails when it runs. PostgreSQL stems
 <a name="vector-similarity"></a>
 ### Vector similarity
 
-Vector search finds rows by meaning rather than exact word matches. Store a vector embedding for each row (for example, an embedding returned by an AI model) and query for the rows closest to a target embedding. Vector queries run on PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector) extension and on MariaDB 11.7 or later.
+Vector search finds rows by meaning rather than exact word matches. Store a vector embedding for each row and query for the rows closest to a target embedding. Vector queries run on PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector) extension and on MariaDB 11.7 or later.
 
-To store an embedding, wrap it in `db::vector`:
+With the [AI SDK](ai.md#querying-embeddings) (`ai` feature) enabled, you can pass a plain string directly to `db::vector` when inserting rows, and Laravel generates the embedding automatically before running the query:
 
 ```rust
 use laravel::db::{self, values};
 
-// The embedding your AI provider returns for the document's text...
-let embedding: Vec<f32> = vec![0.12, -0.53, 0.88];
-
 db::table("documents")
-    .insert(values! { title: "Napa Valley wineries", embedding: db::vector(&embedding) })
+    .insert(values! {
+        title: "Napa Valley Guide",
+        embedding: db::vector("Napa Valley has great wine."),
+    })
     .await?;
 ```
 
-`similar_to(column, embedding, min_similarity)` filters to rows whose similarity to the embedding is at least `min_similarity`, ordering the closest matches first. Cosine similarity ranges from -1 to 1. Vectors pointing in the same direction score 1, perpendicular vectors score 0, and vectors pointing in opposite directions score -1:
+`similar_to(column, embedding, min_similarity)` filters to rows whose similarity to the target is at least `min_similarity`, ordering the closest matches first. Cosine similarity ranges from -1 to 1, where vectors pointing in the same direction score 1, perpendicular vectors score 0, and opposite vectors score -1. Passing a plain string generates and caches the search embedding automatically:
 
 ```rust
 #[derive(db::FromRow)]
@@ -549,13 +549,25 @@ pub struct Document {
 }
 
 let documents: Vec<Document> = db::table("documents")
+    .similar_to("embedding", "best wineries in Napa Valley", 0.4)
+    .limit(10)
+    .get()
+    .await?;
+```
+
+If you already have an embedding vector (such as an `ai::Embedding`, `Vec<f32>`, `&[f32]`, or a `db::Vector` read back from another row), pass it directly to `db::vector` or `similar_to` instead:
+
+```rust
+let embedding: Vec<f32> = vec![0.12, -0.53, 0.88];
+
+let documents: Vec<Document> = db::table("documents")
     .similar_to("embedding", &embedding, 0.4)
     .limit(10)
     .get()
     .await?;
 ```
 
-The embedding you search with must have as many dimensions as the column. For more control, `col("embedding").cosine_distance(&embedding)` is an expression you may select, filter, and order by. To read a stored vector back, decode it into `db::Vector`, which you may pass to `similar_to` as it is.
+The embedding you search with must have as many dimensions as the column. For more control, `col("embedding").cosine_distance(...)` accepts either a string or a vector and returns an expression you may select, filter, and order by. To learn more about generating, caching, and querying embeddings, check out the [AI SDK guide](ai.md#querying-embeddings).
 
 <a name="ordering-grouping-limit-and-offset"></a>
 ## Ordering, grouping, limit, and offset

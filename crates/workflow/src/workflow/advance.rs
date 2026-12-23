@@ -12,7 +12,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tracing::Instrument;
 
 use super::ErasedStore;
@@ -21,7 +21,7 @@ use super::registration::__Registration;
 use super::run::{Ending, Run};
 use super::store::{Claim, Lease, Outcome, RunRecord};
 use super::{Manager, RunId, Status};
-use crate::context::{Context, Internals};
+use crate::context::{Context, Internals, Values};
 use crate::errors::panic;
 use crate::event::emit;
 use crate::queue::{Attempt, Job, JobOptions, QueueManager, QueueManagerInternals as _};
@@ -85,8 +85,8 @@ async fn advance_run(
 
     // Every advance runs with the context values the run was started with...
     let advancing = context.fresh();
-    let (logged, hidden) = decode_context(&record.context);
-    advancing.restore_values(logged, hidden);
+    let values: Values = serde_json::from_str(&record.context).unwrap_or_default();
+    advancing.restore_values(Arc::new(values));
 
     let span = tracing::info_span!(
         target: crate::foundation::telemetry::WORKFLOW_TARGET,
@@ -429,22 +429,7 @@ pub(super) fn now() -> Timestamp {
 
 /// Encode the context values a run starts with, as its store keeps them.
 pub(super) fn encode_context(context: &Context) -> Result<String> {
-    let values = context.values();
-
-    Ok(serde_json::to_string(&serde_json::json!({
-        "logged": values.logged,
-        "hidden": values.hidden(),
-    }))?)
-}
-
-fn decode_context(context: &str) -> (Map<String, Value>, Map<String, Value>) {
-    let mut values: Map<String, Value> = serde_json::from_str(context).unwrap_or_default();
-    let mut take = |key: &str| match values.remove(key) {
-        Some(Value::Object(map)) => map,
-        _ => Map::new(),
-    };
-
-    (take("logged"), take("hidden"))
+    Ok(serde_json::to_string(&*context.values())?)
 }
 
 /// The queued job that advances a run once.

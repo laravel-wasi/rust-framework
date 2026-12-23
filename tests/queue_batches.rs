@@ -383,7 +383,7 @@ async fn a_chain_can_start_with_a_batch_and_waits_for_it_to_finish() {
         })
         .await
         .unwrap();
-    let queue::ChainDispatched::Batch(id) = start else {
+    let Some(queue::ChainDispatched::Batch(id)) = start else {
         panic!("the chain should return its first batch's ID");
     };
 
@@ -810,7 +810,7 @@ async fn a_leading_batch_and_its_continuation_wait_for_commit_and_are_discarded_
                 let start = queue::chain(queue::batch([item("faked")]))
                     .then(item("not run"))
                     .await?;
-                assert!(matches!(start, queue::ChainDispatched::Batch(_)));
+                assert!(matches!(start, Some(queue::ChainDispatched::Batch(_))));
                 fake.assert_nothing_batched();
                 Ok(())
             })

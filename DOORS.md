@@ -8,7 +8,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 
 | | |
 |---|---|
-| Upstream release this branch sits on | `v0.4.0` (`4271251a`) |
+| Upstream release this branch sits on | `v0.5.0` (`f4b10622`) |
 | Upstream branch | `0.x` |
 
 ## Rules
@@ -26,7 +26,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 |---|---|
 | `Cargo.toml`, `crates/core/Cargo.toml` | `runtime-*` and `database-wasi` features, target-specific Tokio features, the `crates/rt` member |
 | `crates/core/src/lib.rs` | Declares `rt` |
-| `crates/core/src/{task.rs,task/ticks.rs,hash/mod.rs,container/lazy.rs,clock.rs,str/random.rs,config/broadcasting.rs}` | Spawn, sleep, timeout and clock calls go through `crate::rt` |
+| `crates/core/src/{task.rs,task/ticks.rs,hash/mod.rs,container/lazy.rs,clock.rs,str/random.rs}` | Spawn, sleep, timeout and clock calls go through `crate::rt` |
 | `crates/core/src/tls.rs`, `crates/core/Cargo.toml` | Native uses `aws-lc-rs` + `prefer-post-quantum`, WASI uses `ring` (because `aws-lc-sys` traps with OOB memory access during classical ECDHE in `wasm32-wasip2` release builds), and Workers links no `rustls`; `getrandom` reads from JavaScript on Workers; the facade is a native-only dev-dependency |
 | `crates/core/src/foundation/cloud.rs` | `let _ = self` instead of `drop(self)` where the stream has no destructor |
 | `crates/core/src/{config/env.rs,embed.rs,context/once.rs,errors/panic.rs}` | Six tests ignored on WebAssembly: they need a temporary directory or an unwinding panic |
@@ -60,6 +60,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/client/src/http/client/{sending.rs,stream.rs}` | The HTTP client's clock, timeout and wait between attempts come from `laravel_core::rt` too |
 | `crates/core/Cargo.toml` | Jiff's `js` feature on Workers: without it, a log line's timestamp panics |
 | `crates/core/src/config/{env.rs,dotenv.rs}` | On Workers the default environment starts empty and has no `.env`: `std::env::vars_os` panics there, and the entry adds the Worker's bindings |
+| `crates/core/src/lang/mod.rs` | On Workers, which has no filesystem, there is no `lang` directory to read: the boot goes on with the translations compiled in with `embed!`, where reading it as unsupported would fail every request |
 | `crates/http/src/view/{config.rs,finder.rs}` | `ViewConfig::embed` finds the application's own views in files compiled in with `embed!`, as a package's already are, and `ViewConfig::vite_manifest` takes Vite's manifest from compiled-in bytes: a component or a Worker has no `resources` or `public` to read |
 | `Cargo.toml`, `crates/{http,events}/Cargo.toml`, `crates/http/src/inertia/mod.rs` | Inertia's `ssr` feature, which links `reqwest`, is off on Workers: pages render in the browser there. `laravel-vite-rust` is the copy in `vendor/vite` |
 | `crates/http/src/http/upload.rs` | On WebAssembly an upload is kept in memory, under the upload limit, not written to a temporary file: WASI has a temporary directory only when the host preopens one, and Workers has no filesystem. `UploadedFile::path` names no file there |
@@ -79,6 +80,8 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/schedule/Cargo.toml`, `crates/schedule/src/schedule/{mod,commands,task}.rs`, `src/schedule.rs` | Wasm scheduler tick, overlap locks, and `/__laravel/schedule/run` bridge |
 | `crates/core/src/config/mail.rs`, `crates/notifications/Cargo.toml`, `crates/notifications/src/{mail.rs,mail/{email,transport}.rs}` | SES HTTP (SigV4) mail transport and Resend/log/fake mail support on Wasm |
 | `crates/client/src/http/client/{body,error,pending}.rs` | Workers `fetch` transport and WASI file uploads |
+| `crates/ai/src/ai/{classification,embeddings,loop_runner,message}.rs` | The AI SDK's clocks, timeouts, stream task and file attachments go through `laravel_core::rt` |
+| `Cargo.toml`, `crates/ai/Cargo.toml` | `database-wasi` reaches the AI SDK, which stores conversations in the database |
 | `crates/events/Cargo.toml`, `crates/feature/Cargo.toml`, `crates/workflow/Cargo.toml`, `crates/workflow/src/workflow/{advance,run,store/memory}.rs` | `laravel_rt` timers/clocks in `workflow` and `database-wasi` feature forwarding across events/workflow/feature |
 
 ## New files
@@ -87,7 +90,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 |---|---|
 | `crates/rt` | `laravel_rt`, the runtime shim core links on Workers: spawn, timers and clocks over JavaScript there, Tokio elsewhere |
 | `crates/core/src/rt.rs` | The one place core picks its runtime: Tokio natively and on WASI, `laravel_rt` on Workers |
-| `crates/http/src/storage/wasm.rs` | `storage` on WebAssembly: the same names, with each disk the laravel-wasi host's disk of that name over `laravel-wasi:blob/store` under the `host-blob` feature on WASI. Without it, and on Workers, opening a disk fails as unsupported |
+| `crates/http/src/storage/wasm.rs` | `storage` on WebAssembly: the same names, `storage::put` and the other functions on the default disk included, with each disk the laravel-wasi host's disk of that name over `laravel-wasi:blob/store` under the `host-blob` feature on WASI. Without it, and on Workers, opening a disk fails as unsupported |
 | `crates/http/src/storage/keys.rs` | A WebAssembly disk's paths normalized to keys, and its listings grouped from keys |
 | `crates/http/wit/blob/store.wit` | A copy of the laravel-wasi host's `laravel-wasi:blob/store@0.1.0`, which `host-blob` binds |
 | `crates/rt/src/fs.rs` | `tokio::fs` for WebAssembly, straight on `std::fs`: Tokio's needs a thread pool. It works on WASI and fails as unsupported on Workers |

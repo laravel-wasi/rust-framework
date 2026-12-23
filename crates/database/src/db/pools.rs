@@ -20,7 +20,7 @@ use super::driver::{DatabaseError, DriverConn, DriverOptions};
 use super::routing::RoutingState;
 
 /// How long a pooled connection may sit idle before it's pinged on checkout.
-const PING_IDLE_AFTER: Duration = Duration::from_mins(1);
+const PING_IDLE_AFTER: Duration = Duration::from_secs(1);
 
 /// Maximum time an idle-connection ping waits before the connection is discarded.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);

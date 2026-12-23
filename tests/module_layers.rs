@@ -52,6 +52,7 @@ const LAYERS: &[(&str, &[&[&str]])] = &[
                 "lottery",
                 "time",
             ],
+            &["lang"],
             &["task"],
             &["event"],
         ],
@@ -91,6 +92,7 @@ const LAYERS: &[(&str, &[&[&str]])] = &[
     ("notifications", &[&["mail"], &["sms"], &["slack"], &["notification"]]),
     ("schedule", &[&["process"], &["schedule"]]),
     ("search", &[&["search"]]),
+    ("ai", &[&["ai"]]),
     ("workflow", &[&["workflow"]]),
 ];
 

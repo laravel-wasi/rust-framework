@@ -328,6 +328,19 @@ async fn api_routes_without_authentication_count_guests_by_ip_address() {
 }
 
 #[tokio::test]
+async fn guests_share_a_limit_within_an_ipv6_network() {
+    let app = app();
+    let get = |ip: &str| app.get("/custom").with_ip(ip.parse::<std::net::IpAddr>().unwrap());
+
+    get("2001:db8:1:2::1").await.assert_ok();
+    get("2001:db8:1:2:8000::2").await.assert_status(429);
+    get("2001:db8:1:3::1").await.assert_ok();
+    get("::ffff:192.0.2.1").await.assert_ok();
+    get("192.0.2.1").await.assert_status(429);
+    get("::ffff:192.0.2.2").await.assert_ok();
+}
+
+#[tokio::test]
 async fn api_routes_count_the_user_a_request_guard_authenticates() {
     let app = app();
 

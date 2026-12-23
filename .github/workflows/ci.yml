@@ -75,7 +75,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:18-alpine
+        image: pgvector/pgvector:pg18
         env:
           POSTGRES_PASSWORD: password
           POSTGRES_DB: laravel
@@ -140,6 +140,9 @@ jobs:
 
       - name: Test attribute suite
         run: cargo test --all-features --test testing_attribute
+
+      - name: Test AI suite
+        run: cargo test --all-features --test ai
 
   test-database:
     name: Tests (Database)

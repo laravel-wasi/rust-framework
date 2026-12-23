@@ -511,6 +511,7 @@ async fn the_discard_engine_never_calls_the_embedder() -> laravel::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "ai"))]
 #[tokio::test]
 async fn embedding_needs_an_embedder() -> laravel::Result<()> {
     let (app, _batches) = app(sqlite(), false);
@@ -529,9 +530,43 @@ async fn embedding_needs_an_embedder() -> laravel::Result<()> {
 
         assert_eq!(
             search::sync(&note).await.unwrap_err().to_string(),
-            "a sync of `Memo` needs embeddings, and the application has no embedder; register one with \
-             `app.search().embed_with(..)` that calls your embedding provider"
+            "a sync of `Memo` needs embeddings, and the application has no embedder; enable the `ai` feature on \
+             `laravel-rust` or register one with `app.search().embed_with(..)`"
         );
+
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(feature = "ai")]
+#[tokio::test]
+async fn embedding_falls_back_to_ai_sdk_with_model_dimensions() -> laravel::Result<()> {
+    let (app, _batches) = app(sqlite(), false);
+    app.scope(async || {
+        create_tables().await?;
+        let fake = laravel::ai::fake_embeddings();
+        let note = search::without_syncing(async || {
+            create!(Memo {
+                title: "Pasta",
+                body: "Carbonara",
+                category: "dinner",
+                views: 0,
+            })
+            .await
+        })
+        .await?;
+
+        let err = search::sync(&note).await.unwrap_err();
+        assert!(
+            err.to_string().contains("vectors run only on PostgreSQL"),
+            "unexpected error: {err}"
+        );
+
+        fake.assert_generated(|req| {
+            req.contains("Pasta") && req.dimensions == Some(4) && req.purpose == laravel::ai::EmbeddingPurpose::Document
+        });
+        fake.assert_generated_times(1);
 
         Ok(())
     })
