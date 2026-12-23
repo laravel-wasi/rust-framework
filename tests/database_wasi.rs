@@ -546,6 +546,69 @@ async fn wasi_batch_only_schema_create_and_drop() -> laravel::Result<()> {
     .await
 }
 
+/// A batch-only transport, such as D1's, holds no connection that idling could lose, so the first
+/// query after a pause must not pay for a ping.
+#[tokio::test]
+async fn wasi_idle_connection_is_pinged_only_when_it_holds_a_session() -> laravel::Result<()> {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use sqlx_wasi::{SqlError, SqlQueryResult, SqlValue};
+
+    #[derive(Debug)]
+    struct Recorder {
+        inner: MemorySqlTransport,
+        executed: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SqlTransport for Recorder {
+        fn supports_interactive_transactions(&self) -> bool {
+            self.inner.supports_interactive_transactions()
+        }
+
+        async fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<SqlQueryResult, SqlError> {
+            self.executed.lock().unwrap().push(sql.to_owned());
+            self.inner.execute(sql, params).await
+        }
+    }
+
+    for (inner, pings) in [(MemorySqlTransport::batch_only(), 0), (MemorySqlTransport::new(), 1)] {
+        let recorder = Arc::new(Recorder {
+            inner,
+            executed: Mutex::default(),
+        });
+        let transport: Arc<dyn SqlTransport> = Arc::clone(&recorder) as _;
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .with_config(move |config, _| {
+                config.database.default = "idle".into();
+                config.database.connections.insert(
+                    "idle".into(),
+                    ConnectionConfig::wasi_transport("idle", Arc::clone(&transport)),
+                );
+            })
+            .create();
+
+        app.scope(async || {
+            db::query!("CREATE TABLE visits (id INTEGER PRIMARY KEY)")
+                .statement()
+                .await?;
+            recorder.executed.lock().unwrap().clear();
+
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            assert_eq!(db::table("visits").count().await?, 0);
+
+            let executed = recorder.executed.lock().unwrap().clone();
+            assert_eq!(executed.len(), 1 + pings, "{executed:?}");
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
 #[cfg(feature = "database-sqlite")]
 #[tokio::test]
 async fn wasi_batch_only_rejects_dropping_referenced_parent_table_under_enforced_sqlite() -> laravel::Result<()> {

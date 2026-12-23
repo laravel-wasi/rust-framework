@@ -110,7 +110,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/console/src/console/plain.rs` | The table styling calls for WebAssembly, where there is no terminal to style for |
 | `src/foundation/bridge.rs` | The console bridge: `POST /__laravel/console` runs a command in the guest for a signed request, as laravel-wasi's `docs/contracts.md` specifies |
 | `crates/core/tests/` | The discovery suite, run natively, under Wasmtime, Spin and workerd |
-| `crates/database/src/db/driver/wasi.rs` | `database-wasi` internal driver adapter (`WasiConn`, `WasiRow`) executing queries, batch-only transactions, and SQLite temporal decoding over `sqlx_wasi::SqlTransport` |
+| `crates/database/src/db/driver/wasi.rs` | `database-wasi` internal driver adapter (`WasiConn`, `WasiRow`) executing queries, batch-only transactions, and SQLite temporal decoding over `sqlx_wasi::SqlTransport`. An idle connection is pinged only when its transport holds a session, which D1's doesn't |
 | `crates/sqlx-wasi` | `sqlx-wasi`, the Wasm SQL transport, options, and in-memory SQLite engine bridging `database-wasi` to WASI SQLite and Cloudflare D1 |
 | `crates/cache/src/cache/kv.rs` | `KvStore` cache backend for WASI key-value and Cloudflare KV |
 | `crates/notifications/src/mail/ses_http.rs` | SigV4-signed AWS SES HTTP mail transport for WASI and Workers |

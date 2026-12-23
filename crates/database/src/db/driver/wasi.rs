@@ -62,8 +62,12 @@ impl WasiConn {
         self.transport.supports_interactive_transactions()
     }
 
+    /// A batch-only transport holds no session that idling could have lost, so a ping would cost a
+    /// round trip, such as one to D1, and prove nothing about the next query.
     pub(crate) async fn ping(&mut self) -> Result<(), DatabaseError> {
-        self.transport.execute("SELECT 1", &[]).await.map_err(map_sql_error)?;
+        if self.transport.supports_interactive_transactions() {
+            self.transport.execute("SELECT 1", &[]).await.map_err(map_sql_error)?;
+        }
         Ok(())
     }
 
