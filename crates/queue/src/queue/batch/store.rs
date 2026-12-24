@@ -335,7 +335,12 @@ impl Store {
                 return Ok(deleted);
             }
 
-            let pruned = self
+            #[cfg(feature = "database-wasi")]
+            if !interactive {
+                deleted += self.delete_at_once(&ids).await?;
+                continue;
+            }
+            deleted += self
                 .connection
                 .transaction(async |_| {
                     self.connection
@@ -346,9 +351,6 @@ impl Store {
                     self.batches().filter(col("id").is_in(&ids)).delete().await
                 })
                 .await?;
-            // A batch-only transaction reports 0 affected rows until commit, so this counts the batches it was
-            // given, and two prunes at the same time can count one batch twice...
-            deleted += if interactive { pruned } else { ids.len() as u64 };
         }
     }
 

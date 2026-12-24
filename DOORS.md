@@ -111,7 +111,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `src/foundation/bridge.rs` | The console bridge: `POST /__laravel/console` runs a command in the guest for a signed request, as laravel-wasi's `docs/contracts.md` specifies |
 | `crates/core/tests/` | The discovery suite, run natively, under Wasmtime, Spin and workerd |
 | `crates/database/src/db/driver/wasi.rs` | `database-wasi` internal driver adapter (`WasiConn`, `WasiRow`) executing queries, batch-only transactions, and SQLite temporal decoding over `sqlx_wasi::SqlTransport`. An idle connection is pinged only when its transport holds a session, which D1's doesn't |
-| `crates/queue/src/queue/batch/store/at_once.rs` | How a batch records an ended job on Cloudflare D1, which can't hold a transaction open: as statements that all take effect or none do |
+| `crates/queue/src/queue/batch/store/at_once.rs` | How a batch records an ended job, and how batches are pruned, on Cloudflare D1, which can't hold a transaction open: as statements that all take effect or none do |
 | `crates/queue/src/queue/{redis,sqs}/unreserve.rs` | How a Redis or SQS job goes back to its queue without the attempt that a tick cut short. Their drivers are upstream's, so this can't live in laravel-wasi |
 | `crates/sqlx-wasi` | `sqlx-wasi`, the Wasm SQL transport, options, and in-memory SQLite engine bridging `database-wasi` to WASI SQLite and Cloudflare D1 |
 | `crates/cache/src/cache/kv.rs` | `KvStore` cache backend for WASI key-value and Cloudflare KV |

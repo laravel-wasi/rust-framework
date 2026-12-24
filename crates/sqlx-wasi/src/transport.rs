@@ -65,7 +65,18 @@ pub trait SqlTransport: Send + Sync + fmt::Debug {
     async fn execute(&self, statement: &str, params: &[SqlValue]) -> Result<SqlQueryResult, SqlError>;
 
     /// Execute a batch of statements atomically where supported.
+    ///
+    /// By default, the statements run one by one, and those before one that fails take effect. A
+    /// transport without [interactive transactions](Self::supports_interactive_transactions) relies on
+    /// this method for its transactions. So it has to override it, to run all of the statements or none.
     async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<SqlQueryResult>, SqlError> {
+        if !self.supports_interactive_transactions() {
+            return Err(SqlError::Unsupported(
+                "a transport without interactive transactions has to implement `batch`, so that all of its \
+                 statements take effect or none do"
+                    .into(),
+            ));
+        }
         let mut results = Vec::with_capacity(statements.len());
         for stmt in statements {
             results.push(self.execute(&stmt.sql, &stmt.params).await?);

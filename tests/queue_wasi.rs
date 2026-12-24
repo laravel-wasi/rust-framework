@@ -528,6 +528,8 @@ struct D1Transport {
     inner: MemorySqlTransport,
     /// How many of those writes still succeed before the one that fails.
     writes_left: Mutex<Option<usize>>,
+    /// What another worker does right before the next batch of statements.
+    meanwhile: Mutex<Option<&'static str>>,
 }
 
 impl D1Transport {
@@ -535,6 +537,7 @@ impl D1Transport {
         Self {
             inner: MemorySqlTransport::batch_only(),
             writes_left: Mutex::new(None),
+            meanwhile: Mutex::new(None),
         }
     }
 
@@ -574,6 +577,10 @@ impl SqlTransport for D1Transport {
     async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<SqlQueryResult>, SqlError> {
         for statement in statements {
             self.check(&statement.sql, statement.params.len())?;
+        }
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some(sql) = meanwhile {
+            self.inner.execute(sql, &[]).await?;
         }
         self.inner.batch(statements).await
     }
@@ -801,9 +808,52 @@ async fn wasi_batch_only_batch_skips_and_brings_back_more_jobs_than_a_statement_
     .await
 }
 
+#[derive(Queueable)]
+struct WasiChainingJob;
+
+#[job(name = "wasi.chaining")]
+impl WasiChainingJob {
+    async fn handle(self, attempt: &Attempt) {
+        let added: Vec<_> = (0..110)
+            .map(|label| WasiRecordJob {
+                label: label.to_string(),
+            })
+            .collect();
+        attempt.append_to_chain(added);
+    }
+}
+
+#[tokio::test]
+async fn wasi_batch_only_batch_counts_the_many_jobs_that_a_job_adds_only_once() -> laravel::Result<()> {
+    let (app, _log) = build_app("queue-wasi-batch-chaining", true);
+    app.scope(async || {
+        create_queue_tables().await?;
+        create_batch_tables().await?;
+        let id = queue::batch([WasiChainingJob]).await?;
+        let payloads = take_payloads().await?;
+
+        for delivery in 1..=2 {
+            assert_eq!(deliver(&payloads[0]).await?, JobOutcome::Succeeded);
+            assert_eq!(progress(id).await?, (111, 110, 0, false), "delivery {delivery}");
+            let members: i64 = db::default_connection()?
+                .table("job_batch_jobs")
+                .count()
+                .await?
+                .try_into()?;
+            assert_eq!(members, 111, "delivery {delivery}");
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn wasi_batch_only_prunes_many_batches_and_counts_them() -> laravel::Result<()> {
-    let (app, _log) = build_app("queue-wasi-batch-prune", true);
+    let transport = Arc::new(D1Transport::new());
+    let (app, _log) = build_app_on(
+        "queue-wasi-batch-prune",
+        Arc::clone(&transport) as Arc<dyn SqlTransport>,
+    );
     app.freeze_time();
     app.scope(async || {
         create_queue_tables().await?;
@@ -817,10 +867,13 @@ async fn wasi_batch_only_prunes_many_batches_and_counts_them() -> laravel::Resul
     .await?;
     app.travel(Duration::from_hours(25));
 
+    // Another prune gets to one of them first, which then isn't this one's to count.
+    *transport.meanwhile.lock().unwrap() =
+        Some("DELETE FROM job_batches WHERE id IN (SELECT id FROM job_batches ORDER BY id LIMIT 1)");
     app.command("queue:prune-batches")
         .await
         .assert_successful()
-        .assert_error_output_contains("101 finished batches deleted.");
+        .assert_error_output_contains("100 finished batches deleted.");
 
     app.scope(async || {
         let left: i64 = db::default_connection()?

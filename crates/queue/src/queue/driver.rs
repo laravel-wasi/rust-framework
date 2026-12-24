@@ -225,11 +225,13 @@ pub trait ReservedJob: Send + Sync + 'static {
     /// Fails when the backend can't be reached.
     fn release(&self, delay: Duration) -> impl Future<Output = Result<Reservation>> + Send;
 
-    /// Return the job to its queue right away, without counting the attempt that this reservation began.
+    /// Return the job to its queue right away, without counting the attempt that this reservation began
+    /// where the backend can take it back.
     ///
     /// A [tick](super::work_tick) returns a job this way when it has no time left for it. By default,
     /// this method [releases](Self::release) the job, so a driver that counts an attempt with each
-    /// reservation should override it to take that attempt back.
+    /// reservation should override it to take that attempt back. Not every backend can: on an SQS FIFO
+    /// queue, or a `cloud` connection, the attempt counts.
     ///
     /// # Errors
     ///

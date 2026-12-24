@@ -18,17 +18,29 @@ enum SqlToken {
     Comma,
     /// `?`, or `?5` with its number.
     Parameter(Option<usize>),
+    /// `:id`, `@id`, or `$id`.
+    NamedParameter(String),
 }
 
-/// How many `?` and `?5` parameters a statement takes, numbered as SQLite does: `?5` is the fifth, and
-/// a `?` comes after the highest one before it. Named parameters, such as `:id`, aren't counted.
+/// How many parameters a statement takes, numbered as SQLite does: `?5` is the fifth, and a `?` or a new
+/// name, such as `:id`, comes after the highest one before it.
 #[must_use]
 pub fn parameter_count(sql: &str) -> usize {
-    collect_sql_tokens(sql).iter().fold(0, |highest, token| match token {
-        SqlToken::Parameter(None) => highest + 1,
-        SqlToken::Parameter(Some(number)) => highest.max(*number),
-        _ => highest,
-    })
+    let mut highest = 0;
+    let mut names = Vec::new();
+    for token in collect_sql_tokens(sql) {
+        match token {
+            SqlToken::Parameter(None) => highest += 1,
+            SqlToken::Parameter(Some(number)) => highest = highest.max(number),
+            SqlToken::NamedParameter(name) if !names.contains(&name) => {
+                names.push(name);
+                highest += 1;
+            }
+            _ => {}
+        }
+    }
+
+    highest
 }
 
 /// Classify a SQL statement for batch-only transaction handling.
@@ -212,9 +224,19 @@ fn collect_sql_tokens(sql: &str) -> Vec<SqlToken> {
             tokens.push(SqlToken::Parameter(sql[start..i].parse().ok()));
             continue;
         }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        let start = i;
+        if matches!(b, b':' | b'@' | b'$') {
+            i += 1;
+            while i < bytes.len() && is_name_byte(bytes[i]) {
+                i += 1;
+            }
+            if i > start + 1 {
+                tokens.push(SqlToken::NamedParameter(sql[start..i].to_owned()));
+            }
+            continue;
+        }
+        if is_name_byte(b) && !b.is_ascii_digit() {
+            while i < bytes.len() && is_name_byte(bytes[i]) {
                 i += 1;
             }
             tokens.push(SqlToken::Word(sql[start..i].to_ascii_uppercase()));
@@ -223,6 +245,11 @@ fn collect_sql_tokens(sql: &str) -> Vec<SqlToken> {
         i += 1;
     }
     tokens
+}
+
+/// Whether SQLite takes the byte in a name, where it doesn't come first.
+const fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
 }
 
 /// Split semicolon-separated SQL statements while respecting quotes, comments, and
@@ -405,7 +432,10 @@ mod tests {
             ("SELECT ?, ? WHERE a = ?", 3),
             ("SELECT ?2, ?1, ?2", 2),
             ("SELECT ?3, ?", 4),
-            ("SELECT '?', \"a?\", `b?`, [c?], ? -- ?\n, ? /* ? */", 2),
+            ("SELECT :id, @id, $id, :id, ?", 4),
+            ("SELECT ?2, :id, ?2", 3),
+            ("SELECT price$1, prix_é$2, a -> '$.b', :naïve", 1),
+            ("SELECT '?', \"a?\", `b?`, [c?], ':d', ? -- ?\n, ? /* :e */", 2),
         ] {
             assert_eq!(parameter_count(sql), count, "{sql}");
         }

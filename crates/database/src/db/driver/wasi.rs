@@ -146,23 +146,15 @@ impl WasiConn {
         params: &[Value<'static>],
         time_precision: u8,
     ) -> Result<DriverResult, DatabaseError> {
-        let encoded = encode_params(params, time_precision)?;
-        if encoded.is_empty() {
-            let mut last = DriverResult::default();
-            for stmt in split_sql_statements(sql) {
-                let res = self.run_statement(stmt, &[]).await?;
-                last = DriverResult {
-                    rows_affected: res.rows_affected,
-                    last_insert_id: res.last_insert_rowid.map(LastInsertId::Signed),
-                };
-            }
-            return Ok(last);
+        let mut last = DriverResult::default();
+        for statement in bind_statements(sql, encode_params(params, time_precision)?)? {
+            let res = self.run_statement(&statement.sql, &statement.params).await?;
+            last = DriverResult {
+                rows_affected: res.rows_affected,
+                last_insert_id: res.last_insert_rowid.map(LastInsertId::Signed),
+            };
         }
-        let res = self.run_statement(sql, &encoded).await?;
-        Ok(DriverResult {
-            rows_affected: res.rows_affected,
-            last_insert_id: res.last_insert_rowid.map(LastInsertId::Signed),
-        })
+        Ok(last)
     }
 
     pub(crate) async fn returning(
@@ -326,7 +318,8 @@ fn refuse_foreign_keys_switch(sql: &str) -> Result<(), DatabaseError> {
     Ok(())
 }
 
-/// The statements of `sql`, each with the parameters it takes.
+/// The statements of `sql`, each with the parameters it takes. Several statements have to take all of
+/// them, and a lone statement gets them all, for the database to check.
 fn bind_statements(sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlStatement>, DatabaseError> {
     let statements = split_sql_statements(sql);
     if let [statement] = statements[..] {
@@ -337,7 +330,7 @@ fn bind_statements(sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlStatement>
     }
 
     let mut params = params.into_iter();
-    statements
+    let statements = statements
         .into_iter()
         .map(|statement| {
             let count = parameter_count(statement);
@@ -353,7 +346,16 @@ fn bind_statements(sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlStatement>
                 params,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    if params.len() > 0 {
+        return Err(DatabaseError::Encode(format!(
+            "too many parameters for the {} statements of `{sql}`: {} are left",
+            statements.len(),
+            params.len()
+        )));
+    }
+
+    Ok(statements)
 }
 
 fn extract_rows(res: SqlQueryResult) -> Vec<WasiRow> {

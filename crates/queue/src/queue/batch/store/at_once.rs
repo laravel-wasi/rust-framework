@@ -1,7 +1,8 @@
-//! [`Store::record`] for a transport that can't hold a transaction open, such as Cloudflare D1.
+//! [`Store::record`] and [`Store::prune`] for a transport that can't hold a transaction open, such as
+//! Cloudflare D1.
 //!
-//! `record` looks at what each statement changed before it sends the next one, so it needs a
-//! transaction that stays open in between. D1 has none, but it runs a list of statements as a whole:
+//! `record` looks at what each statement changed before it sends the next one, and `prune` at how many
+//! batches it deleted, so they need a transaction that stays open in between. D1 has none, but it runs a list of statements as a whole:
 //! all of them take effect, or none does. So here each statement works out for itself what to change,
 //! and the batch's row, read before and after them, tells which callbacks are due.
 
@@ -116,6 +117,28 @@ impl Store {
 
         Ok((reached.then || reached.catch || reached.finally).then_some(reached))
     }
+
+    /// Delete batches along with their jobs, and return how many of them were still there.
+    pub(super) async fn delete_at_once(&self, ids: &[String]) -> Result<u64> {
+        let driver = self.connection.driver();
+        let listed = vec!["?"; ids.len()].join(", ");
+        let query = self
+            .connection
+            .query(AssertSqlSafe(format!(
+                "DELETE FROM {} WHERE batch_id IN ({listed}); DELETE FROM {} WHERE id IN ({listed})",
+                quote(driver, &self.jobs_table),
+                quote(driver, &self.table)
+            )))
+            .use_write_connection();
+        let sets = ids
+            .iter()
+            .chain(ids)
+            .fold(query, |query, id| query.bind(id.clone()))
+            .select_result_sets()
+            .await?;
+
+        Ok(sets.last().map_or(0, |set| set.result.rows_affected()))
+    }
 }
 
 fn state(set: Option<&ResultSet>) -> Result<Option<State>> {
@@ -198,6 +221,9 @@ impl<'a> Statements<'a> {
     }
 
     /// Add the jobs that the job chained to itself, unless another run of it was recorded first.
+    ///
+    /// Each job takes a statement of its own, since an insert of several rows can't depend on another
+    /// row. D1 counts all of a batch's statements as one query, so their number doesn't matter there.
     fn join(&mut self, joined: &[Uuid]) {
         if joined.is_empty() {
             return;

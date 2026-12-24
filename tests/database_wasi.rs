@@ -607,6 +607,18 @@ async fn wasi_statements_in_one_query_take_their_own_bindings() -> laravel::Resu
             assert!(error.to_string().contains("not enough parameters"), "{error}");
             assert_eq!(notes().await?.len(), 3, "no statement runs without its bindings");
 
+            for sql in ["DELETE FROM notes WHERE id = ?; DELETE FROM notes", "-- nothing"] {
+                let error = db::default_connection()?
+                    .query(sql)
+                    .bind(1)
+                    .bind(2)
+                    .select_result_sets()
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("too many parameters"), "{error}");
+            }
+            assert_eq!(notes().await?.len(), 3, "no binding is left out");
+
             let error = db::default_connection()?
                 .query("DELETE FROM notes WHERE id = ?; INSERT INTO notes (body) VALUES (?)")
                 .bind(1)
@@ -622,12 +634,74 @@ async fn wasi_statements_in_one_query_take_their_own_bindings() -> laravel::Resu
                 .await;
             assert_eq!(switched.is_err(), batch_only);
 
+            let changed = db::default_connection()?
+                .query("INSERT INTO notes (id, body) VALUES (?, ?); UPDATE notes SET body = ? WHERE id = ?; -- done")
+                .bind(4)
+                .bind("fourth")
+                .bind("last")
+                .bind(4)
+                .statement()
+                .await?;
+            assert_eq!(changed.rows_affected(), 1);
+            assert_eq!(notes().await?.last().map(String::as_str), Some("last"));
+
             Ok::<_, laravel::Error>(())
         })
         .await?;
     }
 
     Ok(())
+}
+
+/// A batch-only transport's transactions rely on its `batch`, and the default one runs the statements
+/// one by one, which can't undo those before one that fails.
+#[tokio::test]
+async fn wasi_batch_only_transport_needs_a_batch_of_its_own() -> laravel::Result<()> {
+    use sqlx_wasi::{SqlError, SqlQueryResult, SqlValue};
+
+    #[derive(Debug)]
+    struct OneByOne(MemorySqlTransport);
+
+    #[async_trait::async_trait]
+    impl SqlTransport for OneByOne {
+        fn supports_interactive_transactions(&self) -> bool {
+            false
+        }
+
+        async fn execute(&self, sql: &str, params: &[SqlValue]) -> Result<SqlQueryResult, SqlError> {
+            self.0.execute(sql, params).await
+        }
+    }
+
+    let transport: Arc<dyn SqlTransport> = Arc::new(OneByOne(MemorySqlTransport::batch_only()));
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.database.default = "one-by-one".into();
+            config.database.connections.insert(
+                "one-by-one".into(),
+                ConnectionConfig::wasi_transport("one-by-one", Arc::clone(&transport)),
+            );
+        })
+        .create();
+
+    app.scope(async || {
+        db::query!("CREATE TABLE visits (id INTEGER PRIMARY KEY)")
+            .statement()
+            .await?;
+
+        let error = db::transaction(async |_| {
+            db::table("visits").insert(values! { "id": 1_i64 }).await?;
+            db::table("visits").insert(values! { "id": 1_i64 }).await
+        })
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("has to implement `batch`"), "{error}");
+        assert_eq!(db::table("visits").count().await?, 0);
+        Ok(())
+    })
+    .await
 }
 
 /// A batch-only transport, such as D1's, holds no connection that idling could lose, so the first
