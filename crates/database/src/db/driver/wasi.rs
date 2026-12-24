@@ -105,10 +105,7 @@ impl WasiConn {
             if interactive {
                 self.track_interactive_tx(stmt);
             }
-            last = DriverResult {
-                rows_affected: res.rows_affected,
-                last_insert_id: res.last_insert_rowid.map(LastInsertId::Signed),
-            };
+            last = driver_result(&res);
         }
         Ok(last)
     }
@@ -146,15 +143,8 @@ impl WasiConn {
         params: &[Value<'static>],
         time_precision: u8,
     ) -> Result<DriverResult, DatabaseError> {
-        let mut last = DriverResult::default();
-        for statement in bind_statements(sql, encode_params(params, time_precision)?)? {
-            let res = self.run_statement(&statement.sql, &statement.params).await?;
-            last = DriverResult {
-                rows_affected: res.rows_affected,
-                last_insert_id: res.last_insert_rowid.map(LastInsertId::Signed),
-            };
-        }
-        Ok(last)
+        let results = self.run_all(sql, encode_params(params, time_precision)?).await?;
+        Ok(results.last().map(driver_result).unwrap_or_default())
     }
 
     pub(crate) async fn returning(
@@ -178,31 +168,12 @@ impl WasiConn {
         params: &[Value<'static>],
         time_precision: u8,
     ) -> Result<Vec<(Vec<WasiRow>, DriverResult)>, DatabaseError> {
-        let statements = bind_statements(sql, encode_params(params, time_precision)?)?;
-        // A batch-only transport gives several statements the transaction it can't hold open for them...
-        let at_once =
-            statements.len() > 1 && self.transaction_depth == 0 && !self.transport.supports_interactive_transactions();
-        let results = if at_once {
-            for statement in &statements {
-                refuse_foreign_keys_switch(&statement.sql)?;
-            }
-            self.transport.batch(&statements).await.map_err(map_sql_error)?
-        } else {
-            let mut results = Vec::with_capacity(statements.len());
-            for statement in &statements {
-                results.push(self.run_statement(&statement.sql, &statement.params).await?);
-            }
-            results
-        };
-
+        let results = self.run_all(sql, encode_params(params, time_precision)?).await?;
         Ok(results
             .into_iter()
             .map(|res| {
-                let driver_res = DriverResult {
-                    rows_affected: res.rows_affected,
-                    last_insert_id: res.last_insert_rowid.map(LastInsertId::Signed),
-                };
-                (extract_rows(res), driver_res)
+                let result = driver_result(&res);
+                (extract_rows(res), result)
             })
             .collect())
     }
@@ -217,6 +188,24 @@ impl WasiConn {
         Ok(Box::pin(stream::iter(
             rows.into_iter().map(|row| Ok(DriverRow::Wasi(row))),
         )))
+    }
+
+    /// Run each statement of `sql`. A batch-only transport runs several of them as a whole, which gives
+    /// them the transaction that it can't hold open.
+    async fn run_all(&mut self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlQueryResult>, DatabaseError> {
+        let statements = bind_statements(sql, params)?;
+        if statements.len() > 1 && self.transaction_depth == 0 && !self.transport.supports_interactive_transactions() {
+            for statement in &statements {
+                refuse_foreign_keys_switch(&statement.sql)?;
+            }
+            return self.transport.batch(&statements).await.map_err(map_sql_error);
+        }
+
+        let mut results = Vec::with_capacity(statements.len());
+        for statement in &statements {
+            results.push(self.run_statement(&statement.sql, &statement.params).await?);
+        }
+        Ok(results)
     }
 
     async fn run_statement(&mut self, sql: &str, params: &[SqlValue]) -> Result<SqlQueryResult, DatabaseError> {
@@ -356,6 +345,13 @@ fn bind_statements(sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlStatement>
     }
 
     Ok(statements)
+}
+
+fn driver_result(res: &SqlQueryResult) -> DriverResult {
+    DriverResult {
+        rows_affected: res.rows_affected,
+        last_insert_id: res.last_insert_rowid.map(LastInsertId::Signed),
+    }
 }
 
 fn extract_rows(res: SqlQueryResult) -> Vec<WasiRow> {

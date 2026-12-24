@@ -645,6 +645,16 @@ async fn wasi_statements_in_one_query_take_their_own_bindings() -> laravel::Resu
             assert_eq!(changed.rows_affected(), 1);
             assert_eq!(notes().await?.last().map(String::as_str), Some("last"));
 
+            let error = db::default_connection()?
+                .query("DELETE FROM notes WHERE id = ?; INSERT INTO notes (body) VALUES (?)")
+                .bind(4)
+                .bind("third")
+                .statement()
+                .await
+                .unwrap_err();
+            assert!(is_unique_violation(&error), "{error}");
+            assert_eq!(notes().await?.contains(&"last".to_owned()), batch_only);
+
             Ok::<_, laravel::Error>(())
         })
         .await?;

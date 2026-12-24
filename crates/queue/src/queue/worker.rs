@@ -66,8 +66,9 @@ pub struct TickOptions {
     pub max_jobs: u64,
     /// How long this tick may start and run jobs, in milliseconds (default: 20_000).
     ///
-    /// A job still running by then is stopped. The tick's first job has timed out, since the next tick
-    /// would give it no more time, and a later one goes back to its queue for the next tick. On an SQS
+    /// A job still running by then is stopped, even if its own timeout is longer. What happens to it next
+    /// depends on when it started. For the tick's first job, this counts as a timeout, because the next
+    /// tick would give it no more time. A later job goes back to its queue, for the next tick. On an SQS
     /// FIFO queue or a `cloud` connection, a job that goes back has used an attempt, so allow jobs there
     /// 2 `tries` or more.
     ///
