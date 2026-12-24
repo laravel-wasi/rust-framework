@@ -178,6 +178,7 @@ impl Store {
         rest: &[Uuid],
         joined: &[Uuid],
     ) -> Result<Option<Reached>> {
+        // Every other kind of connection can hold a transaction open...
         #[cfg(feature = "database-wasi")]
         if !crate::db::supports_interactive_transactions(&self.connection).await? {
             return self.record_at_once(id, member, ended, rest, joined).await;
@@ -349,7 +350,7 @@ impl Store {
                     let kept: Vec<String> = listed().pluck("id").await?;
                     self.connection
                         .table(self.jobs_table.as_str())
-                        .filter(col("batch_id").is_in(&ids) & !col("batch_id").is_in(&kept))
+                        .filter(col("batch_id").is_in(&ids) & col("batch_id").is_not_in(&kept))
                         .delete()
                         .await?;
                     Ok(deleted)
