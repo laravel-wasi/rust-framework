@@ -419,7 +419,7 @@ impl Worker {
                     queue = job.queue(),
                     attempt = job.attempts(),
                     %error,
-                    "A job couldn't go back to its queue as it was, so this attempt may count, and it may wait until its reservation lapses"
+                    "A job may not have gone back to its queue as it was, so this attempt may count, and the job may start late or run twice"
                 );
             }),
         }

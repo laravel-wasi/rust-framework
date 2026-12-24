@@ -888,7 +888,7 @@ async fn wasi_batch_only_prunes_many_batches_and_counts_them() -> laravel::Resul
 }
 
 #[tokio::test]
-async fn wasi_batch_only_prune_keeps_a_batch_that_jobs_are_added_to_meanwhile() -> laravel::Result<()> {
+async fn wasi_batch_only_prune_keeps_a_batch_that_becomes_unfinished_meanwhile() -> laravel::Result<()> {
     let transport = Arc::new(D1Transport::new());
     let (app, _log) = build_app_on(
         "queue-wasi-batch-prune-added",
