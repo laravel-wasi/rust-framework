@@ -337,18 +337,22 @@ impl Store {
 
             #[cfg(feature = "database-wasi")]
             if !interactive {
-                deleted += self.delete_at_once(&ids).await?;
+                deleted += self.delete_at_once(&ids, prune, before).await?;
                 continue;
             }
             deleted += self
                 .connection
                 .transaction(async |_| {
+                    // A batch that jobs were added to since stays, along with its jobs...
+                    let listed = || self.batches().filter(col("id").is_in(&ids));
+                    let deleted = listed().filter(selected.clone()).delete().await?;
+                    let kept: Vec<String> = listed().pluck("id").await?;
                     self.connection
                         .table(self.jobs_table.as_str())
-                        .filter(col("batch_id").is_in(&ids))
+                        .filter(col("batch_id").is_in(&ids) & !col("batch_id").is_in(&kept))
                         .delete()
                         .await?;
-                    self.batches().filter(col("id").is_in(&ids)).delete().await
+                    Ok(deleted)
                 })
                 .await?;
         }

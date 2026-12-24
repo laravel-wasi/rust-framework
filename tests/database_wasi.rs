@@ -617,6 +617,19 @@ async fn wasi_statements_in_one_query_take_their_own_bindings() -> laravel::Resu
                     .unwrap_err();
                 assert!(error.to_string().contains("too many parameters"), "{error}");
             }
+            for sql in [
+                "DELETE FROM notes WHERE id = ?1; DELETE FROM notes WHERE id > ?1",
+                "DELETE FROM notes WHERE body = :body; DELETE FROM notes WHERE id = ?",
+            ] {
+                let error = db::default_connection()?
+                    .query(sql)
+                    .bind(1)
+                    .bind(2)
+                    .select_result_sets()
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("numbers or names a parameter"), "{error}");
+            }
             assert_eq!(notes().await?.len(), 3, "no binding is left out");
 
             let error = db::default_connection()?

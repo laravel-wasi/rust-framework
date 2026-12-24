@@ -9,7 +9,7 @@
 use jiff::Timestamp;
 use uuid::Uuid;
 
-use super::{BATCH_ONLY_CHUNK, Store, count, decode_options};
+use super::{BATCH_ONLY_CHUNK, Prune, Store, count, decode_options};
 use crate::Result;
 use crate::clock::system_timestamp;
 use crate::db::identifier::quote;
@@ -118,18 +118,26 @@ impl Store {
         Ok((reached.then || reached.catch || reached.finally).then_some(reached))
     }
 
-    /// Delete batches along with their jobs, and return how many of them were still there.
-    pub(super) async fn delete_at_once(&self, ids: &[String]) -> Result<u64> {
+    /// Delete those of the batches that are still to prune, along with their jobs, and return how many
+    /// there were.
+    pub(super) async fn delete_at_once(&self, ids: &[String], prune: Prune, before: Timestamp) -> Result<u64> {
         let driver = self.connection.driver();
+        let (batches, jobs) = (quote(driver, &self.table), quote(driver, &self.jobs_table));
         let listed = vec!["?"; ids.len()].join(", ");
+        let selected = match prune {
+            Prune::Finished => "finished_at < ?",
+            Prune::Unfinished => "finished_at IS NULL AND created_at < ?",
+            Prune::Cancelled => "cancelled_at IS NOT NULL AND created_at < ?",
+        };
         let query = self
             .connection
             .query(AssertSqlSafe(format!(
-                "DELETE FROM {} WHERE batch_id IN ({listed}); DELETE FROM {} WHERE id IN ({listed})",
-                quote(driver, &self.jobs_table),
-                quote(driver, &self.table)
+                "DELETE FROM {batches} WHERE id IN ({listed}) AND {selected}; \
+                 DELETE FROM {jobs} WHERE batch_id IN ({listed}) \
+                 AND batch_id NOT IN (SELECT id FROM {batches} WHERE id IN ({listed}))"
             )))
             .use_write_connection();
+        let query = ids.iter().fold(query, |query, id| query.bind(id.clone())).bind(before);
         let sets = ids
             .iter()
             .chain(ids)
@@ -137,7 +145,7 @@ impl Store {
             .select_result_sets()
             .await?;
 
-        Ok(sets.last().map_or(0, |set| set.result.rows_affected()))
+        Ok(sets.first().map_or(0, |set| set.result.rows_affected()))
     }
 }
 
@@ -222,8 +230,8 @@ impl<'a> Statements<'a> {
 
     /// Add the jobs that the job chained to itself, unless another run of it was recorded first.
     ///
-    /// Each job takes a statement of its own, since an insert of several rows can't depend on another
-    /// row. D1 counts all of a batch's statements as one query, so their number doesn't matter there.
+    /// Each job takes a statement of its own, which checks that. D1 counts all of a batch's statements as
+    /// one query, and takes thousands of them.
     fn join(&mut self, joined: &[Uuid]) {
         if joined.is_empty() {
             return;

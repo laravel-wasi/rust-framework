@@ -308,7 +308,7 @@ fn refuse_foreign_keys_switch(sql: &str) -> Result<(), DatabaseError> {
 }
 
 /// The statements of `sql`, each with the parameters it takes. Several statements have to take all of
-/// them, and a lone statement gets them all, for the database to check.
+/// them, each a `?`, and a lone statement gets them all, for the database to check.
 fn bind_statements(sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlStatement>, DatabaseError> {
     let statements = split_sql_statements(sql);
     if let [statement] = statements[..] {
@@ -322,7 +322,11 @@ fn bind_statements(sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlStatement>
     let statements = statements
         .into_iter()
         .map(|statement| {
-            let count = parameter_count(statement);
+            let count = parameter_count(statement).ok_or_else(|| {
+                DatabaseError::Encode(format!(
+                    "the statement `{statement}` numbers or names a parameter, but only `?` works in a query of several statements"
+                ))
+            })?;
             let params: Vec<_> = params.by_ref().take(count).collect();
             if params.len() < count {
                 return Err(DatabaseError::Encode(format!(

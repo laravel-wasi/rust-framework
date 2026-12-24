@@ -888,6 +888,45 @@ async fn wasi_batch_only_prunes_many_batches_and_counts_them() -> laravel::Resul
 }
 
 #[tokio::test]
+async fn wasi_batch_only_prune_keeps_a_batch_that_jobs_are_added_to_meanwhile() -> laravel::Result<()> {
+    let transport = Arc::new(D1Transport::new());
+    let (app, _log) = build_app_on(
+        "queue-wasi-batch-prune-added",
+        Arc::clone(&transport) as Arc<dyn SqlTransport>,
+    );
+    app.freeze_time();
+    app.scope(async || {
+        create_queue_tables().await?;
+        create_batch_tables().await?;
+        for label in ["a", "b"] {
+            let id = queue::batch([WasiRecordJob { label: label.into() }]).await?;
+            let payloads = take_payloads().await?;
+            assert_eq!(deliver(&payloads[0]).await?, JobOutcome::Succeeded);
+            assert_eq!(progress(id).await?, (1, 0, 0, true));
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.travel(Duration::from_hours(25));
+
+    *transport.meanwhile.lock().unwrap() =
+        Some("UPDATE job_batches SET finished_at = NULL WHERE id IN (SELECT id FROM job_batches ORDER BY id LIMIT 1)");
+    app.command("queue:prune-batches")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("1 finished batch deleted.");
+
+    app.scope(async || {
+        for table in ["job_batches", "job_batch_jobs"] {
+            let left: i64 = db::default_connection()?.table(table).count().await?.try_into()?;
+            assert_eq!(left, 1, "{table}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn wasi_batch_only_add_and_cancel_on_failure() -> laravel::Result<()> {
     let (app, log) = build_app("queue-wasi-batch-add-cancel", true);
     app.scope(async || {

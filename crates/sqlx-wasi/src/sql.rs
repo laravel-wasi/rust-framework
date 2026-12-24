@@ -17,31 +17,25 @@ enum SqlToken {
     RParen,
     Comma,
     Equals,
-    /// `?`, or `?5` with its number.
-    Parameter(Option<usize>),
-    /// `:id`, `@id`, or `$id`.
-    NamedParameter(String),
+    /// `?`.
+    Parameter,
+    /// `?5`, `:id`, `@id`, or `$id`.
+    NamedParameter,
 }
 
-/// How many parameters a statement takes, numbered as SQLite does: `?5` is the fifth, and a `?` or a new
-/// name, such as `:id`, comes after the highest one before it.
+/// How many parameters a statement takes, or `None` when it numbers or names one, as `?5` and `:id` do.
 #[must_use]
-pub fn parameter_count(sql: &str) -> usize {
-    let mut highest = 0;
-    let mut names = Vec::new();
+pub fn parameter_count(sql: &str) -> Option<usize> {
+    let mut count = 0;
     for token in collect_sql_tokens(sql) {
         match token {
-            SqlToken::Parameter(None) => highest += 1,
-            SqlToken::Parameter(Some(number)) => highest = highest.max(number),
-            SqlToken::NamedParameter(name) if !names.contains(&name) => {
-                names.push(name);
-                highest += 1;
-            }
+            SqlToken::Parameter => count += 1,
+            SqlToken::NamedParameter => return None,
             _ => {}
         }
     }
 
-    highest
+    Some(count)
 }
 
 /// Whether a statement turns foreign keys on or off, as `PRAGMA foreign_keys = OFF` and
@@ -239,7 +233,11 @@ fn collect_sql_tokens(sql: &str) -> Vec<SqlToken> {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            tokens.push(SqlToken::Parameter(sql[start..i].parse().ok()));
+            tokens.push(if i > start {
+                SqlToken::NamedParameter
+            } else {
+                SqlToken::Parameter
+            });
             continue;
         }
         let start = i;
@@ -249,7 +247,7 @@ fn collect_sql_tokens(sql: &str) -> Vec<SqlToken> {
                 i += 1;
             }
             if i > start + 1 {
-                tokens.push(SqlToken::NamedParameter(sql[start..i].to_owned()));
+                tokens.push(SqlToken::NamedParameter);
             }
             continue;
         }
@@ -444,16 +442,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parameters_are_counted_as_sqlite_numbers_them() {
+    fn parameters_are_counted_unless_they_have_numbers_or_names() {
         for (sql, count) in [
-            ("SELECT 1", 0),
-            ("SELECT ?, ? WHERE a = ?", 3),
-            ("SELECT ?2, ?1, ?2", 2),
-            ("SELECT ?3, ?", 4),
-            ("SELECT :id, @id, $id, :id, ?", 4),
-            ("SELECT ?2, :id, ?2", 3),
-            ("SELECT price$1, prix_é$2, a -> '$.b', :naïve", 1),
-            ("SELECT '?', \"a?\", `b?`, [c?], ':d', ? -- ?\n, ? /* :e */", 2),
+            ("SELECT 1", Some(0)),
+            ("SELECT ?, ? WHERE a = ?", Some(3)),
+            ("SELECT ?, ?2", None),
+            ("SELECT ?, :id", None),
+            ("SELECT @id", None),
+            ("SELECT $1", None),
+            ("SELECT :naïve", None),
+            ("SELECT price$1, prix_é$2, a -> '$.b', ?", Some(1)),
+            ("SELECT '?', \"a?\", `b?`, [c?], ':d', ? -- ?\n, ? /* :e */", Some(2)),
         ] {
             assert_eq!(parameter_count(sql), count, "{sql}");
         }

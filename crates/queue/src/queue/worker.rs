@@ -68,9 +68,11 @@ pub struct TickOptions {
     ///
     /// A job still running by then is stopped, even if its own timeout is longer. What happens to it next
     /// depends on when it started. For the tick's first job, this counts as a timeout, because the next
-    /// tick would give it no more time. A later job goes back to its queue, for the next tick. On an SQS
-    /// FIFO queue or a `cloud` connection, a job that goes back has used an attempt, so allow jobs there
-    /// 2 `tries` or more.
+    /// tick would give it no more time. A later job goes back to its queue, for the next tick.
+    ///
+    /// On an SQS FIFO queue or a `cloud` connection, going back uses up an attempt, so allow jobs there
+    /// more `tries` than they need otherwise. On another SQS queue, the job goes back in a new message,
+    /// and may run twice if SQS then fails to delete the old one.
     ///
     /// Allow more than the longest job takes, along with the time the connection waits for a job, such as
     /// a Redis connection's `block_for`. A long job that other queues' jobs keep running ahead of may go
