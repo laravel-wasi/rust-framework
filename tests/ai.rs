@@ -1283,6 +1283,159 @@ async fn anthropic_leaves_out_searches_that_can_no_longer_be_answered() {
 }
 
 #[tokio::test]
+async fn anthropic_sends_configured_headers_and_replays_fallback_blocks() {
+    let app = test_app();
+
+    app.scope(async || {
+        let fallback = json!({
+            "type": "fallback",
+            "from": { "model": "claude-fable-5" },
+            "to": { "model": "claude-opus-4-8" },
+            "trigger": { "type": "refusal", "category": "cyber" }
+        });
+        let http_fake = client::fake()
+            .with(
+                "https://fallback.anthropic.test/v1/messages",
+                client::sequence()
+                    .push(client::response().json(json!({
+                        "model": "claude-opus-4-8",
+                        "content": [
+                            fallback,
+                            { "type": "thinking", "thinking": "Check it.", "signature": "sig" },
+                            { "type": "text", "text": "Checking." },
+                            { "type": "tool_use", "id": "toolu_1", "name": "ping", "input": {} }
+                        ],
+                        "stop_reason": "tool_use"
+                    })))
+                    .push(client::response().json(json!({
+                        "model": "claude-opus-4-8",
+                        "content": [{ "type": "text", "text": "Done." }],
+                        "stop_reason": "end_turn"
+                    }))),
+            )
+            .prevent_stray_requests();
+
+        let response = ai::prompt("Is it up?")
+            .provider(
+                Anthropic::with_api_key("sk-ant-test")
+                    .base_url("https://fallback.anthropic.test/v1")
+                    .header("anthropic-beta", "server-side-fallback-2026-07-01"),
+            )
+            .provider_options(ProviderOptions::new().set("anthropic", "fallbacks", json!("default")))
+            .tool(ping_tool())
+            .await
+            .unwrap();
+        assert_eq!(response.output, "Done.");
+
+        let sent = http_fake.sent();
+        assert_eq!(sent.len(), 2);
+        for request in &sent {
+            assert_eq!(
+                request.header("anthropic-beta"),
+                Some("server-side-fallback-2026-07-01")
+            );
+        }
+        let body: Value = serde_json::from_slice(sent[1].body()).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                fallback,
+                { "type": "thinking", "thinking": "Check it.", "signature": "sig" },
+                { "type": "text", "text": "Checking." },
+                { "type": "tool_use", "id": "toolu_1", "name": "ping", "input": {} }
+            ])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn anthropic_streams_that_fall_back_partway_drop_the_declined_thinking_and_tool_calls() {
+    let app = test_app();
+
+    app.scope(async || {
+        let fallback = json!({
+            "type": "fallback",
+            "from": { "model": "claude-fable-5" },
+            "to": { "model": "claude-opus-4-8" },
+            "trigger": { "type": "refusal", "category": null }
+        });
+        let events = [
+            json!({ "type": "message_start", "message": { "model": "claude-fable-5" } }),
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "Old." } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": "old" } }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "text" } }),
+            json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": "Let me " } }),
+            json!({ "type": "content_block_stop", "index": 1 }),
+            json!({ "type": "content_block_start", "index": 2, "content_block": { "type": "tool_use", "id": "toolu_old", "name": "ping" } }),
+            json!({ "type": "content_block_stop", "index": 2 }),
+            json!({ "type": "content_block_start", "index": 3, "content_block": fallback }),
+            json!({ "type": "content_block_stop", "index": 3 }),
+            json!({ "type": "content_block_start", "index": 4, "content_block": { "type": "thinking" } }),
+            json!({ "type": "content_block_delta", "index": 4, "delta": { "type": "thinking_delta", "thinking": "New." } }),
+            json!({ "type": "content_block_delta", "index": 4, "delta": { "type": "signature_delta", "signature": "new" } }),
+            json!({ "type": "content_block_stop", "index": 4 }),
+            json!({ "type": "content_block_start", "index": 5, "content_block": { "type": "text" } }),
+            json!({ "type": "content_block_delta", "index": 5, "delta": { "type": "text_delta", "text": "check." } }),
+            json!({ "type": "content_block_stop", "index": 5 }),
+            json!({ "type": "content_block_start", "index": 6, "content_block": { "type": "tool_use", "id": "toolu_new", "name": "ping" } }),
+            json!({ "type": "content_block_stop", "index": 6 }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" } }),
+            json!({ "type": "message_stop" }),
+        ];
+        let sse = events.map(|event| format!("data: {event}\n\n")).concat();
+        let done = concat!(
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let http_fake = client::fake()
+            .with(
+                "https://fallback-stream.anthropic.test/v1/messages",
+                client::sequence()
+                    .push(client::response().body(sse))
+                    .push(client::response().body(done)),
+            )
+            .prevent_stray_requests();
+
+        let response = ai::prompt("Is it up?")
+            .provider(Anthropic::with_api_key("sk-ant-test").base_url("https://fallback-stream.anthropic.test/v1"))
+            .tool(ping_tool())
+            .stream()
+            .finish()
+            .await
+            .unwrap();
+        assert_eq!(response.steps[0].text, "Let me check.");
+        assert_eq!(response.steps[0].model, "claude-opus-4-8");
+
+        let body: Value = serde_json::from_slice(http_fake.sent()[1].body()).unwrap();
+        assert_eq!(
+            body["messages"].as_array().unwrap()[1..],
+            [
+                json!({ "role": "assistant", "content": [
+                    { "type": "text", "text": "Let me " },
+                    fallback,
+                    { "type": "thinking", "thinking": "New.", "signature": "new" },
+                    { "type": "text", "text": "check." },
+                    { "type": "tool_use", "id": "toolu_new", "name": "ping", "input": {} }
+                ] }),
+                json!({ "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_new", "content": "pong" }
+                ] }),
+            ]
+        );
+    })
+    .await;
+}
+
+fn ping_tool() -> Tool<ai::AnonymousAgent> {
+    Tool::dynamic("ping", "Ping.", json!({ "type": "object" }), |_ctx, _args| async move {
+        Ok(ToolOutput::Text("pong".into()))
+    })
+}
+
+#[tokio::test]
 async fn anthropic_sse_error_events_preserve_typed_errors_status_and_code() {
     use laravel::ai::{InsufficientCredits, Overloaded, ProviderError, RateLimited};
 

@@ -170,6 +170,44 @@ ANTHROPIC_MODEL=claude-sonnet-5-5
 
 Override the tier models with `ANTHROPIC_CHEAPEST_MODEL` and `ANTHROPIC_SMARTEST_MODEL`, or point at a custom endpoint with `ANTHROPIC_BASE_URL`.
 
+<a name="anthropic-beta-headers"></a>
+#### Beta headers
+
+Anthropic releases some features in beta first, enabled through an `anthropic-beta` HTTP header. To send a beta header (or any custom header) with your Anthropic requests, customize the `anthropic` provider in `src/app.rs`:
+
+```rust
+use laravel::config::ai::{Ai, Anthropic};
+
+.with_config(|config, env| {
+    let mut ai = Ai::from_env(env);
+
+    ai.add_provider(
+        "anthropic",
+        Anthropic::from_env(env)
+            .header("anthropic-beta", "server-side-fallback-2026-07-01"),
+    );
+
+    config.set(ai);
+})
+```
+
+To enable several beta features at once, list their names in one header, separated by commas. If you only want a beta header on certain prompts, register the configuration under its own provider name instead and select it with `.provider(...)`.
+
+If a beta feature also expects its own field in the request body, pass it under `anthropic` with `provider_options`:
+
+```rust
+use laravel::ai::{self, ProviderOptions};
+use serde_json::json;
+
+let options = ProviderOptions::new()
+    .set("anthropic", "fallbacks", json!("default"));
+
+let response = ai::prompt("What drives the vacancy loss in this deal?")
+    .provider("anthropic")
+    .provider_options(options)
+    .await?;
+```
+
 <a name="openai"></a>
 ### OpenAI
 

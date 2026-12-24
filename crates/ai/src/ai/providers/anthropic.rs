@@ -22,7 +22,6 @@ pub(crate) struct AnthropicProvider {
     config: Anthropic,
     use_bearer_auth: bool,
     anthropic_beta: Option<String>,
-    extra_headers: BTreeMap<String, String>,
     laravel_cloud_errors: bool,
 }
 
@@ -33,23 +32,16 @@ impl AnthropicProvider {
             config,
             use_bearer_auth: false,
             anthropic_beta: None,
-            extra_headers: BTreeMap::new(),
             laravel_cloud_errors: false,
         }
     }
 
-    pub(crate) fn for_laravel_cloud(
-        name: &str,
-        config: Anthropic,
-        anthropic_beta: Option<String>,
-        extra_headers: BTreeMap<String, String>,
-    ) -> Self {
+    pub(crate) fn for_laravel_cloud(name: &str, config: Anthropic, anthropic_beta: Option<String>) -> Self {
         Self {
             name: name.to_owned(),
             config,
             use_bearer_auth: true,
             anthropic_beta,
-            extra_headers,
             laravel_cloud_errors: true,
         }
     }
@@ -197,7 +189,7 @@ impl AnthropicProvider {
         if let Some(beta) = &self.anthropic_beta {
             req = req.header("anthropic-beta", beta);
         }
-        for (name, value) in &self.extra_headers {
+        for (name, value) in &self.config.headers {
             req = req.header(name, value);
         }
         req = req.json(body);
@@ -408,6 +400,12 @@ impl AnthropicStreamState {
                         id: string_field(block, "id"),
                         tool_name: string_field(block, "name"),
                     })),
+                    "fallback" => {
+                        hand_off_to_fallback(&mut self.replay_blocks, &mut self.tool_calls);
+                        if let Some(model) = block.pointer("/to/model").and_then(Value::as_str) {
+                            self.model = model.to_owned();
+                        }
+                    }
                     _ => {}
                 }
                 if block.is_object() {
@@ -477,11 +475,7 @@ impl AnthropicStreamState {
                         "thinking" => out.push(Ok(StepEvent::ReasoningEnd {
                             id: format!("thinking_{index}"),
                         })),
-                        "tool_use" => {
-                            let call = parse_tool_call(&block);
-                            self.tool_calls.push(call.clone());
-                            out.push(Ok(StepEvent::ToolCall(call)));
-                        }
+                        "tool_use" => self.tool_calls.push(parse_tool_call(&block)),
                         _ => {}
                     }
                     if can_send_back(&block) {
@@ -526,6 +520,13 @@ impl AnthropicStreamState {
             return;
         }
         self.finished = true;
+        // A later `fallback` block discards the calls before it, so they aren't final until now...
+        out.extend(
+            self.tool_calls
+                .iter()
+                .cloned()
+                .map(|call| Ok(StepEvent::ToolCall(call))),
+        );
         out.push(Ok(StepEvent::Finish(StepResponse {
             text: std::mem::take(&mut self.text),
             reasoning: std::mem::take(&mut self.reasoning),
@@ -554,6 +555,9 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
 
     if let Some(blocks) = payload.get("content").and_then(Value::as_array) {
         for block in blocks {
+            if block_type(block) == "fallback" {
+                hand_off_to_fallback(&mut replay_blocks, &mut tool_calls);
+            }
             if can_send_back(block) {
                 replay_blocks.push(ReplayBlock::new(block.clone()));
             }
@@ -609,6 +613,15 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
         replay_blocks,
         citations,
     }
+}
+
+/// Discard the declining model's thinking and tool calls before a `fallback` block.
+///
+/// Anthropic wants the `fallback` block sent back between the text of both models, without
+/// the declining model's thinking or tool calls.
+fn hand_off_to_fallback(replay_blocks: &mut Vec<ReplayBlock>, tool_calls: &mut Vec<ToolCall>) {
+    tool_calls.clear();
+    replay_blocks.retain(|replay| matches!(block_type(&replay.data), "text" | "fallback"));
 }
 
 fn block_type(block: &Value) -> &str {

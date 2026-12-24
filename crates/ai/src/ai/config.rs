@@ -575,6 +575,8 @@ pub struct Anthropic {
     pub base_url: String,
     /// `anthropic-version` header. Defaults to `2023-06-01`.
     pub version: String,
+    /// Extra HTTP headers sent on every request.
+    pub headers: BTreeMap<String, String>,
     /// Default model when none is named.
     pub default_model: String,
     /// Model used for [`Model::Cheapest`].
@@ -589,6 +591,7 @@ impl Default for Anthropic {
             api_key: None,
             base_url: "https://api.anthropic.com/v1".to_owned(),
             version: "2023-06-01".to_owned(),
+            headers: BTreeMap::new(),
             default_model: "claude-sonnet-5-5".to_owned(),
             cheapest_model: "claude-haiku-5-5".to_owned(),
             smartest_model: "claude-fable-5-2".to_owned(),
@@ -617,6 +620,7 @@ impl Anthropic {
                 .get::<String>("ANTHROPIC_VERSION")
                 .filter(|v| !v.is_empty())
                 .unwrap_or(defaults.version),
+            headers: BTreeMap::new(),
             default_model: env
                 .get::<String>("ANTHROPIC_MODEL")
                 .filter(|m| !m.is_empty())
@@ -653,6 +657,13 @@ impl Anthropic {
         self
     }
 
+    /// Add an extra HTTP header sent with every request, such as `anthropic-beta`.
+    #[must_use]
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+
     /// Set the default model ID.
     #[must_use]
     pub fn default_model(mut self, model: impl Into<String>) -> Self {
@@ -682,6 +693,7 @@ impl fmt::Debug for Anthropic {
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .field("base_url", &self.base_url)
             .field("version", &self.version)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("default_model", &self.default_model)
             .field("cheapest_model", &self.cheapest_model)
             .field("smartest_model", &self.smartest_model)

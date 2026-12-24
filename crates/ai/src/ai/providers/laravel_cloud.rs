@@ -40,6 +40,7 @@ impl LaravelCloudProvider {
             api_key: config.api_key.clone(),
             base_url: format!("{root}/v1/anthropic/v1"),
             version: config.version.clone(),
+            headers: config.headers.clone(),
             default_model: config.default_model.clone(),
             cheapest_model: config.cheapest_model.clone(),
             smartest_model: config.smartest_model.clone(),
@@ -58,8 +59,7 @@ impl LaravelCloudProvider {
             ..OpenAi::default()
         };
 
-        let anthropic =
-            AnthropicProvider::for_laravel_cloud(name, anthropic_config, config.anthropic_beta, config.headers.clone());
+        let anthropic = AnthropicProvider::for_laravel_cloud(name, anthropic_config, config.anthropic_beta);
         let open_responses = OpenAiProvider::for_laravel_cloud(name, openai_config, config.headers);
 
         Self {
