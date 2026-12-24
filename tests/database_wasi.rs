@@ -629,10 +629,14 @@ async fn wasi_statements_in_one_query_take_their_own_bindings() -> laravel::Resu
             assert!(is_unique_violation(&error), "{error}");
             assert_eq!(notes().await?.len(), if batch_only { 3 } else { 2 });
 
-            let switched = db::query!("PRAGMA foreign_keys = OFF; SELECT 1")
-                .select_result_sets()
-                .await;
-            assert_eq!(switched.is_err(), batch_only);
+            for sql in [
+                "PRAGMA foreign_keys = OFF; SELECT 1",
+                "-- off\nPRAGMA foreign_keys = OFF",
+                "PRAGMA foreign_keys(OFF)",
+            ] {
+                let switched = db::default_connection()?.query(sql).select_result_sets().await;
+                assert_eq!(switched.is_err(), batch_only, "{sql}");
+            }
 
             let changed = db::default_connection()?
                 .query("INSERT INTO notes (id, body) VALUES (?, ?); UPDATE notes SET body = ? WHERE id = ?; -- done")

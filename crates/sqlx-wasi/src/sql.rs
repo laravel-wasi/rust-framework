@@ -16,6 +16,7 @@ enum SqlToken {
     LParen,
     RParen,
     Comma,
+    Equals,
     /// `?`, or `?5` with its number.
     Parameter(Option<usize>),
     /// `:id`, `@id`, or `$id`.
@@ -41,6 +42,18 @@ pub fn parameter_count(sql: &str) -> usize {
     }
 
     highest
+}
+
+/// Whether a statement turns foreign keys on or off, as `PRAGMA foreign_keys = OFF` and
+/// `PRAGMA foreign_keys(0)` do, rather than reads the setting.
+#[must_use]
+pub fn switches_foreign_keys(sql: &str) -> bool {
+    let tokens = collect_sql_tokens(sql);
+    let mut tokens = tokens.iter();
+
+    matches!(tokens.next(), Some(SqlToken::Word(word)) if word == "PRAGMA")
+        && tokens.any(|token| matches!(token, SqlToken::Word(word) if word == "FOREIGN_KEYS"))
+        && matches!(tokens.next(), Some(SqlToken::Equals | SqlToken::LParen))
 }
 
 /// Classify a SQL statement for batch-only transaction handling.
@@ -210,6 +223,11 @@ fn collect_sql_tokens(sql: &str) -> Vec<SqlToken> {
             }
             b',' => {
                 tokens.push(SqlToken::Comma);
+                i += 1;
+                continue;
+            }
+            b'=' => {
+                tokens.push(SqlToken::Equals);
                 i += 1;
                 continue;
             }
@@ -438,6 +456,24 @@ mod tests {
             ("SELECT '?', \"a?\", `b?`, [c?], ':d', ? -- ?\n, ? /* :e */", 2),
         ] {
             assert_eq!(parameter_count(sql), count, "{sql}");
+        }
+    }
+
+    #[test]
+    fn switching_foreign_keys_is_told_from_reading_them() {
+        for (sql, switches) in [
+            ("PRAGMA foreign_keys = OFF", true),
+            ("pragma foreign_keys=0", true),
+            ("PRAGMA foreign_keys(ON)", true),
+            ("PRAGMA main.\"foreign_keys\" = 1", true),
+            ("-- off?\n/* yes */ PRAGMA foreign_keys = OFF", true),
+            ("PRAGMA foreign_keys", false),
+            ("PRAGMA foreign_key_list(notes)", false),
+            ("PRAGMA defer_foreign_keys = ON", false),
+            ("PRAGMA table_info(foreign_keys)", false),
+            ("SELECT 'PRAGMA foreign_keys = OFF'", false),
+        ] {
+            assert_eq!(switches_foreign_keys(sql), switches, "{sql}");
         }
     }
 

@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use sqlx_wasi::{
     BatchTxStmt, SqlError, SqlQueryResult, SqlStatement, SqlTransport, SqlValue, WasiConnectOptions,
-    classify_batch_tx_statement, parameter_count, split_sql_statements,
+    classify_batch_tx_statement, parameter_count, split_sql_statements, switches_foreign_keys,
 };
 use uuid::Uuid;
 
@@ -191,7 +191,8 @@ impl WasiConn {
     }
 
     /// Run each statement of `sql`. A batch-only transport runs several of them as a whole, which gives
-    /// them the transaction that it can't hold open.
+    /// them the transaction that it can't hold open. No statement fails for that: D1 runs one that's
+    /// alone in a transaction too.
     async fn run_all(&mut self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlQueryResult>, DatabaseError> {
         let statements = bind_statements(sql, params)?;
         if statements.len() > 1 && self.transaction_depth == 0 && !self.transport.supports_interactive_transactions() {
@@ -297,8 +298,7 @@ impl WasiConn {
 }
 
 fn refuse_foreign_keys_switch(sql: &str) -> Result<(), DatabaseError> {
-    let lower = sql.trim().to_ascii_lowercase();
-    if lower.starts_with("pragma foreign_keys") && lower.contains('=') {
+    if switches_foreign_keys(sql) {
         return Err(DatabaseError::Protocol(
             "batch-only WASI SQL transports cannot toggle `PRAGMA foreign_keys` across round-trips".into(),
         ));
