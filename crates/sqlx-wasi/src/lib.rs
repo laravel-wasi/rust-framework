@@ -11,7 +11,7 @@ mod transport;
 
 pub use memory::MemorySqlTransport;
 pub use options::WasiConnectOptions;
-pub use sql::{BatchTxStmt, classify_batch_tx_statement, split_sql_statements};
+pub use sql::{BatchTxStmt, classify_batch_tx_statement, parameter_count, split_sql_statements};
 pub use transport::{
     SqlError, SqlQueryResult, SqlRow, SqlStatement, SqlTransport, SqlValue, get_transport, register_transport,
     unregister_transport,

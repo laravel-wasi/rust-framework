@@ -16,6 +16,19 @@ enum SqlToken {
     LParen,
     RParen,
     Comma,
+    /// `?`, or `?5` with its number.
+    Parameter(Option<usize>),
+}
+
+/// How many `?` and `?5` parameters a statement takes, numbered as SQLite does: `?5` is the fifth, and
+/// a `?` comes after the highest one before it. Named parameters, such as `:id`, aren't counted.
+#[must_use]
+pub fn parameter_count(sql: &str) -> usize {
+    collect_sql_tokens(sql).iter().fold(0, |highest, token| match token {
+        SqlToken::Parameter(None) => highest + 1,
+        SqlToken::Parameter(Some(number)) => highest.max(*number),
+        _ => highest,
+    })
 }
 
 /// Classify a SQL statement for batch-only transaction handling.
@@ -190,6 +203,15 @@ fn collect_sql_tokens(sql: &str) -> Vec<SqlToken> {
             }
             _ => {}
         }
+        if b == b'?' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            tokens.push(SqlToken::Parameter(sql[start..i].parse().ok()));
+            continue;
+        }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -204,7 +226,8 @@ fn collect_sql_tokens(sql: &str) -> Vec<SqlToken> {
 }
 
 /// Split semicolon-separated SQL statements while respecting quotes, comments, and
-/// `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ...; END` bodies.
+/// `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ...; END` bodies. Comments after the last semicolon are
+/// left out: they aren't a statement, and D1 refuses them as one.
 #[must_use]
 pub fn split_sql_statements(sql: &str) -> Vec<&str> {
     let bytes = sql.as_bytes();
@@ -218,6 +241,7 @@ pub fn split_sql_statements(sql: &str) -> Vec<&str> {
     let mut in_line_comment = false;
     let mut in_block_comment = false;
     let mut stmt_words: Vec<String> = Vec::new();
+    let mut only_comments = true;
     let mut in_trigger_body = false;
     let mut case_depth: usize = 0;
 
@@ -301,6 +325,9 @@ pub fn split_sql_statements(sql: &str) -> Vec<&str> {
             i += 2;
             continue;
         }
+        if b != b';' && !b.is_ascii_whitespace() {
+            only_comments = false;
+        }
         if b == b'\'' {
             in_single = true;
             i += 1;
@@ -350,18 +377,52 @@ pub fn split_sql_statements(sql: &str) -> Vec<&str> {
         }
         if b == b';' && !in_trigger_body {
             let chunk = sql[start..i].trim();
-            if !chunk.is_empty() {
+            if !only_comments && !chunk.is_empty() {
                 statements.push(chunk);
             }
             start = i + 1;
             stmt_words.clear();
+            only_comments = true;
         }
         i += 1;
     }
 
     let tail = sql[start..].trim();
-    if !tail.is_empty() {
+    if !only_comments && !tail.is_empty() {
         statements.push(tail);
     }
     statements
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameters_are_counted_as_sqlite_numbers_them() {
+        for (sql, count) in [
+            ("SELECT 1", 0),
+            ("SELECT ?, ? WHERE a = ?", 3),
+            ("SELECT ?2, ?1, ?2", 2),
+            ("SELECT ?3, ?", 4),
+            ("SELECT '?', \"a?\", `b?`, [c?], ? -- ?\n, ? /* ? */", 2),
+        ] {
+            assert_eq!(parameter_count(sql), count, "{sql}");
+        }
+    }
+
+    #[test]
+    fn pieces_that_are_only_comments_arent_statements() {
+        for (sql, statements) in [
+            ("SELECT 1; -- one", &["SELECT 1"][..]),
+            ("/* first */; SELECT 1;\n-- then\n/* no more; */", &["SELECT 1"]),
+            (
+                "-- why\nSELECT 1 /* one */; 'odd'",
+                &["-- why\nSELECT 1 /* one */", "'odd'"],
+            ),
+            ("-- nothing", &[]),
+        ] {
+            assert_eq!(split_sql_statements(sql), statements, "{sql}");
+        }
+    }
 }

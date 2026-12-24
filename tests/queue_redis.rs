@@ -8,7 +8,7 @@ use laravel::config::redis::ConnectionConfig;
 use laravel::container::Inject;
 use laravel::foundation::ApplicationBuilder;
 use laravel::queue::Queueable;
-use laravel::queue::{Attempt, QueueSizes, job};
+use laravel::queue::{Attempt, QueueSizes, TickOptions, TickReport, job};
 use laravel::redis::{RedisManager, client};
 use laravel::testing::{MakesConsoleRequests, TestCommandResult};
 use laravel::time::{Timestamp, ToSpan};
@@ -75,6 +75,24 @@ impl Hold {
     }
 }
 
+/// Breaks on its first attempt, and then takes until the gate opens.
+#[derive(Queueable)]
+struct Long;
+
+#[job(name = "redis.long", tries = 2)]
+impl Long {
+    async fn handle(self, gate: Inject<Gate>, records: Inject<Records>, attempt: &Attempt) -> laravel::Result<()> {
+        records.push(format!("long started as attempt {}", attempt.number()));
+        if attempt.number() == 1 {
+            return Err(laravel::abort_with(500, "long broke"));
+        }
+        let _ = gate.0.subscribe().wait_for(|open| *open > 0).await;
+        records.push("long finished");
+
+        Ok(())
+    }
+}
+
 const NOW: i64 = 1_800_000_000;
 const NOW_MS: i64 = NOW * 1000;
 
@@ -115,6 +133,18 @@ async fn work(app: &Application, options: &str) -> TestCommandResult {
     )
     .await
     .expect("the worker should stop once no job is available")
+}
+
+async fn tick(app: &Application, max_time_ms: u64, max_jobs: u64) -> TickReport {
+    let options = TickOptions {
+        max_time_ms,
+        max_jobs,
+        ..TickOptions::default()
+    };
+
+    app.scope(async || laravel::queue::work_tick(options).await)
+        .await
+        .unwrap()
 }
 
 async fn dispatch<J: laravel::queue::Job>(app: &Application, job: J) {
@@ -426,6 +456,47 @@ async fn a_lapsed_reservation_goes_to_another_worker_and_the_first_leaves_the_jo
     let (first, ()) = tokio::join!(first, others);
     first.assert_successful();
     assert_eq!(records(&app).await, ["hold ran as attempt 1", "hold ran as attempt 2"]);
+    assert_eq!(state(&app, &queue).await, empty());
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn a_job_a_tick_hands_back_goes_first_and_keeps_its_attempts() {
+    let (app, queue) = application(None);
+    dispatch(&app, Long).await;
+    dispatch(&app, Note("short".into())).await;
+    let broken = tick(&app, 20_000, 1).await;
+    assert_eq!((broken.processed, broken.failed), (1, 0));
+    dispatch(&app, Note("last".into())).await;
+
+    let cut_short = tick(&app, 300, 10).await;
+    assert_eq!((cut_short.processed, cut_short.failed), (1, 0));
+    assert!(cut_short.remaining_hint);
+    assert_eq!(
+        state(&app, &queue).await,
+        State {
+            available: named(["redis.long", "last"]),
+            attempts: attempts([("redis.long", 1)]),
+            payloads: 2,
+            notify: 2,
+            ..empty()
+        }
+    );
+
+    app.resolve::<Gate>().await.0.send_replace(1);
+    let finished = tick(&app, 20_000, 10).await;
+    assert_eq!((finished.processed, finished.failed), (2, 0));
+    assert_eq!(
+        records(&app).await,
+        [
+            "long started as attempt 1",
+            "short as attempt 1",
+            "long started as attempt 2",
+            "long started as attempt 2",
+            "long finished",
+            "last as attempt 1",
+        ]
+    );
     assert_eq!(state(&app, &queue).await, empty());
 }
 

@@ -10,9 +10,10 @@ use laravel::config::queue::{ConnectionConfig as QueueConfig, DatabaseFailedJobs
 use laravel::container::Inject;
 use laravel::db;
 use laravel::queue::events::JobOutcome;
-use laravel::queue::{self, Attempt, DeliveryAction, Queueable, TickOptions, job};
+use laravel::queue::{self, Attempt, BatchId, DeliveryAction, Queueable, TickOptions, callback, job};
+use laravel::testing::MakesConsoleRequests;
 use laravel::time::ToSpan;
-use sqlx_wasi::{MemorySqlTransport, SqlTransport};
+use sqlx_wasi::{MemorySqlTransport, SqlError, SqlQueryResult, SqlStatement, SqlTransport, SqlValue};
 
 const TEST_APP_KEY_B64: &str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
@@ -86,11 +87,17 @@ impl WasiAlwaysFailJob {
 }
 
 fn build_app(transport_name: &'static str, batch_only: bool) -> (Application, Log) {
-    let transport: Arc<dyn SqlTransport> = if batch_only {
-        Arc::new(MemorySqlTransport::batch_only())
-    } else {
-        Arc::new(MemorySqlTransport::new())
-    };
+    build_app_on(
+        transport_name,
+        if batch_only {
+            Arc::new(D1Transport::new())
+        } else {
+            Arc::new(MemorySqlTransport::new())
+        },
+    )
+}
+
+fn build_app_on(transport_name: &'static str, transport: Arc<dyn SqlTransport>) -> (Application, Log) {
     let log = Log::default();
     let log_for_app = log.clone();
 
@@ -484,37 +491,355 @@ impl WasiSlowJob {
     }
 }
 
+async fn create_batch_tables() -> laravel::Result<()> {
+    let conn = db::default_connection()?;
+    conn.query(
+        "CREATE TABLE job_batches (
+            id VARCHAR(36) PRIMARY KEY,
+            name VARCHAR(255),
+            total_jobs INTEGER NOT NULL,
+            pending_jobs INTEGER NOT NULL,
+            failed_jobs INTEGER NOT NULL,
+            options TEXT NOT NULL,
+            created_at TIMESTAMP(6) NOT NULL,
+            cancelled_at TIMESTAMP(6),
+            finished_at TIMESTAMP(6)
+        )",
+    )
+    .statement()
+    .await?;
+    conn.query(
+        "CREATE TABLE job_batch_jobs (
+            batch_id VARCHAR(36) NOT NULL,
+            job_id VARCHAR(36) NOT NULL,
+            status VARCHAR(32) NOT NULL,
+            PRIMARY KEY (batch_id, job_id)
+        )",
+    )
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// A stand-in for Cloudflare D1: batch-only, at most 100 parameters to a statement, and on request a
+/// write to the batch tables that fails, as when D1 loses its connection to the database.
+#[derive(Debug)]
+struct D1Transport {
+    inner: MemorySqlTransport,
+    /// How many of those writes still succeed before the one that fails.
+    writes_left: Mutex<Option<usize>>,
+}
+
+impl D1Transport {
+    fn new() -> Self {
+        Self {
+            inner: MemorySqlTransport::batch_only(),
+            writes_left: Mutex::new(None),
+        }
+    }
+
+    fn fail_after(&self, writes: usize) {
+        *self.writes_left.lock().unwrap() = Some(writes);
+    }
+
+    fn has_failed(&self) -> bool {
+        self.writes_left.lock().unwrap().is_none()
+    }
+
+    fn check(&self, sql: &str, params: usize) -> Result<(), SqlError> {
+        if params > 100 {
+            return Err(SqlError::Query(format!("D1_ERROR: too many SQL variables: {params}")));
+        }
+        let writes = !sql.trim_start().to_ascii_lowercase().starts_with("select");
+        let mut left = self.writes_left.lock().unwrap();
+        if !writes || !sql.contains("job_batch") {
+            return Ok(());
+        }
+        if *left == Some(0) {
+            *left = None;
+            return Err(SqlError::Io("D1_ERROR: Network connection lost.".into()));
+        }
+        *left = left.map(|left| left - 1);
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl SqlTransport for D1Transport {
+    async fn execute(&self, statement: &str, params: &[SqlValue]) -> Result<SqlQueryResult, SqlError> {
+        self.check(statement, params.len())?;
+        self.inner.execute(statement, params).await
+    }
+
+    async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<SqlQueryResult>, SqlError> {
+        for statement in statements {
+            self.check(&statement.sql, statement.params.len())?;
+        }
+        self.inner.batch(statements).await
+    }
+
+    fn supports_interactive_transactions(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Queueable)]
+struct WasiRetriedJob;
+
+#[job(name = "wasi.retried", tries = 2)]
+impl WasiRetriedJob {
+    async fn handle(self, log: Inject<Log>) {
+        log.push("ran");
+    }
+}
+
+#[derive(Queueable)]
+struct WasiBatchNote;
+
+#[callback]
+impl WasiBatchNote {
+    async fn then(self, log: Inject<Log>) {
+        log.push("then");
+    }
+
+    async fn catch(self, _error: &laravel::Error, log: Inject<Log>) {
+        log.push("catch");
+    }
+
+    async fn finally(self, log: Inject<Log>) {
+        log.push("finally");
+    }
+}
+
+#[tokio::test]
+async fn wasi_batch_only_batch_finishes_whichever_write_about_a_succeeded_job_fails() -> laravel::Result<()> {
+    for failing in 0.. {
+        let transport = Arc::new(D1Transport::new());
+        let (app, log) = build_app_on(
+            "queue-wasi-batch-fault",
+            Arc::clone(&transport) as Arc<dyn SqlTransport>,
+        );
+        let done = app
+            .scope(async || {
+                create_queue_tables().await?;
+                create_batch_tables().await?;
+                let id = queue::batch([WasiRetriedJob])
+                    .then(WasiBatchNote)
+                    .catch(WasiBatchNote)
+                    .finally(WasiBatchNote)
+                    .await?;
+
+                transport.fail_after(failing);
+                while queue::work_tick(TickOptions::default()).await?.processed > 0 {}
+
+                Ok::<_, laravel::Error>(queue::find_batch(id).await?.expect("the batch exists"))
+            })
+            .await?;
+        if !transport.has_failed() {
+            assert_eq!(log.all(), ["ran", "then", "finally"], "with no write failing");
+            assert!(failing > 0, "recording a job writes to the batch tables");
+            return Ok(());
+        }
+
+        assert!(done.is_finished(), "after write {failing} failed: {done:?}");
+        assert_eq!(
+            (done.pending_jobs(), done.failed_jobs()),
+            (0, 0),
+            "after write {failing} failed"
+        );
+        assert_eq!(
+            log.all(),
+            ["ran", "ran", "then", "finally"],
+            "after write {failing} failed"
+        );
+    }
+
+    Ok(())
+}
+
+/// Fails for good until the log says it's repaired. Then it succeeds and adds a job to its chain.
+#[derive(Queueable)]
+struct WasiBrokenJob;
+
+#[job(name = "wasi.broken")]
+impl WasiBrokenJob {
+    async fn handle(self, log: Inject<Log>, attempt: &Attempt) -> laravel::Result<()> {
+        if !log.all().contains(&"repaired".to_owned()) {
+            return Err(laravel::abort_with(500, "broken"));
+        }
+        attempt.append_to_chain([WasiRecordJob { label: "added".into() }]);
+        Ok(())
+    }
+}
+
+/// Take the queue's jobs off it, to deliver them by hand.
+async fn take_payloads() -> laravel::Result<Vec<String>> {
+    let jobs = db::default_connection()?.table("jobs");
+    let payloads = jobs.clone().order_by("id").pluck("payload").await?;
+    jobs.delete().await?;
+    Ok(payloads)
+}
+
+async fn deliver(payload: &str) -> laravel::Result<JobOutcome> {
+    let delivered = queue::process_delivery("database", "default", payload.into(), 1).await?;
+    Ok(delivered.outcome)
+}
+
+/// The batch's total, pending, and failed jobs, and whether it's finished.
+async fn progress(id: BatchId) -> laravel::Result<(u64, u64, u64, bool)> {
+    let batch = queue::find_batch(id).await?.expect("the batch exists");
+    Ok((
+        batch.total_jobs(),
+        batch.pending_jobs(),
+        batch.failed_jobs(),
+        batch.is_finished(),
+    ))
+}
+
+async fn exercise_batches(transport_name: &'static str, batch_only: bool) -> laravel::Result<()> {
+    let (app, log) = build_app(transport_name, batch_only);
+    app.scope(async || {
+        create_queue_tables().await?;
+        create_batch_tables().await?;
+        let record = |label: usize| WasiRecordJob {
+            label: label.to_string(),
+        };
+
+        // A job that fails for good skips the rest of its chain...
+        let id = queue::batch([queue::chain(WasiBrokenJob).then([record(1), record(2)])])
+            .allow_failures()
+            .then(WasiBatchNote)
+            .catch(WasiBatchNote)
+            .finally(WasiBatchNote)
+            .await?;
+        let payloads = take_payloads().await?;
+        assert_eq!(deliver(&payloads[0]).await?, JobOutcome::Failed);
+        assert_eq!(progress(id).await?, (3, 1, 1, true));
+        assert_eq!(log.all(), ["catch", "finally"]);
+
+        // ...and brings it back when a retry succeeds, along with the job it adds.
+        log.push("repaired");
+        assert_eq!(deliver(&payloads[0]).await?, JobOutcome::Succeeded);
+        assert_eq!(progress(id).await?, (4, 3, 0, false));
+        assert_eq!(queue::work_tick(TickOptions::default()).await?.processed, 3);
+        assert_eq!(progress(id).await?, (4, 0, 0, true));
+        let ran = |label: &str| format!("{label}@database/default#1");
+        assert_eq!(
+            log.all().split_off(3),
+            [&ran("1"), &ran("2"), &ran("added"), "then", "finally"]
+        );
+
+        // A job that's delivered twice counts once, and the callbacks run once.
+        let id = queue::batch([record(1), record(2)])
+            .then(WasiBatchNote)
+            .finally(WasiBatchNote)
+            .await?;
+        let payloads = take_payloads().await?;
+        let before = log.all().len();
+        for (payload, left) in [
+            (&payloads[0], 1),
+            (&payloads[0], 1),
+            (&payloads[1], 0),
+            (&payloads[1], 0),
+        ] {
+            assert_eq!(deliver(payload).await?, JobOutcome::Succeeded);
+            assert_eq!(progress(id).await?, (2, left, 0, left == 0));
+        }
+        assert_eq!(
+            log.all().split_off(before),
+            [&ran("1"), &ran("1"), &ran("2"), "then", "finally", &ran("2")]
+        );
+
+        // A cancelled batch skips its jobs and finishes without its `then` callbacks.
+        let id = queue::batch([record(1), record(2)])
+            .then(WasiBatchNote)
+            .finally(WasiBatchNote)
+            .await?;
+        let before = log.all().len();
+        queue::cancel_batch(id).await?;
+        assert_eq!(queue::work_tick(TickOptions::default()).await?.processed, 2);
+        assert_eq!(progress(id).await?, (2, 0, 0, true));
+        assert_eq!(log.all().split_off(before), ["finally"]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_batches_count_their_jobs_interactive() -> laravel::Result<()> {
+    exercise_batches("queue-wasi-batches-interactive", false).await
+}
+
+#[tokio::test]
+async fn wasi_batches_count_their_jobs_batch_only() -> laravel::Result<()> {
+    exercise_batches("queue-wasi-batches-batch-only", true).await
+}
+
+#[tokio::test]
+async fn wasi_batch_only_batch_skips_and_brings_back_more_jobs_than_a_statement_can_name() -> laravel::Result<()> {
+    let (app, log) = build_app("queue-wasi-batch-long-chain", true);
+    app.scope(async || {
+        create_queue_tables().await?;
+        create_batch_tables().await?;
+        let rest: Vec<_> = (0..110)
+            .map(|label| WasiRecordJob {
+                label: label.to_string(),
+            })
+            .collect();
+        let id = queue::batch([queue::chain(WasiBrokenJob).then(rest)])
+            .allow_failures()
+            .await?;
+        let payloads = take_payloads().await?;
+
+        assert_eq!(deliver(&payloads[0]).await?, JobOutcome::Failed);
+        assert_eq!(progress(id).await?, (111, 1, 1, true));
+        log.push("repaired");
+        assert_eq!(deliver(&payloads[0]).await?, JobOutcome::Succeeded);
+        assert_eq!(progress(id).await?, (112, 111, 0, false));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_batch_only_prunes_many_batches_and_counts_them() -> laravel::Result<()> {
+    let (app, _log) = build_app("queue-wasi-batch-prune", true);
+    app.freeze_time();
+    app.scope(async || {
+        create_queue_tables().await?;
+        create_batch_tables().await?;
+        // More than D1 takes the IDs of in one statement...
+        for _ in 0..101 {
+            queue::batch(Vec::<WasiRecordJob>::new()).await?;
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.travel(Duration::from_hours(25));
+
+    app.command("queue:prune-batches")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("101 finished batches deleted.");
+
+    app.scope(async || {
+        let left: i64 = db::default_connection()?
+            .table("job_batches")
+            .count()
+            .await?
+            .try_into()?;
+        assert_eq!(left, 0);
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn wasi_batch_only_add_and_cancel_on_failure() -> laravel::Result<()> {
     let (app, log) = build_app("queue-wasi-batch-add-cancel", true);
     app.scope(async || {
         create_queue_tables().await?;
-        let conn = db::default_connection()?;
-        conn.query(
-            "CREATE TABLE job_batches (
-                id VARCHAR(36) PRIMARY KEY,
-                name VARCHAR(255),
-                total_jobs INTEGER NOT NULL,
-                pending_jobs INTEGER NOT NULL,
-                failed_jobs INTEGER NOT NULL,
-                options TEXT NOT NULL,
-                created_at TIMESTAMP(6) NOT NULL,
-                cancelled_at TIMESTAMP(6),
-                finished_at TIMESTAMP(6)
-            )",
-        )
-        .statement()
-        .await?;
-        conn.query(
-            "CREATE TABLE job_batch_jobs (
-                batch_id VARCHAR(36) NOT NULL,
-                job_id VARCHAR(36) NOT NULL,
-                status VARCHAR(32) NOT NULL,
-                PRIMARY KEY (batch_id, job_id)
-            )",
-        )
-        .statement()
-        .await?;
+        create_batch_tables().await?;
 
         let batch_id = queue::batch([WasiBatchAdderJob {
             label: "b1".into(),

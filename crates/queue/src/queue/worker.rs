@@ -64,7 +64,19 @@ pub struct TickOptions {
     /// Maximum number of jobs to process in this tick (default: 10).
     #[serde(default = "default_tick_max_jobs")]
     pub max_jobs: u64,
-    /// Maximum time budget for starting new jobs in this tick, in milliseconds (default: 20_000).
+    /// How long this tick may start and run jobs, in milliseconds (default: 20_000).
+    ///
+    /// A job still running by then is stopped. The tick's first job has timed out, since the next tick
+    /// would give it no more time, and a later one goes back to its queue for the next tick. On an SQS
+    /// FIFO queue or a `cloud` connection, a job that goes back has used an attempt, so allow jobs there
+    /// 2 `tries` or more.
+    ///
+    /// Allow more than the longest job takes, along with the time the connection waits for a job, such as
+    /// a Redis connection's `block_for`. A long job that other queues' jobs keep running ahead of may go
+    /// back again and again, so give it a tick of its own.
+    ///
+    /// A tick can outlast this time: a job that fails for good then runs its `failed` hook, for up to as
+    /// long again. So stay well below the time the platform allows a request.
     #[serde(default = "default_tick_max_time_ms")]
     pub max_time_ms: u64,
 }
@@ -250,9 +262,9 @@ impl Worker {
     /// Process a reserved job with an optional remaining tick budget.
     ///
     /// When `defer_on_budget` is `true` and the job exceeds `budget` (where `budget` is shorter
-    /// than the job's own timeout), the job is returned to the queue via [`ErasedJob::unreserve`]
-    /// without consuming an attempt and `Ok(None)` is returned so the caller can stop the tick
-    /// cleanly instead of falsely failing a healthy job.
+    /// than the job's own timeout), the job is returned to the queue via [`ErasedJob::unreserve`],
+    /// without consuming an attempt where the driver can, and `Ok(None)` is returned so the caller can
+    /// stop the tick cleanly instead of falsely failing a healthy job.
     pub(crate) async fn process_with_budget(
         &self,
         job: Reserved,
@@ -290,7 +302,7 @@ impl Worker {
 
         async {
             let Some((outcome, context)) = run.attempt().await else {
-                let _ = job.unreserve().await;
+                self.hand_back(&job).await;
                 return Ok(None);
             };
             let settled = run.settle(outcome, context.as_ref()).await;
@@ -382,6 +394,31 @@ impl Worker {
     #[cfg(not(feature = "database"))]
     #[expect(clippy::unused_async, reason = "the same signature as with a database")]
     async fn record(&self, _job: &Reserved, _id: JobId, _error: &Error) {}
+
+    /// Return a job to its queue, for a tick with no time left for it.
+    pub(crate) async fn hand_back(&self, job: &Reserved) {
+        match job.unreserve().instrument(untraced()).await {
+            Ok(reservation) => {
+                if self.finish(reservation) {
+                    tracing::info!(
+                        target: "laravel::queue",
+                        queue = job.queue(),
+                        attempt = job.attempts(),
+                        "The tick had no time left for a job, which went back to its queue"
+                    );
+                }
+            }
+            Err(error) => crate::foundation::telemetry::logging(&error, || {
+                tracing::warn!(
+                    target: "laravel::queue",
+                    queue = job.queue(),
+                    attempt = job.attempts(),
+                    %error,
+                    "A job couldn't go back to its queue as it was, so this attempt may count, and it may wait until its reservation lapses"
+                );
+            }),
+        }
+    }
 
     fn finish(&self, reservation: Reservation) -> bool {
         if reservation == Reservation::Lost {

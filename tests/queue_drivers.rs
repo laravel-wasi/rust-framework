@@ -54,6 +54,29 @@ impl Later {
     }
 }
 
+/// Breaks the first time it starts, outlasts a short tick the second time, and is quick from then on.
+#[derive(Queueable)]
+struct CutShort;
+
+#[job(name = "drivers.cut_short", tries = 3)]
+impl CutShort {
+    async fn handle(self, records: Inject<Records>, attempt: &Attempt) -> laravel::Result<()> {
+        let starts = records
+            .all()
+            .iter()
+            .filter(|record| record.starts_with("cut short"))
+            .count();
+        records.push(format!("cut short started as attempt {}", attempt.number()));
+        match starts {
+            0 => return Err(laravel::abort_with(500, "cut short broke")),
+            1 => tokio::time::sleep(Duration::from_secs(20)).await,
+            _ => records.push("cut short finished"),
+        }
+
+        Ok(())
+    }
+}
+
 #[derive(Queueable)]
 struct Large {
     data: String,
@@ -364,7 +387,7 @@ mod sqs {
     use laravel::config::database::ConnectionConfig as DatabaseConnection;
     use laravel::config::queue::{CloudQueue, SqsOverflow, SqsQueue};
     use laravel::db;
-    use laravel::queue::QueueSizes;
+    use laravel::queue::{QueueSizes, TickOptions};
 
     use super::*;
     use crate::queue::database::create_failed_table;
@@ -688,6 +711,91 @@ mod sqs {
         let failures = failed(&app).await;
         assert_eq!(failures.len(), 1);
         assert!(failures[0].1.contains("attempted more than"), "{}", failures[0].1);
+    }
+
+    async fn tick(app: &Application, max_time_ms: u64) -> (u64, u64) {
+        let options = TickOptions {
+            max_time_ms,
+            ..TickOptions::default()
+        };
+        let report = app
+            .scope(async || laravel::queue::work_tick(options).await)
+            .await
+            .unwrap();
+
+        (report.processed, report.failed)
+    }
+
+    async fn assert_no_jobs_left(client: &Client, url: &str) {
+        for left in [
+            QueueAttributeName::ApproximateNumberOfMessages,
+            QueueAttributeName::ApproximateNumberOfMessagesNotVisible,
+        ] {
+            assert_eq!(count(client, url, left).await, 0);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires LARAVEL_TEST_SQS_ENDPOINT pointing to an SQS emulator"]
+    async fn a_job_a_tick_hands_back_to_sqs_keeps_its_attempts() {
+        let client = client().await;
+        for (name, connection) in [
+            ("handed-back", connection()),
+            ("handed-back-large", connection().overflow(SqsOverflow::new().always())),
+        ] {
+            let directory = crate::support::TempDir::new(&format!("queue-sqs-{name}"));
+            let (name, url) = create_queue(&client, name).await;
+            let app = application(&directory, connection.queue(&name).into()).await;
+            app.scope(async || Flaky { id: 5, failures: 0 }.dispatch().await)
+                .await
+                .unwrap();
+            app.scope(async || CutShort.dispatch().await).await.unwrap();
+
+            assert_eq!(tick(&app, 2_000).await, (2, 0));
+            assert_eq!(tick(&app, 20_000).await, (1, 0));
+            assert_eq!(
+                records(&app).await,
+                [
+                    "flaky 5 ran as attempt 1",
+                    "cut short started as attempt 1",
+                    "cut short started as attempt 2",
+                    "cut short started as attempt 2",
+                    "cut short finished",
+                ]
+            );
+            assert_no_jobs_left(&client, &url).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires LARAVEL_TEST_SQS_ENDPOINT pointing to an SQS emulator"]
+    async fn a_job_a_tick_hands_back_to_an_sqs_fifo_queue_keeps_its_place_and_uses_an_attempt() {
+        let client = client().await;
+        let (name, url) = create_fifo_queue(&client, "handed-back").await;
+        let directory = crate::support::TempDir::new("queue-sqs-handed-back-fifo");
+        let app = application(&directory, connection().queue(&name).into()).await;
+        app.scope(async || {
+            Flaky { id: 5, failures: 0 }.dispatch().await?;
+            CutShort.dispatch().await?;
+            Flaky { id: 6, failures: 0 }.dispatch().await
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(tick(&app, 2_000).await, (2, 0));
+        assert_eq!(tick(&app, 20_000).await, (2, 0));
+        assert_eq!(
+            records(&app).await,
+            [
+                "flaky 5 ran as attempt 1",
+                "cut short started as attempt 1",
+                "cut short started as attempt 2",
+                "cut short started as attempt 3",
+                "cut short finished",
+                "flaky 6 ran as attempt 1",
+            ]
+        );
+        assert_no_jobs_left(&client, &url).await;
     }
 
     #[tokio::test]

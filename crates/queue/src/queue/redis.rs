@@ -12,6 +12,8 @@
 //! | `queues:{name}:attempts` | Hash | How many times each job has been reserved |
 //! | `queues:{name}:notify` | List | A token for each available job, which waiting workers block on |
 
+mod unreserve;
+
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -421,6 +423,10 @@ impl ReservedJob for RedisJob {
         let available_at = (!delay.is_zero()).then(|| unix_millis(crate::clock::system_now(), delay));
 
         self.run_owned(&RELEASE, available_at).await
+    }
+
+    async fn unreserve(&self) -> Result<Reservation> {
+        unreserve::unreserve(self).await
     }
 }
 

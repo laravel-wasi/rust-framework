@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use sqlx_wasi::{
     BatchTxStmt, SqlError, SqlQueryResult, SqlStatement, SqlTransport, SqlValue, WasiConnectOptions,
-    classify_batch_tx_statement, split_sql_statements,
+    classify_batch_tx_statement, parameter_count, split_sql_statements,
 };
 use uuid::Uuid;
 
@@ -148,18 +148,15 @@ impl WasiConn {
     ) -> Result<DriverResult, DatabaseError> {
         let encoded = encode_params(params, time_precision)?;
         if encoded.is_empty() {
-            let statements = split_sql_statements(sql);
-            if statements.len() > 1 {
-                let mut last = DriverResult::default();
-                for stmt in statements {
-                    let res = self.run_statement(stmt, &[]).await?;
-                    last = DriverResult {
-                        rows_affected: res.rows_affected,
-                        last_insert_id: res.last_insert_rowid.map(LastInsertId::Signed),
-                    };
-                }
-                return Ok(last);
+            let mut last = DriverResult::default();
+            for stmt in split_sql_statements(sql) {
+                let res = self.run_statement(stmt, &[]).await?;
+                last = DriverResult {
+                    rows_affected: res.rows_affected,
+                    last_insert_id: res.last_insert_rowid.map(LastInsertId::Signed),
+                };
             }
+            return Ok(last);
         }
         let res = self.run_statement(sql, &encoded).await?;
         Ok(DriverResult {
@@ -189,26 +186,33 @@ impl WasiConn {
         params: &[Value<'static>],
         time_precision: u8,
     ) -> Result<Vec<(Vec<WasiRow>, DriverResult)>, DatabaseError> {
-        let encoded = encode_params(params, time_precision)?;
-        if encoded.is_empty() {
-            let statements = split_sql_statements(sql);
-            let mut sets = Vec::with_capacity(statements.len());
-            for stmt in statements {
-                let res = self.run_statement(stmt, &[]).await?;
+        let statements = bind_statements(sql, encode_params(params, time_precision)?)?;
+        // A batch-only transport gives several statements the transaction it can't hold open for them...
+        let at_once =
+            statements.len() > 1 && self.transaction_depth == 0 && !self.transport.supports_interactive_transactions();
+        let results = if at_once {
+            for statement in &statements {
+                refuse_foreign_keys_switch(&statement.sql)?;
+            }
+            self.transport.batch(&statements).await.map_err(map_sql_error)?
+        } else {
+            let mut results = Vec::with_capacity(statements.len());
+            for statement in &statements {
+                results.push(self.run_statement(&statement.sql, &statement.params).await?);
+            }
+            results
+        };
+
+        Ok(results
+            .into_iter()
+            .map(|res| {
                 let driver_res = DriverResult {
                     rows_affected: res.rows_affected,
                     last_insert_id: res.last_insert_rowid.map(LastInsertId::Signed),
                 };
-                sets.push((extract_rows(res), driver_res));
-            }
-            return Ok(sets);
-        }
-        let res = self.run_statement(sql, &encoded).await?;
-        let driver_res = DriverResult {
-            rows_affected: res.rows_affected,
-            last_insert_id: res.last_insert_rowid.map(LastInsertId::Signed),
-        };
-        Ok(vec![(extract_rows(res), driver_res)])
+                (extract_rows(res), driver_res)
+            })
+            .collect())
     }
 
     pub(crate) async fn query_stream<'a>(
@@ -225,12 +229,7 @@ impl WasiConn {
 
     async fn run_statement(&mut self, sql: &str, params: &[SqlValue]) -> Result<SqlQueryResult, DatabaseError> {
         if !self.transport.supports_interactive_transactions() {
-            let lower = sql.trim().to_ascii_lowercase();
-            if lower.starts_with("pragma foreign_keys") && lower.contains('=') {
-                return Err(DatabaseError::Protocol(
-                    "batch-only WASI SQL transports cannot toggle `PRAGMA foreign_keys` across round-trips".into(),
-                ));
-            }
+            refuse_foreign_keys_switch(sql)?;
             if self.transaction_depth > 0 {
                 match classify_batch_tx_statement(sql) {
                     BatchTxStmt::BufferableWrite => {
@@ -314,6 +313,47 @@ impl WasiConn {
             self.transaction_depth = self.transaction_depth.saturating_sub(1);
         }
     }
+}
+
+fn refuse_foreign_keys_switch(sql: &str) -> Result<(), DatabaseError> {
+    let lower = sql.trim().to_ascii_lowercase();
+    if lower.starts_with("pragma foreign_keys") && lower.contains('=') {
+        return Err(DatabaseError::Protocol(
+            "batch-only WASI SQL transports cannot toggle `PRAGMA foreign_keys` across round-trips".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// The statements of `sql`, each with the parameters it takes.
+fn bind_statements(sql: &str, params: Vec<SqlValue>) -> Result<Vec<SqlStatement>, DatabaseError> {
+    let statements = split_sql_statements(sql);
+    if let [statement] = statements[..] {
+        return Ok(vec![SqlStatement {
+            sql: statement.to_owned(),
+            params,
+        }]);
+    }
+
+    let mut params = params.into_iter();
+    statements
+        .into_iter()
+        .map(|statement| {
+            let count = parameter_count(statement);
+            let params: Vec<_> = params.by_ref().take(count).collect();
+            if params.len() < count {
+                return Err(DatabaseError::Encode(format!(
+                    "not enough parameters for the statement `{statement}`: it takes {count}, and {} are left",
+                    params.len()
+                )));
+            }
+            Ok(SqlStatement {
+                sql: statement.to_owned(),
+                params,
+            })
+        })
+        .collect()
 }
 
 fn extract_rows(res: SqlQueryResult) -> Vec<WasiRow> {

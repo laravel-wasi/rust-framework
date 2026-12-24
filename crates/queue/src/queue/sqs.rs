@@ -1,8 +1,8 @@
 //! The `sqs` driver: jobs in Amazon SQS queues.
 //!
-//! A job's attempt count is its message's receive count, which SQS keeps only approximately. A
-//! release hides the message for its delay, at most until 12 hours after the message was
-//! received, so the job keeps its place and its count.
+//! A job's attempt count is its message's receive count, which SQS keeps only approximately, plus the
+//! attempts its envelope carries from an earlier message. A release hides the message for its delay, at
+//! most until 12 hours after the message was received, so the job keeps its place and its count.
 //!
 //! Each message wraps its payload in an envelope that carries the job's message group. SQS
 //! delays a message by at most 15 minutes, so the driver sends a longer delay in hops of up to
@@ -14,6 +14,8 @@
 //!
 //! An SQS message holds at most 1 MiB. With overflow enabled, the driver stores a larger payload
 //! in a cache store, and the message carries the payload's cache key.
+
+mod unreserve;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -292,19 +294,21 @@ impl Sqs {
             return Ok(Opened::Early { envelope, wait });
         }
 
-        let payload = if envelope.cached {
+        let (payload, cache_key) = if envelope.cached {
             let key = envelope.payload;
-            self.cache()?.get::<String>(&key).await?.unwrap_or_else(|| {
+            let payload = self.cache()?.get::<String>(&key).await?.unwrap_or_else(|| {
                 tracing::warn!(target: "laravel::queue", key, "A queued job's payload is missing from the cache");
                 String::new()
-            })
+            });
+            (payload, Some(key))
         } else {
-            envelope.payload
+            (envelope.payload, None)
         };
 
         Ok(Opened::Due(Reserved {
             payload,
-            attempts: received.max(1),
+            cache_key,
+            attempts: envelope.attempts.saturating_add(received.max(1)),
             received: Instant::now(),
         }))
     }
@@ -494,6 +498,9 @@ pub(crate) struct Envelope {
     pub(crate) group: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) available_at: i64,
+    /// The attempts the job used up in earlier messages, which this one's receive count leaves out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) attempts: u32,
 }
 
 impl Envelope {
@@ -503,6 +510,7 @@ impl Envelope {
             cached: false,
             group: None,
             available_at: 0,
+            attempts: 0,
         }
     }
 
@@ -540,6 +548,8 @@ pub(crate) enum Opened {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Reserved {
     pub(crate) payload: String,
+    /// The cache key that the message holds in place of a large payload.
+    pub(crate) cache_key: Option<String>,
     pub(crate) attempts: u32,
     pub(crate) received: Instant,
 }
@@ -596,6 +606,10 @@ impl ReservedJob for SqsJob {
             )
             .await
             .map(Reservation::held_if)
+    }
+
+    async fn unreserve(&self) -> Result<Reservation> {
+        unreserve::unreserve(self).await
     }
 }
 

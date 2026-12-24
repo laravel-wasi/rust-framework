@@ -554,7 +554,7 @@ impl QueueManager {
             };
             let remaining = max_time.saturating_sub(started.elapsed());
             if remaining.is_zero() {
-                let _ = job.unreserve().await;
+                worker.hand_back(&job).await;
                 break;
             }
             let Some(result) = worker.process_with_budget(job, Some(remaining), processed > 0).await? else {

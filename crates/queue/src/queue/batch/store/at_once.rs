@@ -1,0 +1,278 @@
+//! [`Store::record`] for a transport that can't hold a transaction open, such as Cloudflare D1.
+//!
+//! `record` looks at what each statement changed before it sends the next one, so it needs a
+//! transaction that stays open in between. D1 has none, but it runs a list of statements as a whole:
+//! all of them take effect, or none does. So here each statement works out for itself what to change,
+//! and the batch's row, read before and after them, tells which callbacks are due.
+
+use jiff::Timestamp;
+use uuid::Uuid;
+
+use super::{BATCH_ONLY_CHUNK, Store, count, decode_options};
+use crate::Result;
+use crate::clock::system_timestamp;
+use crate::db::identifier::quote;
+use crate::db::{AssertSqlSafe, FromRow as _, ResultSet, Value};
+use crate::queue::batch::{BatchId, Ended, Reached};
+
+/// A step that jobs take from one status to another, and the counter that follows them.
+///
+/// A failed job still counts as pending, since a retry can finish it.
+struct Step {
+    from: &'static str,
+    to: &'static str,
+    counter: &'static str,
+}
+
+const FAIL: Step = Step {
+    from: "pending",
+    to: "failed",
+    counter: "failed_jobs = failed_jobs +",
+};
+const RETRY: Step = Step {
+    from: "failed",
+    to: "pending",
+    counter: "failed_jobs = failed_jobs -",
+};
+const SUCCEED: Step = Step {
+    from: "pending",
+    to: "succeeded",
+    counter: "pending_jobs = pending_jobs -",
+};
+const SKIP: Step = Step {
+    from: "pending",
+    to: "skipped",
+    counter: "pending_jobs = pending_jobs -",
+};
+const REVIVE: Step = Step {
+    from: "skipped",
+    to: "pending",
+    counter: "pending_jobs = pending_jobs +",
+};
+
+/// The batch's pending jobs, failed jobs, cancellation time, finishing time, and options.
+type State = (i64, i64, Option<Timestamp>, Option<Timestamp>, String);
+
+impl Store {
+    /// [`Store::record`] in one go. A job that's recorded again changes nothing, so when a worker stops
+    /// after the last job is recorded and before it runs the callbacks, or D1's answer is lost, they
+    /// never run, as with every other database.
+    pub(super) async fn record_at_once(
+        &self,
+        id: BatchId,
+        member: Uuid,
+        ended: Ended,
+        rest: &[Uuid],
+        joined: &[Uuid],
+    ) -> Result<Option<Reached>> {
+        let now = system_timestamp();
+        let mut statements = Statements::about(self, id, member);
+
+        statements.read_state();
+        match ended {
+            Ended::Succeeded => {
+                // A job that failed before brings back the rest of its chain, which its failure skipped...
+                statements.take(&REVIVE, rest, Some("failed"));
+                statements.take(&RETRY, &[member], None);
+                statements.join(joined);
+                statements.take(&SUCCEED, &[member], None);
+            }
+            Ended::Failed => {
+                let options: Option<String> = self
+                    .batch(&statements.batch)
+                    .use_write_connection()
+                    .value("options")
+                    .await?;
+                let Some(options) = options else {
+                    return Ok(None);
+                };
+                if !decode_options(&options)?.allow_failures {
+                    statements.cancel(now);
+                }
+                statements.take(&FAIL, &[member], None);
+                statements.take(&SKIP, rest, None);
+            }
+            Ended::Skipped => {
+                statements.take(&SKIP, &[member], None);
+                statements.take(&SKIP, rest, None);
+            }
+        }
+        statements.finish(now);
+        statements.read_state();
+
+        let sets = statements.run().await?;
+        let (Some(before), Some(after)) = (state(sets.first())?, state(sets.last())?) else {
+            return Ok(None);
+        };
+        let (was_pending, was_failed, _, was_finished_at, _) = before;
+        let (pending, failed, cancelled_at, finished_at, options) = after;
+        let reached = Reached {
+            then: cancelled_at.is_none() && was_pending > 0 && pending == 0,
+            catch: was_failed == 0 && failed > 0,
+            finally: was_finished_at.is_none() && finished_at.is_some(),
+            cancelled: cancelled_at.is_some(),
+            options: decode_options(&options)?,
+        };
+
+        Ok((reached.then || reached.catch || reached.finally).then_some(reached))
+    }
+}
+
+fn state(set: Option<&ResultSet>) -> Result<Option<State>> {
+    set.and_then(|set| set.rows.first()).map(State::from_row).transpose()
+}
+
+/// Statements that run as a whole, about how one job of a batch ended.
+struct Statements<'a> {
+    store: &'a Store,
+    batches: String,
+    jobs: String,
+    batch: String,
+    member: String,
+    sql: Vec<String>,
+    values: Vec<Value<'static>>,
+}
+
+impl<'a> Statements<'a> {
+    fn about(store: &'a Store, id: BatchId, member: Uuid) -> Self {
+        let driver = store.connection.driver();
+        Self {
+            store,
+            batches: quote(driver, &store.table),
+            jobs: quote(driver, &store.jobs_table),
+            batch: id.to_string(),
+            member: member.to_string(),
+            sql: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, sql: String, values: impl IntoIterator<Item = Value<'static>>) {
+        self.sql.push(sql);
+        self.values.extend(values);
+    }
+
+    fn read_state(&mut self) {
+        self.push(
+            format!(
+                "SELECT pending_jobs, failed_jobs, cancelled_at, finished_at, options FROM {} WHERE id = ?",
+                self.batches
+            ),
+            [self.batch.clone().into()],
+        );
+    }
+
+    /// Whether the job has `status`, as a condition that binds the batch and the job.
+    fn job_is(&self, status: &str) -> String {
+        format!(
+            "EXISTS (SELECT 1 FROM {} WHERE batch_id = ? AND job_id = ? AND status = '{status}')",
+            self.jobs
+        )
+    }
+
+    /// Take `step` with each of `members` that is where it starts, if the job has the status `when`.
+    fn take(&mut self, step: &Step, members: &[Uuid], when: Option<&str>) {
+        for chunk in members.chunks(BATCH_ONLY_CHUNK) {
+            let mut taking = format!(
+                "batch_id = ? AND status = '{}' AND job_id IN ({})",
+                step.from,
+                vec!["?"; chunk.len()].join(", ")
+            );
+            let mut values: Vec<Value<'static>> = vec![self.batch.clone().into()];
+            values.extend(chunk.iter().map(|member| member.to_string().into()));
+            if let Some(status) = when {
+                taking = format!("{taking} AND {}", self.job_is(status));
+                values.extend([self.batch.clone().into(), self.member.clone().into()]);
+            }
+
+            // The counter goes first, while the jobs it counts still are where the step starts...
+            let (batches, jobs) = (&self.batches, &self.jobs);
+            let count = format!(
+                "UPDATE {batches} SET {} (SELECT COUNT(*) FROM {jobs} WHERE {taking}) WHERE id = ?",
+                step.counter
+            );
+            let take = format!("UPDATE {jobs} SET status = '{}' WHERE {taking}", step.to);
+            self.push(count, [values.clone(), vec![self.batch.clone().into()]].concat());
+            self.push(take, values);
+        }
+    }
+
+    /// Add the jobs that the job chained to itself, unless another run of it was recorded first.
+    fn join(&mut self, joined: &[Uuid]) {
+        if joined.is_empty() {
+            return;
+        }
+        let added = count(joined.len());
+        self.push(
+            format!(
+                "UPDATE {} SET total_jobs = total_jobs + ?, pending_jobs = pending_jobs + ? WHERE id = ? AND {}",
+                self.batches,
+                self.job_is("pending")
+            ),
+            [
+                added.into(),
+                added.into(),
+                self.batch.clone().into(),
+                self.batch.clone().into(),
+                self.member.clone().into(),
+            ],
+        );
+        for job in joined {
+            let jobs = &self.jobs;
+            self.push(
+                format!(
+                    "INSERT INTO {jobs} (batch_id, job_id, status) SELECT batch_id, ?, 'pending' FROM {jobs} \
+                     WHERE batch_id = ? AND job_id = ? AND status = 'pending'"
+                ),
+                [
+                    job.to_string().into(),
+                    self.batch.clone().into(),
+                    self.member.clone().into(),
+                ],
+            );
+        }
+    }
+
+    /// Cancel the batch, if this is the job's first failure.
+    fn cancel(&mut self, now: Timestamp) {
+        self.push(
+            format!(
+                "UPDATE {} SET cancelled_at = ? WHERE id = ? AND cancelled_at IS NULL AND {}",
+                self.batches,
+                self.job_is("pending")
+            ),
+            [
+                now.into(),
+                self.batch.clone().into(),
+                self.batch.clone().into(),
+                self.member.clone().into(),
+            ],
+        );
+    }
+
+    /// Mark the batch as finished when no jobs but failed ones are pending, or else as unfinished.
+    fn finish(&mut self, now: Timestamp) {
+        self.push(
+            format!(
+                "UPDATE {} SET finished_at = CASE WHEN pending_jobs = failed_jobs THEN ? END \
+                 WHERE id = ? AND (finished_at IS NULL) = (pending_jobs = failed_jobs)",
+                self.batches
+            ),
+            [now.into(), self.batch.clone().into()],
+        );
+    }
+
+    async fn run(self) -> Result<Vec<ResultSet>> {
+        let query = self
+            .store
+            .connection
+            .query(AssertSqlSafe(self.sql.join("; ")))
+            .use_write_connection();
+
+        self.values
+            .into_iter()
+            .fold(query, |query, value| query.bind(value))
+            .select_result_sets()
+            .await
+    }
+}

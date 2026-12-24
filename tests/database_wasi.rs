@@ -546,6 +546,90 @@ async fn wasi_batch_only_schema_create_and_drop() -> laravel::Result<()> {
     .await
 }
 
+/// Several statements in one query each take their own bindings, as on SQLite. A batch-only transport
+/// runs them as one transaction, since it can't hold one open for them.
+#[tokio::test]
+async fn wasi_statements_in_one_query_take_their_own_bindings() -> laravel::Result<()> {
+    for (name, transport) in [
+        ("sets-interactive", MemorySqlTransport::new()),
+        ("sets-batch-only", MemorySqlTransport::batch_only()),
+    ] {
+        let batch_only = !transport.supports_interactive_transactions();
+        let transport: Arc<dyn SqlTransport> = Arc::new(transport);
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .with_config(move |config, _| {
+                config.database.default = "sets".into();
+                config.database.connections.insert(
+                    "sets".into(),
+                    ConnectionConfig::wasi_transport(name, Arc::clone(&transport)),
+                );
+            })
+            .create();
+
+        app.scope(async || {
+            db::query!("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL UNIQUE)")
+                .statement()
+                .await?;
+            let notes = async || db::table("notes").order_by("id").pluck::<String>("body").await;
+
+            let sets = db::default_connection()?
+                .query(
+                    "INSERT INTO notes (id, body) VALUES (?, 'why?'), (?, ?); -- not a parameter: ?
+                     INSERT INTO notes (id, body) VALUES (?, ?) /* nor ? */;
+                     SELECT body AS \"body?\" FROM notes WHERE id > ? ORDER BY id; -- and no more",
+                )
+                .bind(1)
+                .bind(2)
+                .bind("second")
+                .bind(3)
+                .bind("third")
+                .bind(1)
+                .select_result_sets()
+                .await?;
+            assert_eq!(
+                sets.iter().map(|set| set.result.rows_affected()).collect::<Vec<_>>(),
+                [2, 1, 0]
+            );
+            let bodies: Vec<String> = sets[2]
+                .rows
+                .iter()
+                .map(|row| row.try_get("body?"))
+                .collect::<laravel::Result<_>>()?;
+            assert_eq!(bodies, ["second", "third"]);
+
+            let error = db::default_connection()?
+                .query("DELETE FROM notes WHERE id = ?; DELETE FROM notes WHERE id = ?")
+                .bind(1)
+                .select_result_sets()
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("not enough parameters"), "{error}");
+            assert_eq!(notes().await?.len(), 3, "no statement runs without its bindings");
+
+            let error = db::default_connection()?
+                .query("DELETE FROM notes WHERE id = ?; INSERT INTO notes (body) VALUES (?)")
+                .bind(1)
+                .bind("third")
+                .select_result_sets()
+                .await
+                .unwrap_err();
+            assert!(is_unique_violation(&error), "{error}");
+            assert_eq!(notes().await?.len(), if batch_only { 3 } else { 2 });
+
+            let switched = db::query!("PRAGMA foreign_keys = OFF; SELECT 1")
+                .select_result_sets()
+                .await;
+            assert_eq!(switched.is_err(), batch_only);
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
 /// A batch-only transport, such as D1's, holds no connection that idling could lose, so the first
 /// query after a pause must not pay for a ping.
 #[tokio::test]
