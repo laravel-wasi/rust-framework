@@ -111,7 +111,7 @@ impl WasiConn {
     }
 
     pub(crate) async fn column_names(&mut self, sql: &str) -> Result<Vec<String>, DatabaseError> {
-        let res = self.run_statement(sql, &[]).await?;
+        let res = self.run_statement(lone_statement(sql)?, &[]).await?;
         Ok(res.columns)
     }
 
@@ -122,7 +122,7 @@ impl WasiConn {
         time_precision: u8,
     ) -> Result<Vec<WasiRow>, DatabaseError> {
         let encoded = encode_params(params, time_precision)?;
-        let res = self.run_statement(sql, &encoded).await?;
+        let res = self.run_statement(lone_statement(sql)?, &encoded).await?;
         Ok(extract_rows(res))
     }
 
@@ -133,7 +133,7 @@ impl WasiConn {
         time_precision: u8,
     ) -> Result<Option<WasiRow>, DatabaseError> {
         let encoded = encode_params(params, time_precision)?;
-        let res = self.run_statement(sql, &encoded).await?;
+        let res = self.run_statement(lone_statement(sql)?, &encoded).await?;
         Ok(extract_rows(res).into_iter().next())
     }
 
@@ -155,7 +155,7 @@ impl WasiConn {
         limit: usize,
     ) -> Result<(Vec<WasiRow>, bool), DatabaseError> {
         let encoded = encode_params(params, time_precision)?;
-        let res = self.run_statement(sql, &encoded).await?;
+        let res = self.run_statement(lone_statement(sql)?, &encoded).await?;
         let modified = !res.rows.is_empty() || res.rows_affected > 0;
         let mut rows = extract_rows(res);
         rows.truncate(limit);
@@ -305,6 +305,21 @@ fn refuse_foreign_keys_switch(sql: &str) -> Result<(), DatabaseError> {
     }
 
     Ok(())
+}
+
+/// The only statement of `sql`, for a query with one result. Native SQLite refuses several there as well,
+/// where a transport may run just the first.
+fn lone_statement(sql: &str) -> Result<&str, DatabaseError> {
+    if !sql.contains(';') {
+        return Ok(sql);
+    }
+    match split_sql_statements(sql)[..] {
+        [] => Ok(sql),
+        [statement] => Ok(statement),
+        _ => Err(DatabaseError::Protocol(format!(
+            "a query that returns rows takes one statement, or several with `select_result_sets`: `{sql}`"
+        ))),
+    }
 }
 
 /// The statements of `sql`, each with the parameters it takes. Several statements have to take all of

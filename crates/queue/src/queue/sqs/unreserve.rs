@@ -49,7 +49,14 @@ async fn swap(sqs: &Sqs, url: &str, receipt: &str, copy: Envelope) -> Result<Res
     }
 
     match sqs.delete(url, receipt).await {
-        Ok(held) => Ok(Reservation::held_if(held)),
+        Ok(true) => Ok(Reservation::Held),
+        Ok(false) => {
+            tracing::warn!(
+                target: "laravel::queue",
+                "A job's reservation lapsed as it went back to its queue in a new message, so the job may run twice"
+            );
+            Ok(Reservation::Lost)
+        }
         Err(error) => {
             crate::foundation::telemetry::logging(&error, || {
                 tracing::warn!(
@@ -140,6 +147,13 @@ mod tests {
                 &[hide],
             ),
             ("SendMessageBatch", "AccessDenied", None, &[hide, send, show]),
+            // Another worker has the message, though the copy is out...
+            (
+                "DeleteMessage",
+                "ReceiptHandleIsInvalid",
+                Some(Reservation::Lost),
+                &[hide, send, delete],
+            ),
             // The copy is out, so the job did go back...
             (
                 "DeleteMessage",

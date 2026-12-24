@@ -72,7 +72,7 @@ pub struct TickOptions {
     ///
     /// On an SQS FIFO queue or a `cloud` connection, going back uses up an attempt, so allow jobs there
     /// more `tries` than they need otherwise. On another SQS queue, the job goes back in a new message
-    /// that replaces the old one, and may run twice if a call to SQS fails in between.
+    /// that replaces the old one, and may run twice if that stops halfway.
     ///
     /// Allow more than the longest job takes, along with the time the connection waits for a job, such as
     /// a Redis connection's `block_for`. A long job that other queues' jobs keep running ahead of may go

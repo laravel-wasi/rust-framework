@@ -598,6 +598,12 @@ async fn wasi_statements_in_one_query_take_their_own_bindings() -> laravel::Resu
                 .collect::<laravel::Result<_>>()?;
             assert_eq!(bodies, ["second", "third"]);
 
+            let last = db::default_connection()?.query("SELECT ?; -- the last one");
+            assert_eq!(last.bind(7).scalar::<i64>().await?, Some(7));
+            let several = db::default_connection()?.query("SELECT ?; SELECT ?");
+            let error = several.bind(7).bind(8).select().await.unwrap_err();
+            assert!(error.to_string().contains("takes one statement"), "{error}");
+
             let error = db::default_connection()?
                 .query("DELETE FROM notes WHERE id = ?; DELETE FROM notes WHERE id = ?")
                 .bind(1)
