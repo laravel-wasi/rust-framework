@@ -66,9 +66,9 @@ pub struct TickOptions {
     pub max_jobs: u64,
     /// How long this tick may start and run jobs, in milliseconds (default: 20_000).
     ///
-    /// A job still running by then is stopped, even if its own timeout is longer. What happens to it next
-    /// depends on when it started. For the tick's first job, this counts as a timeout, because the next
-    /// tick would give it no more time. A later job goes back to its queue, for the next tick.
+    /// A job still running by then is stopped, even if its own timeout is longer. For the tick's first job,
+    /// this counts as a timeout. A later job goes back to its queue, and the next tick runs it from the
+    /// start.
     ///
     /// On an SQS FIFO queue or a `cloud` connection, going back uses up an attempt, so allow jobs there
     /// more `tries` than they need otherwise. On another SQS queue, the job goes back in a new message
@@ -305,7 +305,7 @@ impl Worker {
 
         async {
             let Some((outcome, context)) = run.attempt().await else {
-                self.hand_back(&job).await;
+                self.hand_back(&job, true).await;
                 return Ok(None);
             };
             let settled = run.settle(outcome, context.as_ref()).await;
@@ -398,8 +398,9 @@ impl Worker {
     #[expect(clippy::unused_async, reason = "the same signature as with a database")]
     async fn record(&self, _job: &Reserved, _id: JobId, _error: &Error) {}
 
-    /// Return a job to its queue, for a tick with no time left for it.
-    pub(crate) async fn hand_back(&self, job: &Reserved) {
+    /// Return a job to its queue, for a tick with no time left for it. An `interrupted` job had started,
+    /// and will run from the start again.
+    pub(crate) async fn hand_back(&self, job: &Reserved, interrupted: bool) {
         match job.unreserve().instrument(untraced()).await {
             Ok(reservation) => {
                 if self.finish(reservation) {
@@ -407,6 +408,7 @@ impl Worker {
                         target: "laravel::queue",
                         queue = job.queue(),
                         attempt = job.attempts(),
+                        interrupted,
                         "The tick had no time left for a job, which went back to its queue"
                     );
                 }
