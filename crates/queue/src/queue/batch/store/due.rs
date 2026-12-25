@@ -186,11 +186,19 @@ impl Store {
         }
         // Another worker can be taking them too. This is one statement, so one of the two gets them...
         let notes: Vec<String> = rows.into_iter().map(|(note, _)| note).collect();
-        let taken = self
-            .jobs(&batch)
-            .filter(col("job_id").is_in(&notes) & col("status").lt(until(now)))
-            .update(values! { status: held })
-            .await?;
+        let take = async || {
+            self.jobs(&batch)
+                .filter(col("job_id").is_in(&notes) & col("status").lt(until(now)))
+                .update(values! { status: held })
+                .await
+        };
+        // Outside a transaction, a query whose answer got lost with the connection runs again, and would find
+        // the notes taken, by this worker itself...
+        let taken = if crate::db::supports_interactive_transactions(&self.connection).await? {
+            self.connection.transaction(async |_| take().await).await?
+        } else {
+            take().await?
+        };
         if count(taken) < count(notes.len()) {
             return Ok(Left::Held);
         }

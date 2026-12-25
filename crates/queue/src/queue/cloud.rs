@@ -246,14 +246,15 @@ impl ReservedJob for CloudJob {
 
     async fn unreserve(&self) -> Result<Reservation> {
         let returned = match &self.source {
-            Source::Sqs(job) => job.unreserve().await?,
-            Source::Agent(job) => unreserve::unreserve(job).await?,
+            Source::Sqs(job) => job.unreserve().await,
+            Source::Agent(job) => unreserve::unreserve(job).await,
         };
-        if returned == Reservation::Held {
+        // After an error the job goes back all the same, in its own message, and this run of it is over...
+        if !matches!(returned, Ok(Reservation::Lost)) {
             self.finished("released", timestamp()).await;
         }
 
-        Ok(returned)
+        returned
     }
 
     async fn fail(&self, error: &Error) -> Result<Failed> {

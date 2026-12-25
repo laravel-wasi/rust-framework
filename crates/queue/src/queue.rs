@@ -559,7 +559,7 @@ impl QueueManager {
                     worker.hand_back(&job, false).await;
                     break;
                 }
-                let ticked = worker.process_with_budget(Arc::clone(&job), Some(remaining), processed > 0);
+                let ticked = worker.process_with_budget(Arc::clone(&job), Some(remaining), processed > 0, None);
                 match ticked.await? {
                     worker::Ticked::Processed(result) => {
                         processed += 1;

@@ -228,7 +228,8 @@ pub trait ReservedJob: Send + Sync + 'static {
     /// Return the job to its queue right away, without counting the attempt that this reservation began
     /// where the backend can take it back.
     ///
-    /// A [tick](super::work_tick) returns a job this way when it has no time left for it. By default,
+    /// A [tick](super::work_tick) returns a job this way when it has no time left for it, and any worker one
+    /// that it stops before running, as the callbacks of the job's batch still run elsewhere. By default,
     /// this method [releases](Self::release) the job, so a driver that counts an attempt with each
     /// reservation should override it to take that attempt back.
     ///

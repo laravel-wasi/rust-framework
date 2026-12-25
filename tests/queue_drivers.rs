@@ -379,6 +379,7 @@ async fn connections_using_an_unregistered_driver_stop_the_application() {
 
 #[cfg(all(feature = "sqs", feature = "database-sqlite"))]
 mod sqs {
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use aws_sdk_sqs::Client;
     use aws_sdk_sqs::config::{BehaviorVersion, Credentials, Region};
@@ -1284,6 +1285,81 @@ mod sqs {
             assert_no_jobs_left(&client, &url).await;
             // The job was retried once and handed back once...
             let events = collected(&events, 10).await;
+            assert_eq!(of_type(&events, "released").len(), 2, "{case}: {events:#?}");
+            assert_eq!(results.lock().unwrap().is_empty(), !has_agent, "{case}");
+        }
+    }
+
+    /// An endpoint that passes every call on to the SQS emulator, but new messages only while `accepts` is set.
+    async fn endpoint_that_accepts(accepts: Arc<AtomicBool>) -> String {
+        use axum::http::{HeaderMap, StatusCode, Uri, header};
+
+        let answer = async move |uri: Uri, mut headers: HeaderMap, asked: String| {
+            let call = headers["x-amz-target"].to_str().unwrap();
+            if call.contains("SendMessage") && !accepts.load(Ordering::Relaxed) {
+                return (StatusCode::BAD_REQUEST, r#"{"__type":"AccessDenied"}"#.to_owned());
+            }
+            headers.remove(header::HOST);
+            headers.remove(header::CONTENT_LENGTH);
+            let url = format!("{}{uri}", endpoint().trim_end_matches('/'));
+            let answer = reqwest::Client::new().post(url).headers(headers).body(asked).send();
+            let answer = answer.await.unwrap();
+
+            (answer.status(), answer.text().await.unwrap())
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let router = axum::Router::new().fallback(answer);
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires LARAVEL_TEST_SQS_ENDPOINT pointing to an SQS emulator"]
+    async fn laravel_cloud_hears_of_a_job_that_goes_back_though_sqs_takes_no_copy_of_it() {
+        let client = client().await;
+        for has_agent in [false, true] {
+            let (name, url) = create_queue(&client, "managed-refused").await;
+            let directory = crate::support::TempDir::new("queue-cloud-refused");
+            let socket = directory.join("agent.sock");
+            let results = agent(socket.clone(), url.clone(), false).await;
+            let events_socket = directory.join("events.sock");
+            let events = events(&events_socket);
+            let accepts = Arc::new(AtomicBool::new(true));
+
+            let mut config = serde_json::json!({
+                "driver": "cloud",
+                "connection": { "driver": "sqs", "region": "us-east-1", "key": "test", "secret": "test", "queue": name },
+                "queues": [name],
+            });
+            if has_agent {
+                config["agent"] = serde_json::json!({ "enabled": true, "socket": socket });
+            }
+            let mut cloud: CloudQueue = config.to_string().parse().unwrap();
+            cloud.connection.endpoint = Some(endpoint_that_accepts(Arc::clone(&accepts)).await);
+            cloud.events = format!("unix://{}", events_socket.display());
+            let app = application(&directory, cloud.into()).await;
+            app.scope(async || {
+                Flaky { id: 6, failures: 0 }.dispatch().await?;
+                CutShort.dispatch().await
+            })
+            .await
+            .unwrap();
+            accepts.store(false, Ordering::Relaxed);
+
+            let case = format!("agent: {has_agent}");
+            assert_eq!(tick(&app, 2_000).await, (2, 0), "{case}");
+            // The job was retried once, and went back once, in its own message...
+            assert_eq!(
+                count(&client, &url, QueueAttributeName::ApproximateNumberOfMessages).await,
+                1,
+                "{case}"
+            );
+            let events = collected(&events, 7).await;
+            assert_eq!(of_type(&events, "started").len(), 3, "{case}: {events:#?}");
             assert_eq!(of_type(&events, "released").len(), 2, "{case}: {events:#?}");
             assert_eq!(results.lock().unwrap().is_empty(), !has_agent, "{case}");
         }

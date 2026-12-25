@@ -7,6 +7,7 @@ use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::ConnectionConfig as DbConfig;
 use laravel::config::queue::{ConnectionConfig as QueueConfig, DatabaseFailedJobs, DatabaseQueue, FailedJobs};
+use laravel::console::Signal;
 use laravel::container::Inject;
 use laravel::db;
 use laravel::queue::events::JobOutcome;
@@ -1109,6 +1110,17 @@ async fn exercise_waiting_for_callbacks(transport_name: &'static str, batch_only
             assert_eq!((ticked.processed, ticked.remaining_hint), (processed, false));
             assert_eq!(jobs.clone().pluck::<i64>("attempts").await?, [0], "it's still queued");
         }
+        // ...nor does a worker that's told to stop, though it already has the job.
+        let worked = app.command("queue:work database").sends_signal(Signal::Terminate);
+        let worked = tokio::time::timeout(Duration::from_secs(1), worked).await;
+        let worked = worked.expect("the worker stops at once");
+        assert_eq!(
+            worked.error_output().matches("Waiting for 1 running job").count(),
+            1,
+            "{}",
+            worked.error_output()
+        );
+        assert_eq!(jobs.clone().pluck::<i64>("attempts").await?, [0], "it's still queued");
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!(log.all().split_off(before), ["other@database/default#1"]);
 

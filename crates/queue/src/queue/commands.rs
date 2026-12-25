@@ -119,8 +119,8 @@ impl Work {
                 Ok(Some(job)) => {
                     taken += 1;
                     error_wait = None;
-                    let worker = Arc::clone(&worker);
-                    running.push(crate::task::spawn(async move { worker.process(job).await }));
+                    let (worker, stop) = (Arc::clone(&worker), stop.clone());
+                    running.push(crate::task::spawn(async move { worker.process(job, stop).await }));
                     continue;
                 }
                 Ok(None) if *stop.borrow() || (self.stop_when_empty && running.is_empty()) => break,
@@ -189,7 +189,10 @@ fn announce(connection: &str, queues: &[String], console: &mut Console) {
 }
 
 /// Wait for every running job, and return the first error that stops the worker.
-async fn drain(running: &mut FuturesUnordered<JoinHandle<Result<Processed>>>, console: &mut Console) -> Option<Error> {
+async fn drain(
+    running: &mut FuturesUnordered<JoinHandle<Result<Option<Processed>>>>,
+    console: &mut Console,
+) -> Option<Error> {
     let mut lost = None;
     while let Some(finished) = running.next().await {
         lost = lost.or(write(finished, console));
@@ -210,11 +213,13 @@ fn stops_worker(error: &Error) -> bool {
 
 #[must_use]
 fn write(
-    finished: std::result::Result<Result<Processed>, crate::rt::JoinError>,
+    finished: std::result::Result<Result<Option<Processed>>, crate::rt::JoinError>,
     console: &mut Console,
 ) -> Option<Error> {
     match finished.map_err(Error::from).and_then(|processed| processed) {
-        Ok(processed) => report(&processed, console),
+        Ok(Some(processed)) => report(&processed, console),
+        // The worker stopped before the job could run, so it went back to its queue...
+        Ok(None) => {}
         Err(error) if stops_worker(&error) => return Some(error),
         Err(error) => {
             console.error(format!("a job couldn't be settled: {}", clean(&error.to_string())));

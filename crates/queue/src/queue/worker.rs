@@ -9,6 +9,7 @@ use tracing::Instrument;
 use super::batch::{Ended, Limits};
 #[cfg(feature = "database")]
 use super::database::{self, FailedJob};
+use super::driver::stopped;
 use super::events::{JobFailed, JobInfo, JobOutcome, JobProcessed};
 use super::job::__Registration;
 use super::payload::{Outcome, Payload, Place, Ran, unix_now};
@@ -83,8 +84,10 @@ pub struct TickOptions {
     /// A job also goes back when another worker is still calling its batch's callbacks from an earlier run,
     /// after the tick has run the other jobs.
     ///
-    /// A tick can outlast this time: a job that fails for good then runs its `failed` hook and its batch's
-    /// callbacks, for up to as long again. So stay well below the time the platform allows a request.
+    /// A tick can outlast this time. A job that fails for good then runs its `failed` hook and its batch's
+    /// callbacks, for up to as long again. When a job succeeds, its batch's callbacks have no time limit, so
+    /// have them dispatch a job for anything that takes long. And stay well below the time the platform
+    /// allows a request: callbacks that it cuts short start over in a later tick.
     #[serde(default = "default_tick_max_time_ms")]
     pub max_time_ms: u64,
 }
@@ -253,18 +256,27 @@ impl Worker {
     ) -> Result<DeliveryOutcome> {
         let delivered = Arc::new(DeliveredJob::new(queue.to_owned(), payload, attempts));
         let job: Reserved = Arc::clone(&delivered) as Reserved;
-        let processed = self.process(job).await?;
+        let Ticked::Processed(processed) = self.process_with_budget(job, None, false, None).await? else {
+            unreachable!("a delivered job runs to its end");
+        };
         Ok(DeliveryOutcome {
             outcome: processed.outcome,
             action: delivered.take_action(),
         })
     }
 
-    pub(crate) async fn process(&self, job: Reserved) -> Result<Processed> {
-        let Ticked::Processed(processed) = self.process_with_budget(job, None, false).await? else {
-            unreachable!("unbounded process never defers");
-        };
-        Ok(processed)
+    /// Process a reserved job. Returns `None` when the job went back to its queue instead, since `stop` came
+    /// while it had to wait for another worker.
+    pub(crate) async fn process(&self, job: Reserved, mut stop: watch::Receiver<bool>) -> Result<Option<Processed>> {
+        let processing = self.process_with_budget(Arc::clone(&job), None, false, Some(&mut stop));
+        match processing.await? {
+            Ticked::Processed(processed) => Ok(Some(processed)),
+            Ticked::HandedBack => Ok(None),
+            Ticked::Held => {
+                self.hand_back(&job, false).await;
+                Ok(None)
+            }
+        }
     }
 
     /// Process a reserved job with an optional remaining tick budget.
@@ -274,13 +286,14 @@ impl Worker {
     /// without consuming an attempt where the driver can, and [`Ticked::HandedBack`] is returned so the
     /// caller can stop the tick cleanly instead of falsely failing a healthy job.
     ///
-    /// With a `budget`, a job whose batch's callbacks another worker still calls doesn't run either. It
-    /// stays reserved, for the caller to [keep](Self::keep) and hand back.
+    /// With a `budget`, or once `stop` comes, a job whose batch's callbacks another worker still calls
+    /// doesn't run either. It stays reserved, for the caller to [keep](Self::keep) and hand back.
     pub(crate) async fn process_with_budget(
         &self,
         job: Reserved,
         budget: Option<Duration>,
         defer_on_budget: bool,
+        stop: Option<&mut watch::Receiver<bool>>,
     ) -> Result<Ticked> {
         let started = Instant::now();
         let payload = match Payload::decode(job.payload()) {
@@ -314,7 +327,7 @@ impl Worker {
         crate::foundation::telemetry::continue_from(&span, &run.payload.trace);
 
         async {
-            if run.wait_for_callbacks().await && budget.is_some() {
+            if run.has_to_wait(stop).await {
                 return Ok(Ticked::Held);
             }
             let Some((outcome, context)) = run.attempt().await else {
@@ -421,8 +434,8 @@ impl Worker {
         }
     }
 
-    /// Return a job to its queue, for a tick with no time left for it. An `interrupted` job had started,
-    /// and will run from the start again.
+    /// Return a job to its queue as it was, to run later. An `interrupted` job had started, and will run
+    /// from the start again.
     pub(crate) async fn hand_back(&self, job: &Reserved, interrupted: bool) {
         match job.unreserve().instrument(untraced()).await {
             Ok(reservation) => {
@@ -432,7 +445,7 @@ impl Worker {
                         queue = job.queue(),
                         attempt = job.attempts(),
                         interrupted,
-                        "The tick had no time left for a job, which went back to its queue"
+                        "A job went back to its queue, to run later"
                     );
                 }
             }
@@ -497,8 +510,9 @@ impl Run<'_> {
     }
 
     /// Wait while another worker is still calling the callbacks that an earlier run of the job made due in
-    /// its batch. Returns whether one was. A tick doesn't wait, since it can run other jobs meanwhile.
-    async fn wait_for_callbacks(&self) -> bool {
+    /// its batch. Returns whether the job still has to: a tick doesn't wait, since it can run other jobs
+    /// meanwhile, and a worker only does until `stop`.
+    async fn has_to_wait(&self, stop: Option<&mut watch::Receiver<bool>>) -> bool {
         if self.payload.batch.is_none() {
             return false;
         }
@@ -506,8 +520,21 @@ impl Run<'_> {
         let _heartbeat = AbortOnDrop(crate::task::spawn(renewals));
 
         // The job runs into the same error when it's recorded, which then counts...
-        let limit = self.budget.map(|_| Duration::ZERO);
-        self.payload.wait_for_callbacks(limit).await.unwrap_or(false)
+        let held = self.payload.wait_for_callbacks(Some(Duration::ZERO)).await;
+        let held = held.unwrap_or(false);
+        if !held || self.budget.is_some() {
+            return held;
+        }
+        let waiting = self.payload.wait_for_callbacks(None);
+        let Some(stop) = stop else {
+            let _ = waiting.await;
+            return false;
+        };
+        tokio::select! {
+            biased;
+            _ = waiting => false,
+            () = stopped(stop) => true,
+        }
     }
 
     async fn attempt(&mut self) -> Option<(Outcome, Option<Arc<Values>>)> {
