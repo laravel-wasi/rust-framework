@@ -210,8 +210,9 @@ impl<'a> Statements<'a> {
         values.extend(Due::ALL.map(|due| due.note(self.job).into()));
         self.push(
             format!(
-                "SELECT job_id FROM {} WHERE batch_id = ? AND job_id IN (?, ?, ?)",
-                self.jobs
+                "SELECT job_id FROM {} WHERE batch_id = ? AND job_id IN ({})",
+                self.jobs,
+                ["?"; Due::ALL.len()].join(", ")
             ),
             values,
         );

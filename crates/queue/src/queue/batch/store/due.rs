@@ -10,6 +10,9 @@
 //! goes by, as it does a job: until a time that it keeps moving. Another worker waits for that before it runs
 //! the job, and then goes by the notes that are left.
 //!
+//! A job with no tries left isn't run again only to call what it left, but its callbacks still get one more
+//! try. That has a note of its own, since they could go on stopping workers.
+//!
 //! A note is a row of the table that holds the batch's jobs, so it needs no migration, and pruning the
 //! batch deletes it.
 
@@ -36,13 +39,15 @@ const DUE: &str = "due";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Due {
+    /// Nothing. It says that the others have had the try they get when the job has none left.
+    LastTry = 0xc,
     Then = 0xd,
     Catch = 0xe,
     Finally = 0xf,
 }
 
 impl Due {
-    pub(super) const ALL: [Self; 3] = [Self::Then, Self::Catch, Self::Finally];
+    pub(super) const ALL: [Self; 4] = [Self::LastTry, Self::Then, Self::Catch, Self::Finally];
 
     /// The ID of the note that `job` made this due: the job's own, with a version that no UUID has.
     pub(super) fn note(self, job: Uuid) -> String {
@@ -157,7 +162,8 @@ impl Store {
         Ok(held > 0)
     }
 
-    /// How `job` ended when it was recorded before, if it didn't fail and what it made due is still noted.
+    /// How `job` ended when it was recorded before, if it didn't fail and all that's left of it is what it made
+    /// due. That's `None` too once they have had their last try.
     pub(crate) async fn left_by(&self, id: BatchId, job: Uuid) -> Result<Option<Ended>> {
         let own = job.to_string();
         let rows: Vec<(String, String)> = self
@@ -177,7 +183,28 @@ impl Store {
             _ => return Ok(None),
         };
 
-        Ok((rows.len() > 1).then_some(ended))
+        let had_last_try = rows.iter().any(|(id, _)| *id == Due::LastTry.note(job));
+        if had_last_try || rows.len() == 1 {
+            return Ok(None);
+        }
+        // In a batch that isn't finished, the worker may have stopped before it dispatched the rest of the job's
+        // chain. Then the job has to fail, so that it can be retried and go on with that...
+        let batch = self.row(id).await?.map(|row| snapshot(id, row));
+
+        Ok(batch.filter(crate::queue::batch::Batch::is_finished).map(|_| ended))
+    }
+
+    /// Note that `job` has no tries left, so `notes` get no other try after this one, and add that note to them.
+    pub(crate) async fn note_last_try(&self, id: BatchId, job: Uuid, notes: &mut Vec<String>) -> Result<()> {
+        let note = Due::LastTry.note(job);
+        notes.push(note.clone());
+        let row = values! { batch_id: id.to_string(), job_id: note, status: until(Timestamp::UNIX_EPOCH) };
+
+        self.connection
+            .table(self.jobs_table.as_str())
+            .insert(row)
+            .await
+            .map(drop)
     }
 
     /// Take over what `job` made due when it was recorded before, unless another worker holds it.
@@ -299,6 +326,7 @@ mod tests {
         assert_eq!(
             Due::ALL.map(|due| due.note(job)),
             [
+                "0199f3c2-5b8d-cf3e-9a16-2d4b8e0c7f53",
                 "0199f3c2-5b8d-df3e-9a16-2d4b8e0c7f53",
                 "0199f3c2-5b8d-ef3e-9a16-2d4b8e0c7f53",
                 "0199f3c2-5b8d-ff3e-9a16-2d4b8e0c7f53",

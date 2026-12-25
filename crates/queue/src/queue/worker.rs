@@ -552,7 +552,8 @@ impl Run<'_> {
         .instrument(untraced())
         .await
         {
-            return match self.left_by_last_try().await {
+            // If its worker only stopped in the callbacks of its batch after it, that's no failure of the job...
+            return match self.payload.left_by().await.unwrap_or_default() {
                 Some(ended) => self.call_what_is_left(ended).await.map(|outcome| (outcome, None)),
                 None => Some((Outcome::Failed { error, retry: false }, None)),
             };
@@ -598,19 +599,9 @@ impl Run<'_> {
         ran
     }
 
-    /// How the job's last try ended, if its worker only stopped in the callbacks of the job's batch after it.
-    /// That's no failure of the job, so it gets one more try for them. If they stop this worker too, the job
-    /// fails, or else they could go on with every worker after it.
-    async fn left_by_last_try(&self) -> Option<Ended> {
-        let tries = self.options.tries.unwrap_or(DEFAULT_TRIES);
-        if self.options.retry_for.is_some() || self.job.attempts() > tries.saturating_add(1) {
-            return None;
-        }
-
-        self.payload.left_by().await.unwrap_or_default()
-    }
-
-    /// Call the callbacks that are left from when the job `ended`. Returns `None` when there's no time left.
+    /// Call the callbacks that are left from when the job `ended`, though it has no tries left. They get one try:
+    /// if they stop this worker too, the job fails, or else they could go on with every worker after it.
+    /// Returns `None` when there's no time left.
     async fn call_what_is_left(&self, ended: Ended) -> Option<Outcome> {
         let renewals = heartbeat(Arc::clone(self.job)).instrument(untraced());
         let _heartbeat = AbortOnDrop(crate::task::spawn(renewals));
@@ -618,6 +609,7 @@ impl Run<'_> {
         let limits = Limits {
             waiting: self.time_left(),
             calling: None,
+            last_try: true,
         };
         match self.payload.catch_up(ended, None, limits, None).await {
             Ok(true) if ended == Ended::Skipped => Some(Outcome::Skipped),
@@ -790,6 +782,7 @@ impl Run<'_> {
         let limits = Limits {
             waiting: self.time_left(),
             calling: Some(left.map_or(self.timeout, |left| left.min(self.timeout))),
+            last_try: false,
         };
         match self.payload.catch_up(Ended::Failed, Some(error), limits, context).await {
             Ok(true) => {}

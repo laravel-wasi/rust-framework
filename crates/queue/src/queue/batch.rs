@@ -372,6 +372,8 @@ pub(crate) enum Left {
 pub(crate) struct Limits {
     pub(crate) waiting: Option<Duration>,
     pub(crate) calling: Option<Duration>,
+    /// Whether the callbacks get no other try, since the job has none left.
+    pub(crate) last_try: bool,
 }
 
 /// How often a worker checks callbacks that another one holds.
@@ -412,7 +414,8 @@ pub(crate) fn wait(
     })
 }
 
-/// How a job ended when it was recorded before, if it didn't fail and callbacks that this made due are left.
+/// How a job ended when it was recorded before, if it didn't fail and all that's left of it are callbacks that
+/// this made due. That's `None` too once they have had their last try.
 pub(crate) fn left_by(id: BatchId, job: JobId, context: &Context) -> BoxFuture<'static, Result<Option<Ended>>> {
     let context = context.clone();
 
@@ -506,7 +509,7 @@ pub(crate) fn catch_up<'a>(
         }
         let store = Store::open(&QueueManager::of(context.services()))?;
         let mut waited = Duration::ZERO;
-        let reached = loop {
+        let mut reached = loop {
             match store.still_due(id, member, ended).await? {
                 Left::Nothing => return Ok(true),
                 Left::Reached(reached) => break reached,
@@ -516,6 +519,13 @@ pub(crate) fn catch_up<'a>(
                 return Ok(false);
             }
         };
+
+        if limits.last_try
+            && let Err(error) = store.note_last_try(id, member, &mut reached.notes).await
+        {
+            // Another try too many is better than none...
+            context.report(error);
+        }
 
         let calling = call(&store, id, *reached, ended, error, &context);
         let Some(limit) = limits.calling else {
@@ -1149,6 +1159,15 @@ mod unsupported {
         }
 
         pub(crate) async fn still_due(&self, _id: BatchId, _job: uuid::Uuid, _ended: Ended) -> Result<Left> {
+            match self.0 {}
+        }
+
+        pub(crate) async fn note_last_try(
+            &self,
+            _id: BatchId,
+            _job: uuid::Uuid,
+            _notes: &mut Vec<String>,
+        ) -> Result<()> {
             match self.0 {}
         }
 
