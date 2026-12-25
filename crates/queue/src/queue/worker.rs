@@ -1,3 +1,5 @@
+pub(super) mod slot;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -6,10 +8,10 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tracing::Instrument;
 
+use self::slot::Slot;
 use super::batch::{Ended, Limits};
 #[cfg(feature = "database")]
 use super::database::{self, FailedJob};
-use super::driver::stopped;
 use super::events::{JobFailed, JobInfo, JobOutcome, JobProcessed};
 use super::job::__Registration;
 use super::payload::{Outcome, Payload, Place, Ran, unix_now};
@@ -265,10 +267,10 @@ impl Worker {
         })
     }
 
-    /// Process a reserved job. Returns `None` when the job went back to its queue instead, since `stop` came
-    /// while it had to wait for another worker.
-    pub(crate) async fn process(&self, job: Reserved, mut stop: watch::Receiver<bool>) -> Result<Option<Processed>> {
-        let processing = self.process_with_budget(Arc::clone(&job), None, false, Some(&mut stop));
+    /// Process a reserved job. Returns `None` when the job went back to its queue instead, since this worker
+    /// left while the job had to wait for another one.
+    pub(crate) async fn process(&self, job: Reserved, slot: &mut Slot) -> Result<Option<Processed>> {
+        let processing = self.process_with_budget(Arc::clone(&job), None, false, Some(slot));
         match processing.await? {
             Ticked::Processed(processed) => Ok(Some(processed)),
             Ticked::HandedBack => Ok(None),
@@ -286,14 +288,14 @@ impl Worker {
     /// without consuming an attempt where the driver can, and [`Ticked::HandedBack`] is returned so the
     /// caller can stop the tick cleanly instead of falsely failing a healthy job.
     ///
-    /// With a `budget`, or once `stop` comes, a job whose batch's callbacks another worker still calls
-    /// doesn't run either. It stays reserved, for the caller to [keep](Self::keep) and hand back.
+    /// With a `budget`, or when it doesn't get its `slot` back, a job whose batch's callbacks another worker
+    /// still calls doesn't run either. It stays reserved, for the caller to [keep](Self::keep) and hand back.
     pub(crate) async fn process_with_budget(
         &self,
         job: Reserved,
         budget: Option<Duration>,
         defer_on_budget: bool,
-        stop: Option<&mut watch::Receiver<bool>>,
+        slot: Option<&mut Slot>,
     ) -> Result<Ticked> {
         let started = Instant::now();
         let payload = match Payload::decode(job.payload()) {
@@ -328,9 +330,10 @@ impl Worker {
         crate::foundation::telemetry::continue_from(&span, &run.payload.trace);
 
         async {
-            if run.has_to_wait(stop).await {
+            if run.has_to_wait(slot).await {
                 return Ok(Ticked::Held);
             }
+            let started = Instant::now();
             let Some((outcome, context)) = run.attempt().await else {
                 self.hand_back(&job, true).await;
                 return Ok(Ticked::HandedBack);
@@ -501,8 +504,8 @@ struct Run<'a> {
     started: Instant,
     budget: Option<Duration>,
     defer_on_timeout: bool,
-    /// Whether the job was past its `retry_for` when it was reserved. The time it then waits for another
-    /// worker doesn't count.
+    /// Whether the job was past its `retry_for` when it was reserved. If that ends while the job waits for
+    /// another worker, it still gets to run, though not to be retried.
     expired: bool,
     errors: Option<Errors>,
 }
@@ -515,8 +518,8 @@ impl Run<'_> {
 
     /// Wait while another worker is still calling the callbacks that an earlier run of the job made due in
     /// its batch. Returns whether the job still has to: a tick doesn't wait, since it can run other jobs
-    /// meanwhile, and a worker only does until `stop`.
-    async fn has_to_wait(&self, stop: Option<&mut watch::Receiver<bool>>) -> bool {
+    /// meanwhile, and a worker only does until it leaves.
+    async fn has_to_wait(&self, slot: Option<&mut Slot>) -> bool {
         if self.payload.batch.is_none() {
             return false;
         }
@@ -530,15 +533,12 @@ impl Run<'_> {
             return held;
         }
         let waiting = self.payload.wait_for_callbacks(None);
-        let Some(stop) = stop else {
+        let Some(slot) = slot else {
             let _ = waiting.await;
             return false;
         };
-        tokio::select! {
-            biased;
-            _ = waiting => false,
-            () = stopped(stop) => true,
-        }
+
+        !slot.give_up_during(waiting).await
     }
 
     async fn attempt(&mut self) -> Option<(Outcome, Option<Arc<Values>>)> {

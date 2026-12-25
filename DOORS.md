@@ -113,6 +113,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/database/src/db/driver/wasi.rs` | `database-wasi` internal driver adapter (`WasiConn`, `WasiRow`) executing queries, batch-only transactions, and SQLite temporal decoding over `sqlx_wasi::SqlTransport`. An idle connection is pinged only when its transport holds a session, which D1's doesn't |
 | `crates/queue/src/queue/batch/store/at_once.rs` | How a batch records an ended job, and how batches are pruned, on Cloudflare D1, which can't hold a transaction open: as statements that all take effect or none do |
 | `crates/queue/src/queue/batch/store/due.rs` | The callbacks that a batch's job made due, noted in the batch's own tables until they have run, so they aren't lost when a worker stops first |
+| `crates/queue/src/queue/worker/slot.rs` | The slots of `queue:work`, which a job gives up while another worker still calls its batch's callbacks |
 | `crates/queue/src/queue/{cloud,redis,sqs}/unreserve.rs` | How a Redis, SQS or Laravel Cloud job goes back to its queue without the attempt that a tick cut short. Their drivers are upstream's, so this can't live in laravel-wasi |
 | `crates/sqlx-wasi` | `sqlx-wasi`, the Wasm SQL transport, options, and in-memory SQLite engine bridging `database-wasi` to WASI SQLite and Cloudflare D1 |
 | `crates/cache/src/cache/kv.rs` | `KvStore` cache backend for WASI key-value and Cloudflare KV |

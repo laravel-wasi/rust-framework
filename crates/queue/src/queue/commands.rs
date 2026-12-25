@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use crate::rt::{Instant, JoinHandle};
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use tokio::sync::watch;
 use tracing::Instrument;
 
 use self::control::{Next, Signals};
 use super::QueueManager;
 use super::driver::stopped;
 use super::events::JobOutcome;
+use super::worker::slot::{Slot, Slots};
 use super::worker::{Processed, Worker};
 use crate::console::markup::clean;
 use crate::console::theme::{elapsed, type_label};
@@ -81,6 +83,7 @@ impl Work {
             .max_time
             .map(|seconds| Instant::now() + Duration::from_secs(seconds));
         let sleep = Duration::from_secs(self.sleep);
+        let slots = Slots::new(self.concurrency);
         let mut running = FuturesUnordered::new();
         let mut taken = 0_u64;
         let mut error_wait = None;
@@ -94,14 +97,15 @@ impl Work {
             {
                 break;
             }
-            if running.len() >= usize::from(self.concurrency) {
-                tokio::select! {
-                    biased;
-                    () = stopped(&mut stop) => {}
-                    Some(finished) = running.next() => lost = lost.or(write(finished, console)),
+            let mut slot = tokio::select! {
+                biased;
+                () = stopped(&mut stop) => continue,
+                Some(finished) = running.next(), if !running.is_empty() => {
+                    lost = lost.or(write(finished, console));
+                    continue;
                 }
-                continue;
-            }
+                slot = slots.next() => slot,
+            };
 
             let unpaused = match signals.check(console).instrument(untraced()).await {
                 Next::Restart => {
@@ -119,8 +123,11 @@ impl Work {
                 Ok(Some(job)) => {
                     taken += 1;
                     error_wait = None;
-                    let (worker, stop) = (Arc::clone(&worker), stop.clone());
-                    running.push(crate::task::spawn(async move { worker.process(job, stop).await }));
+                    let worker = Arc::clone(&worker);
+                    // The slot is free again once the job's outcome is written...
+                    running.push(crate::task::spawn(async move {
+                        (worker.process(job, &mut slot).await, slot)
+                    }));
                     continue;
                 }
                 Ok(None) if *stop.borrow() || (self.stop_when_empty && running.is_empty()) => break,
@@ -129,7 +136,8 @@ impl Work {
                     (!self.stop_when_empty).then_some(sleep)
                 }
                 Err(error) if self.stop_when_empty || stops_worker(&error) => {
-                    drain(&mut running, console).await;
+                    slots.leave();
+                    drain(&mut running, &mut stop, &slots, console).await;
                     return Err(error);
                 }
                 Err(error) => {
@@ -150,6 +158,8 @@ impl Work {
             if *stop.borrow() {
                 break;
             }
+            // A job that waited may need it...
+            drop(slot);
             tokio::select! {
                 biased;
                 () = stopped(&mut stop) => {}
@@ -163,7 +173,13 @@ impl Work {
             1 => console.info("Waiting for 1 running job to finish."),
             running => console.info(format!("Waiting for {running} running jobs to finish.")),
         }
-        lost.or(drain(&mut running, console).await).map_or(Ok(()), Err)
+        // A worker that has taken its last job sees it through. If it left that to the next worker, which may
+        // also take just one, they would only take turns...
+        if self.max_jobs.is_none_or(|max| taken < max) {
+            slots.leave();
+        }
+        lost.or(drain(&mut running, &mut stop, &slots, console).await)
+            .map_or(Ok(()), Err)
     }
 }
 
@@ -188,17 +204,32 @@ fn announce(connection: &str, queues: &[String], console: &mut Console) {
     ));
 }
 
+/// What a job's task returns: what became of the job, and the slot it had.
+type Worked = (Result<Option<Processed>>, Slot);
+
 /// Wait for every running job, and return the first error that stops the worker.
 async fn drain(
-    running: &mut FuturesUnordered<JoinHandle<Result<Option<Processed>>>>,
+    running: &mut FuturesUnordered<JoinHandle<Worked>>,
+    stop: &mut watch::Receiver<bool>,
+    slots: &Slots,
     console: &mut Console,
 ) -> Option<Error> {
     let mut lost = None;
-    while let Some(finished) = running.next().await {
-        lost = lost.or(write(finished, console));
+    let mut stopping = std::pin::pin!(stopped(stop));
+    let mut has_left = false;
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut stopping, if !has_left => {
+                slots.leave();
+                has_left = true;
+            }
+            finished = running.next() => match finished {
+                Some(finished) => lost = lost.or(write(finished, console)),
+                None => return lost,
+            },
+        }
     }
-
-    lost
 }
 
 fn stops_worker(error: &Error) -> bool {
@@ -212,13 +243,10 @@ fn stops_worker(error: &Error) -> bool {
 }
 
 #[must_use]
-fn write(
-    finished: std::result::Result<Result<Option<Processed>>, crate::rt::JoinError>,
-    console: &mut Console,
-) -> Option<Error> {
-    match finished.map_err(Error::from).and_then(|processed| processed) {
+fn write(finished: std::result::Result<Worked, crate::rt::JoinError>, console: &mut Console) -> Option<Error> {
+    match finished.map_err(Error::from).and_then(|(processed, _slot)| processed) {
         Ok(Some(processed)) => report(&processed, console),
-        // The worker stopped before the job could run, so it went back to its queue...
+        // The worker left before the job could run, so it went back to its queue...
         Ok(None) => {}
         Err(error) if stops_worker(&error) => return Some(error),
         Err(error) => {

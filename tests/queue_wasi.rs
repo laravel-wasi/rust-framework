@@ -1124,9 +1124,29 @@ async fn exercise_waiting_for_callbacks(transport_name: &'static str, batch_only
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert_eq!(log.all().split_off(before), ["other@database/default#1"]);
 
+        // ...or to restart, and it runs the others until then...
+        WasiRecordJob { label: "next".into() }.dispatch().await?;
+        let mut worked = std::pin::pin!(app.command("queue:work database").into_future());
+        tokio::select! {
+            _ = &mut worked => panic!("the worker stopped by itself"),
+            () = laravel_rt::sleep(Duration::from_secs(30)) => panic!("the waiting job kept the worker busy"),
+            () = logged(&log, "next@database/default#1") => {}
+        }
+        app.command("queue:restart").await.assert_successful();
+        let worked = tokio::time::timeout(Duration::from_secs(5), worked).await;
+        worked.expect("the worker stops soon").assert_successful();
+        assert_eq!(jobs.clone().pluck::<i64>("attempts").await?, [0], "it's still queued");
+
+        // ...but the job runs once the callbacks are free, though the worker has just one slot.
+        let mut worked = std::pin::pin!(app.command("queue:work database --stop-when-empty").into_future());
+        tokio::select! {
+            _ = &mut worked => panic!("the worker didn't wait"),
+            () = laravel_rt::sleep(Duration::from_secs(20)) => {}
+        }
         let_go_of(held_notes().await?).await?;
         log.push("go on");
-        assert_eq!(queue::work_tick(TickOptions::default()).await?.processed, 1);
+        let worked = tokio::time::timeout(Duration::from_secs(20), worked).await;
+        worked.expect("the worker stops soon").assert_successful();
         assert_eq!(called_since(&log, before), ["then", "finally"]);
         assert_eq!((jobs.count().await?, due_notes().await?), (0, 0));
         Ok(())
