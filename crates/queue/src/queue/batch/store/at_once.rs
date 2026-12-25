@@ -6,8 +6,6 @@
 //! all of them take effect, or none does. So here each statement works out for itself what to change,
 //! and which callbacks to [note](super::due) as due.
 
-use std::time::Duration;
-
 use jiff::Timestamp;
 use uuid::Uuid;
 
@@ -126,7 +124,7 @@ impl Store {
 
         Ok(Recorded {
             reached: due::reached(new, member, ended, id, BatchRow::from_row(batch)?, &options)?,
-            check_again: (!before.is_empty()).then_some(Duration::ZERO),
+            before: !before.is_empty(),
         })
     }
 

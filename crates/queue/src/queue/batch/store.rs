@@ -2,8 +2,6 @@
 mod at_once;
 mod due;
 
-use std::time::Duration;
-
 use jiff::Timestamp;
 use uuid::Uuid;
 
@@ -214,7 +212,7 @@ impl Store {
                 // Whoever recorded it before may have stopped before the callbacks, or still be at them...
                 let mut recorded = Recorded {
                     reached: None,
-                    check_again: (changed == 0).then_some(Duration::ZERO),
+                    before: changed == 0,
                 };
                 if retried {
                     changed = 1;

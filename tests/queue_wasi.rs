@@ -924,6 +924,127 @@ async fn exercise_interrupted_callbacks(transport_name: &'static str, batch_only
     Ok(())
 }
 
+/// Fails for good, with little time for its hooks.
+#[derive(Queueable)]
+struct WasiHurriedJob;
+
+#[job(name = "wasi.hurried", timeout = Duration::from_secs(10))]
+impl WasiHurriedJob {
+    async fn handle(self) -> laravel::Result<()> {
+        Err(laravel::abort_with(500, "broken"))
+    }
+
+    async fn failed(self, log: Inject<Log>) {
+        log.push("failed hook");
+    }
+}
+
+/// How much is noted as due.
+async fn due_notes() -> laravel::Result<u64> {
+    db::default_connection()?
+        .table("job_batch_jobs")
+        .filter(db::col("status").ge("due"))
+        .filter(db::col("status").lt("dug"))
+        .count()
+        .await
+}
+
+async fn exercise_waiting_for_callbacks(transport_name: &'static str, batch_only: bool) -> laravel::Result<()> {
+    // A job that fails again tells of that first, and waits for longer than its timeout...
+    let (app, log) = build_app(transport_name, batch_only);
+    app.scope(async || {
+        create_queue_tables().await?;
+        create_batch_tables().await?;
+        let batch = queue::batch([WasiHurriedJob]).allow_failures().catch(WasiSlowNote);
+        batch.await?;
+        let payload = take_payloads().await?.remove(0);
+        deliver_and_stop_in("catch", &payload, &log).await;
+
+        let (before, held) = (log.all().len(), held_notes().await?);
+        let mut second = std::pin::pin!(deliver(&payload));
+        tokio::select! {
+            delivered = &mut second => panic!("it didn't wait: {delivered:?}"),
+            () = laravel_rt::sleep(Duration::from_secs(20)) => {}
+        }
+        assert_eq!(log.all().split_off(before), ["failed hook"]);
+        let_go_of(held).await?;
+        log.push("go on");
+        assert_eq!(second.await?, JobOutcome::Failed);
+        assert_eq!(called_since(&log, before), ["catch"]);
+        assert_eq!(due_notes().await?, 0);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // ...one that succeeds when it's retried still leaves the failure of another to tell of...
+    let (app, log) = build_app(transport_name, batch_only);
+    app.scope(async || {
+        create_queue_tables().await?;
+        create_batch_tables().await?;
+        let batch = queue::batch([WasiRepairedJob, WasiRepairedJob]);
+        batch.allow_failures().catch(WasiSlowNote).await?;
+        let payloads = take_payloads().await?;
+        deliver_and_stop_in("catch", &payloads[0], &log).await;
+        assert_eq!(deliver(&payloads[1]).await?, JobOutcome::Failed);
+
+        let before = log.all().len();
+        log.push("repaired");
+        log.push("go on");
+        let_go_of(held_notes().await?).await?;
+        assert_eq!(deliver(&payloads[0]).await?, JobOutcome::Succeeded);
+        assert_eq!(called_since(&log, before), ["catch"]);
+        assert_eq!(due_notes().await?, 0);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // ...and a tick doesn't wait for longer than it has.
+    let (app, log) = build_app(transport_name, batch_only);
+    app.scope(async || {
+        create_queue_tables().await?;
+        create_batch_tables().await?;
+        let batch = queue::batch([WasiRepairedJob]);
+        batch.then(WasiSlowNote).finally(WasiSlowNote).await?;
+        log.push("repaired");
+        let jobs = db::default_connection()?.table("jobs");
+        tokio::select! {
+            ticked = queue::work_tick(TickOptions::default()) => panic!("it didn't wait in then: {ticked:?}"),
+            () = logged(&log, "waiting in then") => {}
+        }
+        jobs.clone()
+            .update(db::values! { reserved_at: None::<String>, attempts: 0 })
+            .await?;
+
+        let (before, started) = (log.all().len(), tokio::time::Instant::now());
+        let options = || TickOptions {
+            max_time_ms: 12_000,
+            ..TickOptions::default()
+        };
+        let ticked = queue::work_tick(options()).await?;
+        assert_eq!((ticked.processed, ticked.remaining_hint), (0, true));
+        assert!(started.elapsed() <= Duration::from_secs(12), "{:?}", started.elapsed());
+        assert_eq!(jobs.clone().pluck::<i64>("attempts").await?, [0]);
+
+        let_go_of(held_notes().await?).await?;
+        log.push("go on");
+        assert_eq!(queue::work_tick(options()).await?.processed, 1);
+        assert_eq!(called_since(&log, before), ["then", "finally"]);
+        assert_eq!((jobs.count().await?, due_notes().await?), (0, 0));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn wasi_waiting_for_batch_callbacks_costs_no_hook_and_no_tick_its_time_interactive() -> laravel::Result<()> {
+    exercise_waiting_for_callbacks("queue-wasi-waiting-interactive", false).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn wasi_waiting_for_batch_callbacks_costs_no_hook_and_no_tick_its_time_batch_only() -> laravel::Result<()> {
+    exercise_waiting_for_callbacks("queue-wasi-waiting-batch-only", true).await
+}
+
 async fn exercise_retry_during_callbacks(transport_name: &'static str, batch_only: bool) -> laravel::Result<()> {
     for retry_stops in [false, true] {
         let (app, log) = build_app(transport_name, batch_only);

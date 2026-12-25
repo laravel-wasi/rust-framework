@@ -350,9 +350,32 @@ pub(crate) struct Reached {
 #[derive(Debug, Default)]
 pub(crate) struct Recorded {
     pub(crate) reached: Option<Reached>,
-    /// When to check whether callbacks from when the job was recorded before are still due.
-    pub(crate) check_again: Option<Duration>,
+    /// Whether the job was recorded before, so callbacks from then may still be due.
+    pub(crate) before: bool,
 }
+
+/// What's left of the callbacks from when a job was recorded before.
+#[derive(Debug)]
+#[cfg_attr(
+    not(feature = "database"),
+    expect(dead_code, reason = "only the database store notes callbacks")
+)]
+pub(crate) enum Left {
+    Nothing,
+    /// Another worker is calling them, or it stopped a moment ago.
+    Held,
+    Reached(Box<Reached>),
+}
+
+/// How long a worker can take over the callbacks that another one may have left. `None` is no limit.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) waiting: Option<Duration>,
+    pub(crate) calling: Option<Duration>,
+}
+
+/// How often a worker checks callbacks that another one holds.
+const CHECKED_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 pub struct BatchChanges {
@@ -361,6 +384,8 @@ pub struct BatchChanges {
     pub(crate) chained: Vec<uuid::Uuid>,
 }
 
+/// Record how a job of a batch ended, and call the callbacks that this made due. Returns whether the job was
+/// recorded before. If so, the caller goes on with [`catch_up`].
 pub(crate) fn settle<'a>(
     id: BatchId,
     job: JobId,
@@ -369,7 +394,7 @@ pub(crate) fn settle<'a>(
     rest: &Chain,
     changes: BatchChanges,
     context: &Context,
-) -> BoxFuture<'a, Result<()>> {
+) -> BoxFuture<'a, Result<bool>> {
     let rest: Vec<_> = rest.member_ids().collect();
     let context = context.clone();
 
@@ -378,7 +403,7 @@ pub(crate) fn settle<'a>(
             Store::open(&QueueManager::of(context.services()))?.cancel(id).await?;
         }
         let Some(ended) = ended else {
-            return Ok(());
+            return Ok(false);
         };
         if ended == Ended::Succeeded && !changes.added.is_empty() {
             add(id, changes.added, &context).await?;
@@ -405,31 +430,81 @@ fn record<'a>(
     rest: Vec<uuid::Uuid>,
     joined: Vec<uuid::Uuid>,
     context: Context,
-) -> BoxFuture<'a, Result<()>> {
+) -> BoxFuture<'a, Result<bool>> {
     Box::pin(async move {
         let store = Store::open(&QueueManager::of(context.services()))?;
-        let mut recorded = store.record(id, member, ended, &rest, &joined).await?;
-        loop {
-            if let Some(mut reached) = recorded.reached {
-                let notes = std::mem::take(&mut reached.notes);
-                // Only a retry of the job that failed gets here without its error, if the batch was cancelled...
-                let failed_before = (ended == Ended::Skipped).then(|| {
-                    crate::error::fail(format!(
-                        "a job of the batch `{id}` failed, but its worker stopped before the batch's callbacks had run"
-                    ))
-                });
-                let calling = fire(id, reached, error.or(failed_before.as_ref()), &context);
-                if let Err(error) = store.call(id, &notes, calling).await {
-                    context.report(error);
-                }
-            }
-            let Some(delay) = recorded.check_again else {
-                return Ok(());
-            };
-            crate::rt::sleep(delay).await;
-            recorded = store.still_due(id, member, ended).await?;
+        let Recorded { reached, before } = store.record(id, member, ended, &rest, &joined).await?;
+        if let Some(reached) = reached {
+            call(&store, id, reached, ended, error, &context).await;
         }
+
+        Ok(before)
     })
+}
+
+/// See to it that the callbacks run that were due when a job was recorded before: wait while another worker
+/// holds them, then call those that it left. Returns `false` when there's no time left to wait.
+pub(crate) fn catch_up<'a>(
+    id: BatchId,
+    member: uuid::Uuid,
+    ended: Ended,
+    error: Option<&'a Error>,
+    limits: Limits,
+    context: &Context,
+) -> BoxFuture<'a, Result<bool>> {
+    let context = context.clone();
+
+    Box::pin(async move {
+        let store = Store::open(&QueueManager::of(context.services()))?;
+        let mut waited = Duration::ZERO;
+        let reached = loop {
+            match store.still_due(id, member, ended).await? {
+                Left::Nothing => return Ok(true),
+                Left::Reached(reached) => break reached,
+                Left::Held => {}
+            }
+            waited += CHECKED_EVERY;
+            if limits.waiting.is_some_and(|limit| waited > limit) {
+                return Ok(false);
+            }
+            crate::rt::sleep(CHECKED_EVERY).await;
+        };
+
+        let calling = call(&store, id, *reached, ended, error, &context);
+        let Some(limit) = limits.calling else {
+            calling.await;
+            return Ok(true);
+        };
+        crate::rt::timeout(limit, calling).await.map_err(|_| {
+            crate::error::fail(format!(
+                "the callbacks of the batch `{id}` ran longer than the {}s that its job can take",
+                limit.as_secs()
+            ))
+        })?;
+
+        Ok(true)
+    })
+}
+
+async fn call(
+    store: &Store,
+    id: BatchId,
+    mut reached: Reached,
+    ended: Ended,
+    error: Option<&Error>,
+    context: &Context,
+) {
+    let notes = std::mem::take(&mut reached.notes);
+    // A retry gets here without the error of the job that failed, or of the others that did...
+    let failed_before = (ended != Ended::Failed).then(|| {
+        crate::error::fail(format!(
+            "a job of the batch `{id}` failed, but its worker stopped before the batch's callbacks had run"
+        ))
+    });
+    let calling = fire(id, reached, error.or(failed_before.as_ref()), context);
+    if let Err(error) = store.call(id, &notes, calling).await {
+        context.report(error);
+    }
 }
 
 async fn fire(id: BatchId, reached: Reached, error: Option<&Error>, context: &Context) {
@@ -516,7 +591,14 @@ async fn record_step(
         return Ok(());
     };
 
-    record(outer, id.into_uuid(), ended, error, rest, Vec::new(), context.clone()).await
+    let member = id.into_uuid();
+    if record(outer, member, ended, error, rest, Vec::new(), context.clone()).await? {
+        // The notes that led here go once this returns, so it takes as long as it takes. That isn't much:
+        // the worker that held the outer batch's callbacks held these too, and has let go of them.
+        catch_up(outer, member, ended, error, Limits::default(), context).await?;
+    }
+
+    Ok(())
 }
 
 pub(crate) fn is_cancelled(id: BatchId) -> BoxFuture<'static, Result<bool>> {
@@ -977,7 +1059,7 @@ impl IntoJobs for PendingBatch {}
 mod unsupported {
     use std::convert::Infallible;
 
-    use super::{Batch, BatchId, BatchSpec, Created, Ended, Options, Recorded};
+    use super::{Batch, BatchId, BatchSpec, Created, Ended, Left, Options, Recorded};
     use crate::queue::QueueManager;
 
     use crate::Result;
@@ -1011,7 +1093,7 @@ mod unsupported {
             match self.0 {}
         }
 
-        pub(crate) async fn still_due(&self, _id: BatchId, _job: uuid::Uuid, _ended: Ended) -> Result<Recorded> {
+        pub(crate) async fn still_due(&self, _id: BatchId, _job: uuid::Uuid, _ended: Ended) -> Result<Left> {
             match self.0 {}
         }
 

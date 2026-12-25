@@ -25,14 +25,11 @@ use crate::Result;
 use crate::clock::system_timestamp;
 use crate::db::{Values, col, values};
 use crate::queue::HEARTBEAT;
-use crate::queue::batch::{BatchId, Ended, Reached, Recorded};
+use crate::queue::batch::{BatchId, Ended, Left, Reached};
 
 /// How long a worker holds a note without renewing that. It's shorter than a job's reservation lasts, so
 /// the notes of a worker that stopped are free by the time most queues hand out its job again.
 const HELD_FOR: Duration = Duration::from_secs(40);
-
-/// How often a worker checks notes that another one holds.
-const CHECKED_EVERY: Duration = Duration::from_secs(5);
 
 /// What a note's status starts with. The time until which it's held follows, in milliseconds.
 const DUE: &str = "due";
@@ -77,9 +74,9 @@ pub(super) fn reached(
     let batch = snapshot(id, batch);
     let noted = |due: Due| notes.contains(&due.note(job));
     // Jobs added since then put `then` and `finally` off until the batch finishes again. After a retry that
-    // succeeded, there's no failure left to tell of...
+    // succeeded, there's no failure left to tell of, unless another job failed too...
     let then = noted(Due::Then) && batch.pending_jobs() == 0 && !batch.is_cancelled();
-    let catch = noted(Due::Catch) && ended != Ended::Succeeded;
+    let catch = noted(Due::Catch) && (ended != Ended::Succeeded || batch.failed_jobs() > 0);
     let finally = noted(Due::Finally) && batch.is_finished();
     if !(then || catch || finally) {
         return Ok(None);
@@ -135,7 +132,7 @@ impl Store {
     }
 
     /// Take over what `job` made due when it was recorded before, unless another worker holds it.
-    pub(crate) async fn still_due(&self, id: BatchId, job: Uuid, ended: Ended) -> Result<Recorded> {
+    pub(crate) async fn still_due(&self, id: BatchId, job: Uuid, ended: Ended) -> Result<Left> {
         let (batch, now) = (id.to_string(), system_timestamp());
         let rows: Vec<(String, String)> = self
             .jobs(&batch)
@@ -145,15 +142,10 @@ impl Store {
             .get()
             .await?;
         if rows.is_empty() {
-            return Ok(Recorded::default());
+            return Ok(Left::Nothing);
         }
-
-        let check_again = Recorded {
-            reached: None,
-            check_again: Some(CHECKED_EVERY),
-        };
         if rows.iter().any(|(_, status)| *status >= until(now)) {
-            return Ok(check_again);
+            return Ok(Left::Held);
         }
         // Another worker can be taking them too. This is one statement, so one of the two gets them...
         let notes: Vec<String> = rows.into_iter().map(|(note, _)| note).collect();
@@ -163,17 +155,14 @@ impl Store {
             .update(values! { status: held_from(now) })
             .await?;
         if count(taken) < count(notes.len()) {
-            return Ok(check_again);
+            return Ok(Left::Held);
         }
-        let reached = self.go_by(id, job, ended, notes.clone()).await?;
-        if reached.is_none() {
-            self.remove(&batch, &notes).await?;
+        if let Some(reached) = self.go_by(id, job, ended, notes.clone()).await? {
+            return Ok(Left::Reached(Box::new(reached)));
         }
+        self.remove(&batch, &notes).await?;
 
-        Ok(Recorded {
-            reached,
-            check_again: None,
-        })
+        Ok(Left::Nothing)
     }
 
     async fn go_by(&self, id: BatchId, job: Uuid, ended: Ended, notes: Vec<String>) -> Result<Option<Reached>> {

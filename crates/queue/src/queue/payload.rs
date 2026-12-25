@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use tracing::Instrument;
 
 use super::attempt::{Effects, Requested};
-use super::batch::{self, BatchChanges, BatchId, Ended};
+use super::batch::{self, BatchChanges, BatchId, Ended, Limits};
 use super::chain::{Chain, EncodedJob};
 use super::fake::Dispatched;
 use super::job::__Registration;
@@ -214,13 +214,16 @@ impl Payload {
         .await
     }
 
+    /// Tell the job's batch and chain how it ended. Returns `false`, with the job to run again, when another
+    /// worker holds the batch's callbacks from an earlier run for longer than `patience`.
     pub(crate) async fn finish(
         &mut self,
         outcome: &Outcome,
         chain: Chain,
         mut changes: BatchChanges,
         context: Option<&Arc<Values>>,
-    ) -> Result<()> {
+        patience: Option<Duration>,
+    ) -> Result<bool> {
         let ended = match outcome {
             Outcome::Succeeded | Outcome::Deleted => Some(Ended::Succeeded),
             Outcome::Skipped | Outcome::Debounced | Outcome::MissingModels => Some(Ended::Skipped),
@@ -238,14 +241,25 @@ impl Payload {
                     .filter(|member| !self.chain.member_ids().any(|own| own == *member))
                     .collect();
             }
-            self.in_context_with(context, async {
-                let context = Context::expect("a batched job");
-                batch::settle(id, self.id, ended, settled, &self.chain, changes, &context).await
-            })
-            .await?;
+            let recorded_before = self
+                .in_context_with(context, async {
+                    let context = Context::expect("a batched job");
+                    batch::settle(id, self.id, ended, settled, &self.chain, changes, &context).await
+                })
+                .await?;
+            let limits = Limits {
+                waiting: patience,
+                calling: None,
+            };
+            if recorded_before
+                && let Some(ended) = ended
+                && !self.catch_up(ended, settled, limits, context).await?
+            {
+                return Ok(false);
+            }
         }
         if ended != Some(Ended::Succeeded) || chain.jobs.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
 
         // The next link may need the same lock. If the cache is down, retry rather than lose the chain...
@@ -255,6 +269,26 @@ impl Payload {
         self.in_context_with(context, async {
             let context = Context::expect("a chained job");
             chain.dispatch_next(&context, context.values(), self.batch).await
+        })
+        .await
+        .map(|()| true)
+    }
+
+    /// [`batch::catch_up`] with the job's batch, if it's in one.
+    pub(crate) async fn catch_up(
+        &self,
+        ended: Ended,
+        error: Option<&Error>,
+        limits: Limits,
+        values: Option<&Arc<Values>>,
+    ) -> Result<bool> {
+        let Some(id) = self.batch else {
+            return Ok(true);
+        };
+
+        self.in_context_with(values, async {
+            let context = Context::expect("a batched job");
+            batch::catch_up(id, self.id.into_uuid(), ended, error, limits, &context).await
         })
         .await
     }
@@ -278,7 +312,7 @@ impl Payload {
                 self.attempt(place).await
             };
             let context = ran.context.as_ref();
-            let finished = self.finish(&ran.outcome, ran.chain, ran.batch, context).await;
+            let finished = self.finish(&ran.outcome, ran.chain, ran.batch, context, None).await;
 
             match ran.outcome {
                 Outcome::Failed { error, .. } => {
@@ -286,7 +320,12 @@ impl Payload {
                     if let Err(error) = finished {
                         self.report(error, context).await;
                     }
-                    self.run_failed_hook(place, &error, context).await;
+                    if self.run_failed_hook(place, &error, context).await {
+                        let caught_up = self.catch_up(Ended::Failed, Some(&error), Limits::default(), context);
+                        if let Err(error) = caught_up.await {
+                            self.report(error, context).await;
+                        }
+                    }
                     Err(error)
                 }
                 Outcome::Settled(error) => {
@@ -295,7 +334,7 @@ impl Payload {
                 }
                 _ => finished,
             }
-            .map(|()| true)
+            .map(|_| true)
         }
         .instrument(span)
         .await
@@ -329,7 +368,10 @@ impl Payload {
         )
     }
 
-    pub(crate) async fn run_failed_hook(&self, place: Place<'_>, error: &Error, values: Option<&Arc<Values>>) {
+    /// Tell the job's batch, its chain and the job itself that it failed for good. Returns whether the batch
+    /// knew, in which case the caller goes on with [`Payload::catch_up`].
+    pub(crate) async fn run_failed_hook(&self, place: Place<'_>, error: &Error, values: Option<&Arc<Values>>) -> bool {
+        let mut recorded_before = false;
         self.in_context_with(values, async {
             let context = Context::expect("a failed job's chain");
             if let Some(id) = self.batch {
@@ -342,15 +384,16 @@ impl Payload {
                     BatchChanges::default(),
                     &context,
                 );
-                if let Err(error) = recorded.await {
-                    context.report(error);
+                match recorded.await {
+                    Ok(before) => recorded_before = before,
+                    Err(error) => context.report(error),
                 }
             }
             self.chain.call_catch(error, &context).await;
         })
         .await;
         let Ok(registered) = __Registration::find(&self.job) else {
-            return;
+            return recorded_before;
         };
 
         self.in_context_with(values, async {
@@ -366,6 +409,8 @@ impl Payload {
             }
         })
         .await;
+
+        recorded_before
     }
 
     pub(crate) async fn report(&self, error: Error, values: Option<&Arc<Values>>) {

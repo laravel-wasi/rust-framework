@@ -6,6 +6,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tracing::Instrument;
 
+use super::batch::{Ended, Limits};
 #[cfg(feature = "database")]
 use super::database::{self, FailedJob};
 use super::events::{JobFailed, JobInfo, JobOutcome, JobProcessed};
@@ -266,9 +267,10 @@ impl Worker {
     /// Process a reserved job with an optional remaining tick budget.
     ///
     /// When `defer_on_budget` is `true` and the job exceeds `budget` (where `budget` is shorter
-    /// than the job's own timeout), the job is returned to the queue via [`ErasedJob::unreserve`],
-    /// without consuming an attempt where the driver can, and `Ok(None)` is returned so the caller can
-    /// stop the tick cleanly instead of falsely failing a healthy job.
+    /// than the job's own timeout), or when another worker holds its batch's callbacks for longer than
+    /// `budget`, the job is returned to the queue via [`ErasedJob::unreserve`], without consuming an attempt
+    /// where the driver can, and `Ok(None)` is returned so the caller can stop the tick cleanly instead of
+    /// falsely failing a healthy job.
     pub(crate) async fn process_with_budget(
         &self,
         job: Reserved,
@@ -295,6 +297,8 @@ impl Worker {
                 number: job.attempts(),
             },
             timeout,
+            started,
+            budget,
             defer_on_timeout: defer_on_budget && budget_cuts_short,
             errors: options.max_errors.map(|max| Errors::new(payload.id, max)),
             options,
@@ -447,11 +451,18 @@ struct Run<'a> {
     place: Place<'a>,
     options: JobOptions,
     timeout: Duration,
+    started: Instant,
+    budget: Option<Duration>,
     defer_on_timeout: bool,
     errors: Option<Errors>,
 }
 
 impl Run<'_> {
+    /// How much of the tick's time is left, or `None` when there's no limit.
+    fn time_left(&self) -> Option<Duration> {
+        self.budget.map(|budget| budget.saturating_sub(self.started.elapsed()))
+    }
+
     async fn attempt(&mut self) -> Option<(Outcome, Option<Arc<Values>>)> {
         if let Some(error) = exhausted(self.job, &self.payload, &self.options, self.errors.as_ref())
             .instrument(untraced())
@@ -470,15 +481,18 @@ impl Run<'_> {
                 context,
             }) => {
                 // The job stays queued until its batch and chain have it, so neither is lost...
-                let outcome = match self.payload.finish(&outcome, chain, batch, context.as_ref()).await {
-                    Ok(()) => outcome,
+                let patience = self.time_left();
+                let finished = self.payload.finish(&outcome, chain, batch, context.as_ref(), patience);
+                let outcome = match finished.await {
+                    Ok(true) => Some(outcome),
+                    Ok(false) => None,
                     Err(error) if matches!(outcome, Outcome::Failed { .. }) => {
                         self.payload.report(error, context.as_ref()).await;
-                        outcome
+                        Some(outcome)
                     }
-                    Err(error) => Outcome::Failed { error, retry: true },
+                    Err(error) => Some(Outcome::Failed { error, retry: true }),
                 };
-                Some((outcome, context))
+                outcome.map(|outcome| (outcome, context))
             }
             Err(_) if self.defer_on_timeout => None,
             Err(_) => Some((
@@ -625,14 +639,15 @@ impl Run<'_> {
             Failed::Kept => {}
         }
         self.release_unique().await;
-        if crate::rt::timeout(self.timeout, payload.run_failed_hook(place, error, context))
-            .await
-            .is_err()
-        {
-            payload
-                .report(JobTimedOut::new(payload.name(), self.timeout).into(), context)
-                .await;
-        }
+        let hook = payload.run_failed_hook(place, error, context);
+        let recorded_before = match crate::rt::timeout(self.timeout, hook).await {
+            Ok(recorded_before) => recorded_before,
+            Err(_) => {
+                let error = JobTimedOut::new(payload.name(), self.timeout).into();
+                payload.report(error, context).await;
+                false
+            }
+        };
         payload
             .in_context_with(context, async {
                 emit(JobFailed {
@@ -643,8 +658,29 @@ impl Run<'_> {
                 Context::expect("a failed job").report_rendered(error);
             })
             .await;
+        if recorded_before {
+            self.catch_up(error, context).await;
+        }
 
         Ok(JobOutcome::Failed)
+    }
+
+    /// See to it that the batch's callbacks from when the job failed before run. The job has left its queue,
+    /// so when there's no time left for that, it's up to another retry.
+    async fn catch_up(&self, error: &Error, context: Option<&Arc<Values>>) {
+        let limits = Limits {
+            waiting: self.time_left(),
+            calling: Some(self.timeout),
+        };
+        match self.payload.catch_up(Ended::Failed, Some(error), limits, context).await {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(
+                target: "laravel::queue",
+                job = %self.payload.job,
+                "Another worker holds the callbacks of a failed job's batch. If it stopped, retry the job to call them"
+            ),
+            Err(error) => self.payload.report(error, context).await,
+        }
     }
 }
 
