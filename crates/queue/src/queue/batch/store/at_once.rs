@@ -4,11 +4,12 @@
 //! `record` looks at what each statement changed before it sends the next one, and `prune` at how many
 //! batches it deleted, so they need a transaction that stays open in between. D1 has none, but it runs a list of statements as a whole:
 //! all of them take effect, or none does. So here each statement works out for itself what to change,
-//! and the batch's row, read before and after them, tells which callbacks are due.
+//! and which callbacks to [note](super::due) as due.
 
 use jiff::Timestamp;
 use uuid::Uuid;
 
+use super::due::{self, Due, NOTED};
 use super::{BATCH_ONLY_CHUNK, Prune, Store, count, decode_options};
 use crate::Result;
 use crate::clock::system_timestamp;
@@ -51,13 +52,12 @@ const REVIVE: Step = Step {
     counter: "pending_jobs = pending_jobs +",
 };
 
-/// The batch's pending jobs, failed jobs, cancellation time, finishing time, and options.
-type State = (i64, i64, Option<Timestamp>, Option<Timestamp>, String);
+/// The batch's pending jobs, cancellation time, finishing time, and options.
+type State = (i64, Option<Timestamp>, Option<Timestamp>, String);
 
 impl Store {
-    /// [`Store::record`] in one go. A job that's recorded again changes nothing, so when a worker stops
-    /// after the last job is recorded and before it runs the callbacks, or D1's answer is lost, they
-    /// never run, as with every other database.
+    /// [`Store::record`] in one go. When D1's answer is lost, the job runs and is recorded again, which
+    /// changes nothing but finds the callbacks that are still due.
     pub(super) async fn record_at_once(
         &self,
         id: BatchId,
@@ -69,13 +69,13 @@ impl Store {
         let now = system_timestamp();
         let mut statements = Statements::about(self, id, member);
 
-        statements.read_state();
         match ended {
             Ended::Succeeded => {
                 // A job that failed before brings back the rest of its chain, which its failure skipped...
                 statements.take(&REVIVE, rest, Some("failed"));
                 statements.take(&RETRY, &[member], None);
                 statements.join(joined);
+                statements.note(Due::Then, "pending_jobs = 1 AND cancelled_at IS NULL", Some("pending"));
                 statements.take(&SUCCEED, &[member], None);
             }
             Ended::Failed => {
@@ -90,32 +90,35 @@ impl Store {
                 if !decode_options(&options)?.allow_failures {
                     statements.cancel(now);
                 }
+                statements.note(Due::Catch, "failed_jobs = 0", Some("pending"));
                 statements.take(&FAIL, &[member], None);
                 statements.take(&SKIP, rest, None);
             }
             Ended::Skipped => {
                 statements.take(&SKIP, &[member], None);
                 statements.take(&SKIP, rest, None);
+                let last = "finished_at IS NULL AND pending_jobs = 0 AND cancelled_at IS NULL";
+                statements.note(Due::Then, last, None);
             }
         }
         statements.finish(now);
-        statements.read_state();
+        statements.read();
 
         let sets = statements.run().await?;
-        let (Some(before), Some(after)) = (state(sets.first())?, state(sets.last())?) else {
+        let [.., state, notes] = sets.as_slice() else {
             return Ok(None);
         };
-        let (was_pending, was_failed, _, was_finished_at, _) = before;
-        let (pending, failed, cancelled_at, finished_at, options) = after;
-        let reached = Reached {
-            then: cancelled_at.is_none() && was_pending > 0 && pending == 0,
-            catch: was_failed == 0 && failed > 0,
-            finally: was_finished_at.is_none() && finished_at.is_some(),
-            cancelled: cancelled_at.is_some(),
-            options: decode_options(&options)?,
+        let Some(state) = state.rows.first() else {
+            return Ok(None);
         };
+        let (pending, cancelled_at, finished_at, options) = State::from_row(state)?;
+        let notes = notes
+            .rows
+            .iter()
+            .map(|row| <(String,)>::from_row(row).map(|(note,)| note))
+            .collect::<Result<Vec<_>, _>>()?;
 
-        Ok((reached.then || reached.catch || reached.finally).then_some(reached))
+        due::reached(&notes, member, ended, pending, cancelled_at, finished_at, &options)
     }
 
     /// Delete those of the batches that are still to prune, along with their jobs, and return how many
@@ -149,16 +152,13 @@ impl Store {
     }
 }
 
-fn state(set: Option<&ResultSet>) -> Result<Option<State>> {
-    set.and_then(|set| set.rows.first()).map(State::from_row).transpose()
-}
-
 /// Statements that run as a whole, about how one job of a batch ended.
 struct Statements<'a> {
     store: &'a Store,
     batches: String,
     jobs: String,
     batch: String,
+    job: Uuid,
     member: String,
     sql: Vec<String>,
     values: Vec<Value<'static>>,
@@ -172,6 +172,7 @@ impl<'a> Statements<'a> {
             batches: quote(driver, &store.table),
             jobs: quote(driver, &store.jobs_table),
             batch: id.to_string(),
+            job: member,
             member: member.to_string(),
             sql: Vec::new(),
             values: Vec::new(),
@@ -183,14 +184,47 @@ impl<'a> Statements<'a> {
         self.values.extend(values);
     }
 
-    fn read_state(&mut self) {
+    /// Read the batch's [`State`], and then the job's notes.
+    fn read(&mut self) {
         self.push(
             format!(
-                "SELECT pending_jobs, failed_jobs, cancelled_at, finished_at, options FROM {} WHERE id = ?",
+                "SELECT pending_jobs, cancelled_at, finished_at, options FROM {} WHERE id = ?",
                 self.batches
             ),
             [self.batch.clone().into()],
         );
+        let mut values: Vec<Value<'static>> = vec![self.batch.clone().into()];
+        values.extend(Due::ALL.map(|due| due.note(self.job).into()));
+        self.push(
+            format!(
+                "SELECT job_id FROM {} WHERE batch_id = ? AND job_id IN (?, ?, ?)",
+                self.jobs
+            ),
+            values,
+        );
+    }
+
+    /// Note that the job makes `due` due, if the batch meets `condition` and the job has the status `when`.
+    /// This goes before the step that it depends on, while the batch still shows what that will change.
+    fn note(&mut self, due: Due, condition: &str, when: Option<&str>) {
+        let (batches, jobs) = (&self.batches, &self.jobs);
+        let note = due.note(self.job);
+        let mut sql = format!(
+            "INSERT INTO {jobs} (batch_id, job_id, status) SELECT id, ?, '{NOTED}' FROM {batches} \
+             WHERE id = ? AND {condition} \
+             AND NOT EXISTS (SELECT 1 FROM {jobs} WHERE batch_id = ? AND job_id = ?)"
+        );
+        let mut values: Vec<Value<'static>> = vec![
+            note.clone().into(),
+            self.batch.clone().into(),
+            self.batch.clone().into(),
+            note.into(),
+        ];
+        if let Some(status) = when {
+            sql = format!("{sql} AND {}", self.job_is(status));
+            values.extend([self.batch.clone().into(), self.member.clone().into()]);
+        }
+        self.push(sql, values);
     }
 
     /// Whether the job has `status`, as a condition that binds the batch and the job.
@@ -286,6 +320,7 @@ impl<'a> Statements<'a> {
 
     /// Mark the batch as finished when no jobs but failed ones are pending, or else as unfinished.
     fn finish(&mut self, now: Timestamp) {
+        self.note(Due::Finally, "finished_at IS NULL AND pending_jobs = failed_jobs", None);
         self.push(
             format!(
                 "UPDATE {} SET finished_at = CASE WHEN pending_jobs = failed_jobs THEN ? END \

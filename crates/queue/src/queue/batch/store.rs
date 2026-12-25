@@ -1,5 +1,6 @@
 #[cfg(feature = "database-wasi")]
 mod at_once;
+mod due;
 
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -186,6 +187,7 @@ impl Store {
         self.connection
             .transaction(async |_| {
                 let batch = id.to_string();
+                let job = member;
                 let member = member.to_string();
                 let mut changed = self.set_status(&batch, &member, "pending", ended).await?;
                 let retried = ended == Ended::Succeeded
@@ -200,7 +202,7 @@ impl Store {
                     changed = 1;
                 }
                 if changed == 0 && skipped == 0 {
-                    return Ok(None);
+                    return self.still_due(&batch, job, ended).await;
                 }
                 let joined = if ended == Ended::Succeeded { joined } else { &[] };
                 self.insert_members(&batch, joined, CHUNK).await?;
@@ -249,13 +251,14 @@ impl Store {
                     self.batch(&batch).update(values! { finished_at: finished_at }).await?;
                 }
 
-                Ok(Some(Reached {
+                let reached = Reached {
                     then: !cancelled && was_pending > 0 && pending == 0,
                     catch: failed_now && was_failed == 0,
                     finally: finished_now && !finished,
                     cancelled,
                     options,
-                }))
+                };
+                self.note(&batch, job, reached, retried).await
             })
             .await
     }

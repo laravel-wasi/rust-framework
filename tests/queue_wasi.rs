@@ -522,12 +522,14 @@ async fn create_batch_tables() -> laravel::Result<()> {
 }
 
 /// A stand-in for Cloudflare D1: batch-only, at most 100 parameters to a statement, and on request a
-/// write to the batch tables that fails, as when D1 loses its connection to the database.
+/// query about batches that fails, as when D1 loses its connection to the database.
 #[derive(Debug)]
 struct D1Transport {
     inner: MemorySqlTransport,
-    /// How many of those writes still succeed before the one that fails.
-    writes_left: Mutex<Option<usize>>,
+    /// How many queries about batches still succeed before the one that fails.
+    queries_left: Mutex<Option<usize>>,
+    /// The query that failed.
+    failed: Mutex<Option<String>>,
     /// What another worker does right before the next batch of statements.
     meanwhile: Mutex<Option<&'static str>>,
 }
@@ -536,30 +538,35 @@ impl D1Transport {
     fn new() -> Self {
         Self {
             inner: MemorySqlTransport::batch_only(),
-            writes_left: Mutex::new(None),
+            queries_left: Mutex::new(None),
+            failed: Mutex::new(None),
             meanwhile: Mutex::new(None),
         }
     }
 
-    fn fail_after(&self, writes: usize) {
-        *self.writes_left.lock().unwrap() = Some(writes);
+    fn fail_after(&self, queries: usize) {
+        *self.queries_left.lock().unwrap() = Some(queries);
     }
 
-    fn has_failed(&self) -> bool {
-        self.writes_left.lock().unwrap().is_none()
+    fn stop_failing(&self) {
+        *self.queries_left.lock().unwrap() = None;
+    }
+
+    fn failed(&self) -> Option<String> {
+        self.failed.lock().unwrap().clone()
     }
 
     fn check(&self, sql: &str, params: usize) -> Result<(), SqlError> {
         if params > 100 {
             return Err(SqlError::Query(format!("D1_ERROR: too many SQL variables: {params}")));
         }
-        let writes = !sql.trim_start().to_ascii_lowercase().starts_with("select");
-        let mut left = self.writes_left.lock().unwrap();
-        if !writes || !sql.contains("job_batch") {
+        let mut left = self.queries_left.lock().unwrap();
+        if !sql.contains("job_batch") {
             return Ok(());
         }
         if *left == Some(0) {
             *left = None;
+            *self.failed.lock().unwrap() = Some(sql.to_owned());
             return Err(SqlError::Io("D1_ERROR: Network connection lost.".into()));
         }
         *left = left.map(|left| left - 1);
@@ -619,7 +626,7 @@ impl WasiBatchNote {
 }
 
 #[tokio::test]
-async fn wasi_batch_only_batch_finishes_whichever_write_about_a_succeeded_job_fails() -> laravel::Result<()> {
+async fn wasi_batch_only_batch_finishes_whichever_query_about_a_succeeded_job_fails() -> laravel::Result<()> {
     for failing in 0.. {
         let transport = Arc::new(D1Transport::new());
         let (app, log) = build_app_on(
@@ -638,27 +645,23 @@ async fn wasi_batch_only_batch_finishes_whichever_write_about_a_succeeded_job_fa
 
                 transport.fail_after(failing);
                 while queue::work_tick(TickOptions::default()).await?.processed > 0 {}
+                transport.stop_failing();
 
                 Ok::<_, laravel::Error>(queue::find_batch(id).await?.expect("the batch exists"))
             })
             .await?;
-        if !transport.has_failed() {
-            assert_eq!(log.all(), ["ran", "then", "finally"], "with no write failing");
-            assert!(failing > 0, "recording a job writes to the batch tables");
+        let Some(failed) = transport.failed() else {
+            assert_eq!(log.all(), ["ran", "then", "finally"], "with no query failing");
+            assert!(failing > 0, "running a batch's job queries the batch tables");
             return Ok(());
-        }
+        };
+        let failed = format!("after query {failing} failed: {failed}");
 
-        assert!(done.is_finished(), "after write {failing} failed: {done:?}");
-        assert_eq!(
-            (done.pending_jobs(), done.failed_jobs()),
-            (0, 0),
-            "after write {failing} failed"
-        );
-        assert_eq!(
-            log.all(),
-            ["ran", "ran", "then", "finally"],
-            "after write {failing} failed"
-        );
+        assert!(done.is_finished(), "{failed}: {done:?}");
+        assert_eq!((done.pending_jobs(), done.failed_jobs()), (0, 0), "{failed}");
+        let (ran, called): (Vec<_>, Vec<_>) = log.all().into_iter().partition(|entry| entry == "ran");
+        assert_eq!(called, ["then", "finally"], "{failed}");
+        assert!((1..=2).contains(&ran.len()), "{failed}: ran {} times", ran.len());
     }
 
     Ok(())
@@ -701,6 +704,134 @@ async fn progress(id: BatchId) -> laravel::Result<(u64, u64, u64, bool)> {
         batch.failed_jobs(),
         batch.is_finished(),
     ))
+}
+
+/// Fails until the log says it's repaired.
+#[derive(Queueable)]
+struct WasiRepairedJob;
+
+#[job(name = "wasi.repaired")]
+impl WasiRepairedJob {
+    async fn handle(self, log: Inject<Log>) -> laravel::Result<()> {
+        if log.all().contains(&"repaired".to_owned()) {
+            return Ok(());
+        }
+        Err(laravel::abort_with(500, "broken"))
+    }
+}
+
+/// Never returns before the log says that the worker is up again.
+#[derive(Queueable)]
+struct WasiInterruptedNote;
+
+#[callback]
+impl WasiInterruptedNote {
+    async fn then(self, log: Inject<Log>) {
+        note_or_hang(&log, "then").await;
+    }
+
+    async fn catch(self, _error: &laravel::Error, log: Inject<Log>) {
+        note_or_hang(&log, "catch").await;
+    }
+
+    async fn finally(self, log: Inject<Log>) {
+        note_or_hang(&log, "finally").await;
+    }
+}
+
+async fn note_or_hang(log: &Log, point: &str) {
+    if log.all().contains(&"up again".to_owned()) {
+        log.push(point);
+        return;
+    }
+    log.push(format!("stopped in {point}"));
+    std::future::pending().await
+}
+
+/// Deliver a job to a worker that stops while it runs one of the batch's callbacks.
+async fn deliver_and_stop(payload: &str, log: &Log) {
+    let stopped = async {
+        while !log.all().iter().any(|entry| entry.starts_with("stopped")) {
+            laravel_rt::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        delivered = deliver(payload) => panic!("the callback returned: {delivered:?}"),
+        () = stopped => {}
+    }
+}
+
+async fn exercise_interrupted_callbacks(transport_name: &'static str, batch_only: bool) -> laravel::Result<()> {
+    let batch_of = |batch: queue::PendingBatch| async move {
+        let id = batch
+            .allow_failures()
+            .then(WasiInterruptedNote)
+            .catch(WasiInterruptedNote)
+            .finally(WasiInterruptedNote)
+            .await?;
+        Ok::<_, laravel::Error>((id, take_payloads().await?.remove(0)))
+    };
+    for (repaired, outcome, first, due) in [
+        // The last job succeeds...
+        (
+            Some("before"),
+            JobOutcome::Succeeded,
+            "stopped in then",
+            &["then", "finally"][..],
+        ),
+        // ...or fails for good, and does so again when it's retried...
+        (None, JobOutcome::Failed, "stopped in catch", &["catch", "finally"]),
+        // ...or succeeds then, with no failure left to tell of.
+        (
+            Some("after"),
+            JobOutcome::Succeeded,
+            "stopped in catch",
+            &["then", "finally"],
+        ),
+    ] {
+        let (app, log) = build_app(transport_name, batch_only);
+        app.scope(async || {
+            create_queue_tables().await?;
+            create_batch_tables().await?;
+            let (id, payload) = batch_of(queue::batch([WasiRepairedJob])).await?;
+            if repaired == Some("before") {
+                log.push("repaired");
+            }
+            deliver_and_stop(&payload, &log).await;
+            assert_eq!(log.all().last().map(String::as_str), Some(first));
+
+            if repaired == Some("after") {
+                log.push("repaired");
+            }
+            log.push("up again");
+            let before = log.all().len();
+            for delivery in 2..=3 {
+                assert_eq!(deliver(&payload).await?, outcome, "delivery {delivery}");
+                assert_eq!(
+                    log.all().split_off(before),
+                    due,
+                    "delivery {delivery}, repaired {repaired:?}"
+                );
+            }
+            assert!(queue::find_batch(id).await?.expect("the batch exists").is_finished());
+            let left = db::default_connection()?.table("job_batch_jobs").count().await?;
+            assert_eq!(left, 1, "only the job's own row is left");
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wasi_batch_callbacks_run_after_a_worker_stopped_in_one_interactive() -> laravel::Result<()> {
+    exercise_interrupted_callbacks("queue-wasi-callbacks-interactive", false).await
+}
+
+#[tokio::test]
+async fn wasi_batch_callbacks_run_after_a_worker_stopped_in_one_batch_only() -> laravel::Result<()> {
+    exercise_interrupted_callbacks("queue-wasi-callbacks-batch-only", true).await
 }
 
 async fn exercise_batches(transport_name: &'static str, batch_only: bool) -> laravel::Result<()> {

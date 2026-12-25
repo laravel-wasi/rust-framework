@@ -1072,6 +1072,8 @@ You can register [callbacks](#chain-failures) for three points in a batch's life
 | `catch` | The first job in the batch fails permanently | `&Batch` and `&laravel::Error` |
 | `finally` | Every job has finished, whether it succeeded, failed, or was skipped | `&Batch` |
 
+A job leaves its queue only after the callbacks it triggers have run. If a worker stops before then, the next worker runs the job again and calls them, so a callback may run more than once: write callbacks to be idempotent. A job that failed permanently has already left its queue. If the worker stops before that job's callbacks have run, they run when you [retry the job](#failed-jobs).
+
 For example, this callback marks the `Import` model complete or records the failure reason:
 
 ```rust

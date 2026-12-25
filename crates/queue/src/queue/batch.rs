@@ -157,7 +157,9 @@ impl BatchSpec {
                         cancelled: false,
                         options: self.options,
                     };
-                    fire(id, reached, None, &context).await;
+                    if let Err(error) = fire(id, reached, None, &context).await {
+                        context.report(error);
+                    }
                     return Ok(id);
                 }
                 Created::Pending => {}
@@ -393,14 +395,17 @@ fn record<'a>(
     Box::pin(async move {
         let store = Store::open(&QueueManager::of(context.services()))?;
         if let Some(reached) = store.record(id, member, ended, &rest, &joined).await? {
-            fire(id, reached, error, &context).await;
+            fire(id, reached, error, &context).await?;
+            if let Err(error) = store.called(id, member).await {
+                context.report(error);
+            }
         }
 
         Ok(())
     })
 }
 
-async fn fire(id: BatchId, reached: Reached, error: Option<&Error>, context: &Context) {
+async fn fire(id: BatchId, reached: Reached, error: Option<&Error>, context: &Context) -> Result<()> {
     let Reached {
         then,
         catch,
@@ -445,7 +450,8 @@ async fn fire(id: BatchId, reached: Reached, error: Option<&Error>, context: &Co
             }
         }
         Ok(None) => {}
-        Err(error) => context.report(error),
+        // They're still due, so the job must stay on its queue...
+        Err(error) => return Err(error),
     }
 
     if finally
@@ -454,6 +460,8 @@ async fn fire(id: BatchId, reached: Reached, error: Option<&Error>, context: &Co
     {
         context.report(error);
     }
+
+    Ok(())
 }
 
 async fn go_on(id: BatchId, continuation: Continuation, cancelled: bool, context: &Context) -> Result<()> {
@@ -982,6 +990,10 @@ mod unsupported {
             _rest: &[uuid::Uuid],
             _joined: &[uuid::Uuid],
         ) -> Result<Option<Reached>> {
+            match self.0 {}
+        }
+
+        pub(crate) async fn called(&self, _id: BatchId, _job: uuid::Uuid) -> Result<()> {
             match self.0 {}
         }
 
