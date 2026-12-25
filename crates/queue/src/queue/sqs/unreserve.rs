@@ -3,18 +3,25 @@
 //! SQS counts every receive and can't take one back. So the job goes back in a new message, whose
 //! envelope carries the attempts the job used up, and the message it came in is deleted.
 //!
-//! A new message would lose the job its place in a FIFO queue's group. There the job is released
-//! instead, and the attempt counts.
+//! A new message would lose the job its place in a FIFO queue's group. There the job goes back in the
+//! message it came in, and the cache counts the receives that weren't attempts.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{Envelope, Reserved, Sqs, SqsJob, VISIBILITY, is_fifo};
+use super::{Envelope, OVERFLOW_TTL, Reserved, Sqs, SqsJob, VISIBILITY, is_fifo};
 use crate::Result;
 use crate::queue::{Reservation, ReservedJob as _};
 
+const RETURNS_PREFIX: &str = "laravel:sqs-returns:";
+
 pub(super) async fn unreserve(job: &SqsJob) -> Result<Reservation> {
     if is_fifo(&job.url) {
+        // The job must still be this worker's, or else its reservation lapsed, which is an attempt...
+        if !job.sqs.hide(&job.url, &job.receipt, VISIBILITY).await? {
+            return Ok(Reservation::Lost);
+        }
+        job.sqs.count_return(&job.message_id).await;
         return job.release(Duration::ZERO).await;
     }
 
@@ -24,8 +31,47 @@ pub(super) async fn unreserve(job: &SqsJob) -> Result<Reservation> {
     crate::task::spawn(async move { swap(&sqs, &url, &receipt, copy).await }).await?
 }
 
+impl Sqs {
+    /// Count a receive of a FIFO queue's message that wasn't an attempt. This comes before the message is
+    /// visible again, so the next worker to receive it knows.
+    pub(crate) async fn count_return(&self, message_id: &str) {
+        let key = format!("{RETURNS_PREFIX}{message_id}");
+        let counted = async { self.cache()?.increment_or_add(&key, 1, OVERFLOW_TTL).await };
+        if let Err(error) = counted.await {
+            cache_failed(&error);
+        }
+    }
+
+    /// How many of the times that a message was received were attempts at its job.
+    pub(crate) async fn attempts(&self, url: &str, message_id: &str, received: u32) -> u32 {
+        // Only a FIFO queue's message can come back, and not on its first receive...
+        if received < 2 || !is_fifo(url) {
+            return received;
+        }
+        let key = format!("{RETURNS_PREFIX}{message_id}");
+        let returns = async { self.cache()?.get::<u32>(&key).await };
+        match returns.await {
+            Ok(returns) => received.saturating_sub(returns.unwrap_or_default()),
+            Err(error) => {
+                cache_failed(&error);
+                received
+            }
+        }
+    }
+}
+
+fn cache_failed(error: &crate::Error) {
+    crate::foundation::telemetry::logging(error, || {
+        tracing::warn!(
+            target: "laravel::queue",
+            %error,
+            "The cache couldn't tell how often a job went back to its queue without an attempt, so those count as attempts"
+        );
+    });
+}
+
 /// The job as it was before this attempt.
-fn copy(reserved: &Reserved) -> Envelope {
+pub(crate) fn copy(reserved: &Reserved) -> Envelope {
     let (mut envelope, _) = Envelope::grouped(reserved.payload.clone());
     if let Some(key) = &reserved.cache_key {
         envelope.payload.clone_from(key);
@@ -70,7 +116,7 @@ async fn swap(sqs: &Sqs, url: &str, receipt: &str, copy: Envelope) -> Result<Res
     }
 }
 
-async fn send_now(sqs: &Sqs, url: &str, envelope: Envelope) -> Result<()> {
+pub(crate) async fn send_now(sqs: &Sqs, url: &str, envelope: Envelope) -> Result<()> {
     let mut message = sqs.message(url, envelope, Duration::ZERO, None).await?;
     // The queue's own delay already applied when the job was dispatched...
     message.delay_seconds = Some(0);

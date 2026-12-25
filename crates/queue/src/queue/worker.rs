@@ -70,9 +70,10 @@ pub struct TickOptions {
     /// this counts as a timeout. A later job goes back to its queue, and the next tick runs it from the
     /// start.
     ///
-    /// On an SQS FIFO queue or a `cloud` connection, going back uses up an attempt, so allow jobs there
-    /// more `tries` than they need otherwise. On another SQS queue, the job goes back in a new message
-    /// that replaces the old one, and may run twice if that stops halfway.
+    /// Going back doesn't use up an attempt. On SQS and Laravel Cloud, the job goes back in a new message
+    /// that replaces the old one, and may run twice if that stops halfway. On a FIFO queue it keeps its
+    /// message, and with it its place, while the cache counts how often it went back. So the workers of
+    /// a FIFO queue need a cache store that they share, or going back uses up an attempt after all.
     ///
     /// Allow more than the longest job takes, along with the time the connection waits for a job, such as
     /// a Redis connection's `block_for`. A long job that other queues' jobs keep running ahead of may go

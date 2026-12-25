@@ -230,8 +230,7 @@ pub trait ReservedJob: Send + Sync + 'static {
     ///
     /// A [tick](super::work_tick) returns a job this way when it has no time left for it. By default,
     /// this method [releases](Self::release) the job, so a driver that counts an attempt with each
-    /// reservation should override it to take that attempt back. Not every backend can: on an SQS FIFO
-    /// queue, or a `cloud` connection, the attempt counts.
+    /// reservation should override it to take that attempt back.
     ///
     /// # Errors
     ///

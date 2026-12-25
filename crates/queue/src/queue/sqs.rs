@@ -1,8 +1,9 @@
 //! The `sqs` driver: jobs in Amazon SQS queues.
 //!
 //! A job's attempt count is its message's receive count, which SQS keeps only approximately, plus the
-//! attempts its envelope carries from an earlier message. A release hides the message for its delay, at
-//! most until 12 hours after the message was received, so the job keeps its place and its count.
+//! attempts its envelope carries from an earlier message. A FIFO queue's job that a tick [gave back](unreserve)
+//! has as many fewer. A release hides the message for its delay, at most until 12 hours after the
+//! message was received, so the job keeps its place and its count.
 //!
 //! Each message wraps its payload in an envelope that carries the job's message group. SQS
 //! delays a message by at most 15 minutes, so the driver sends a longer delay in hops of up to
@@ -34,6 +35,8 @@ use aws_sdk_sqs::types::{MessageSystemAttributeName, QueueAttributeName, SendMes
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+
+pub(crate) use unreserve::{copy, send_now};
 
 use super::driver::{ReserveUntil, is_stopped, stopped};
 use super::{Driver, LEASE, QueueSizes, Reservation, ReservedJob};
@@ -344,18 +347,21 @@ impl Sqs {
                 return Ok(None);
             };
             let receipt = message.receipt_handle.unwrap_or_default();
+            let message_id = message.message_id.unwrap_or_default();
             let received = message
                 .attributes
                 .as_ref()
                 .and_then(|attributes| attributes.get(&MessageSystemAttributeName::ApproximateReceiveCount))
                 .and_then(|count| count.parse().ok())
                 .unwrap_or(1);
+            let received = self.attempts(&url, &message_id, received).await;
 
             match self.open(message.body.unwrap_or_default(), received).await? {
                 Opened::Due(reserved) => {
                     return Ok(Some(SqsJob {
                         sqs: Arc::clone(self),
                         url,
+                        message_id,
                         receipt,
                         queue: queue.to_owned(),
                         reserved,
@@ -557,6 +563,7 @@ pub(crate) struct Reserved {
 pub(crate) struct SqsJob {
     sqs: Arc<Sqs>,
     url: String,
+    message_id: String,
     receipt: String,
     queue: String,
     reserved: Reserved,

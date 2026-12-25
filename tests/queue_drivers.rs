@@ -769,7 +769,7 @@ mod sqs {
 
     #[tokio::test]
     #[ignore = "requires LARAVEL_TEST_SQS_ENDPOINT pointing to an SQS emulator"]
-    async fn a_job_a_tick_hands_back_to_an_sqs_fifo_queue_keeps_its_place_and_uses_an_attempt() {
+    async fn a_job_a_tick_hands_back_to_an_sqs_fifo_queue_keeps_its_place_and_its_attempts() {
         let client = client().await;
         let (name, url) = create_fifo_queue(&client, "handed-back").await;
         let directory = crate::support::TempDir::new("queue-sqs-handed-back-fifo");
@@ -790,7 +790,7 @@ mod sqs {
                 "flaky 5 ran as attempt 1",
                 "cut short started as attempt 1",
                 "cut short started as attempt 2",
-                "cut short started as attempt 3",
+                "cut short started as attempt 2",
                 "cut short finished",
                 "flaky 6 ran as attempt 1",
             ]
@@ -1230,6 +1230,63 @@ mod sqs {
             failed(&app).await.is_empty(),
             "Laravel Cloud keeps the failed job, not the table"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires LARAVEL_TEST_SQS_ENDPOINT pointing to an SQS emulator"]
+    async fn a_job_a_tick_hands_back_to_laravel_cloud_keeps_its_attempts() {
+        let client = client().await;
+        for (has_agent, fifo) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (name, url) = if fifo {
+                create_fifo_queue(&client, "managed-back").await
+            } else {
+                create_queue(&client, "managed-back").await
+            };
+            let directory = crate::support::TempDir::new("queue-cloud-handed-back");
+            let socket = directory.join("agent.sock");
+            let results = agent(socket.clone(), url.clone(), false).await;
+            let events_socket = directory.join("events.sock");
+            let events = events(&events_socket);
+
+            let mut config = serde_json::json!({
+                "driver": "cloud",
+                "connection": { "driver": "sqs", "region": "us-east-1", "key": "test", "secret": "test", "queue": name },
+                "queues": [name],
+            });
+            if has_agent {
+                config["agent"] = serde_json::json!({ "enabled": true, "socket": socket });
+            }
+            let mut cloud: CloudQueue = config.to_string().parse().unwrap();
+            cloud.connection.endpoint = Some(endpoint());
+            cloud.events = format!("unix://{}", events_socket.display());
+            let app = application(&directory, cloud.into()).await;
+            app.scope(async || {
+                Flaky { id: 5, failures: 0 }.dispatch().await?;
+                CutShort.dispatch().await
+            })
+            .await
+            .unwrap();
+
+            let case = format!("agent: {has_agent}, FIFO: {fifo}");
+            assert_eq!(tick(&app, 2_000).await, (2, 0), "{case}");
+            assert_eq!(tick(&app, 20_000).await, (1, 0), "{case}");
+            assert_eq!(
+                records(&app).await,
+                [
+                    "flaky 5 ran as attempt 1",
+                    "cut short started as attempt 1",
+                    "cut short started as attempt 2",
+                    "cut short started as attempt 2",
+                    "cut short finished",
+                ],
+                "{case}"
+            );
+            assert_no_jobs_left(&client, &url).await;
+            // The job was retried once and handed back once...
+            let events = collected(&events, 10).await;
+            assert_eq!(of_type(&events, "released").len(), 2, "{case}: {events:#?}");
+            assert_eq!(results.lock().unwrap().is_empty(), !has_agent, "{case}");
+        }
     }
 
     #[tokio::test]

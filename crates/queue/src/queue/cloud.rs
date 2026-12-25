@@ -16,6 +16,7 @@ use crate::{Error, Result};
 
 #[cfg(feature = "database")]
 pub(crate) mod dashboard;
+mod unreserve;
 
 pub(crate) struct CloudDriver {
     sqs: SqsDriver,
@@ -124,10 +125,13 @@ impl CloudDriver {
             let Some(message) = agent.next_until(sqs, queue, stop.as_deref_mut()).await? else {
                 return Ok(None);
             };
-            match sqs.open(message.body, message.received).await? {
+            let received = sqs.attempts(&message.url, &message.id, message.received).await;
+            match sqs.open(message.body, received).await? {
                 Opened::Due(reserved) => {
                     return Ok(Some(AgentJob {
                         agent: Arc::clone(agent),
+                        sqs: Arc::clone(sqs),
+                        url: message.url,
                         message_id: message.id,
                         receipt: message.receipt,
                         queue: queue.to_owned(),
@@ -240,6 +244,18 @@ impl ReservedJob for CloudJob {
         Ok(released)
     }
 
+    async fn unreserve(&self) -> Result<Reservation> {
+        let returned = match &self.source {
+            Source::Sqs(job) => job.unreserve().await?,
+            Source::Agent(job) => unreserve::unreserve(job).await?,
+        };
+        if returned == Reservation::Held {
+            self.finished("released", timestamp()).await;
+        }
+
+        Ok(returned)
+    }
+
     async fn fail(&self, error: &Error) -> Result<Failed> {
         if self.delete_message().await? == Reservation::Lost {
             return Ok(Failed::Lost);
@@ -272,6 +288,8 @@ impl ReservedJob for CloudJob {
 
 pub(crate) struct AgentJob {
     agent: Arc<Agent>,
+    sqs: Arc<Sqs>,
+    url: String,
     message_id: String,
     receipt: Option<String>,
     queue: String,
