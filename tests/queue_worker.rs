@@ -681,8 +681,12 @@ async fn database_contracts(url: String) {
     let app = application(url.clone()).await;
     skip_locked_contract(&app).await;
     #[cfg(feature = "database-sqlite")]
-    crate::queue_batches::concurrent_completion_contract(&crate::queue_batches::application(url, "database").await)
-        .await;
+    {
+        use crate::queue_batches::{application, concurrent_completion_contract, interrupted_callbacks_contract};
+
+        concurrent_completion_contract(&application(url.clone(), "database").await).await;
+        interrupted_callbacks_contract(&application(url, "database").await).await;
+    }
 }
 
 #[cfg(feature = "database-sqlite")]

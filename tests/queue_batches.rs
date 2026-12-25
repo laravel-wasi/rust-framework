@@ -737,6 +737,62 @@ async fn sqlite_batches_finish_once_when_jobs_finish_concurrently() {
     concurrent_completion_contract(&sqlite(&directory, "database").await).await;
 }
 
+/// Never returns from `then` the first time, as when its worker stops there.
+#[derive(Queueable)]
+struct InterruptedNote;
+
+#[callback]
+impl InterruptedNote {
+    async fn then(self, records: Inject<Records>) {
+        let is_first = !records.all().contains(&"then starts".to_owned());
+        records.push("then starts");
+        if is_first {
+            std::future::pending::<()>().await;
+        }
+        records.push("then");
+    }
+
+    async fn finally(self, records: Inject<Records>) {
+        records.push("finally");
+    }
+}
+
+pub(crate) async fn interrupted_callbacks_contract(app: &Application) {
+    let batch = queue::batch([item("job")])
+        .then(InterruptedNote)
+        .finally(InterruptedNote);
+    let id = dispatch(app, batch).await;
+    let started = async {
+        while !records(app).await.contains(&"then starts".to_owned()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        worked = work(app, "") => panic!("the worker didn't wait for the callback: {}", worked.error_output()),
+        () = started => {}
+    }
+
+    app.travel(2.minutes());
+    work(app, "").await.assert_successful();
+    assert_eq!(
+        records(app).await,
+        ["job", "then starts", "then starts", "then", "finally", "failed job"],
+        "the job is out of tries, but the batch has it as succeeded"
+    );
+    assert_eq!(counts(app, id).await, (1, 0, 0));
+    let rows = app
+        .scope(async || db::default_connection()?.table("job_batch_jobs").count().await)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1, "nothing is due any more");
+}
+
+#[tokio::test]
+async fn sqlite_batches_call_their_callbacks_after_a_worker_stopped_in_one() {
+    let directory = crate::support::TempDir::new("queue-batches-interrupted");
+    interrupted_callbacks_contract(&sqlite(&directory, "database").await).await;
+}
+
 #[tokio::test]
 async fn a_batch_dispatched_in_a_transaction_waits_for_the_commit() {
     let directory = crate::support::TempDir::new("queue-batches-transaction");

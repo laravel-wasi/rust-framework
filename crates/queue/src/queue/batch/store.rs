@@ -2,11 +2,13 @@
 mod at_once;
 mod due;
 
+use std::time::Duration;
+
 use jiff::Timestamp;
 use uuid::Uuid;
 
 use self::due::Due;
-use super::{Batch, BatchId, BatchInternals as _, BatchSpec, Created, Ended, Options, Reached};
+use super::{Batch, BatchId, BatchInternals as _, BatchSpec, Created, Ended, Options, Recorded};
 use crate::Result;
 use crate::clock::system_timestamp;
 use crate::db::{Builder, Connection, Values, col, values};
@@ -189,7 +191,7 @@ impl Store {
         ended: Ended,
         rest: &[Uuid],
         joined: &[Uuid],
-    ) -> Result<Option<Reached>> {
+    ) -> Result<Recorded> {
         // Every other kind of connection can hold a transaction open...
         #[cfg(feature = "database-wasi")]
         if !crate::db::supports_interactive_transactions(&self.connection).await? {
@@ -209,11 +211,16 @@ impl Store {
                     Ended::Succeeded if retried => (0, self.move_all(&batch, rest, "skipped", "pending").await?),
                     Ended::Succeeded => (0, 0),
                 };
+                // Whoever recorded it before may have stopped before the callbacks, or still be at them...
+                let mut recorded = Recorded {
+                    reached: None,
+                    check_again: (changed == 0).then_some(Duration::ZERO),
+                };
                 if retried {
                     changed = 1;
                 }
                 if changed == 0 && skipped == 0 {
-                    return self.still_due(id, job, ended).await;
+                    return Ok(recorded);
                 }
                 let joined = if ended == Ended::Succeeded { joined } else { &[] };
                 self.insert_members(&batch, joined, CHUNK).await?;
@@ -243,7 +250,7 @@ impl Store {
                     .first::<(i64, i64, Option<Timestamp>, Option<Timestamp>, String)>()
                     .await?
                 else {
-                    return Ok(None);
+                    return Ok(recorded);
                 };
                 let (was_pending, was_failed) = (pending + pending_by, failed - failed_by);
                 let mut cancelled = cancelled_at.is_some();
@@ -267,7 +274,9 @@ impl Store {
                     (Due::Catch, failed_now && was_failed == 0),
                     (Due::Finally, finished_now && !finished),
                 ];
-                self.note(id, job, ended, due, retried).await
+                recorded.reached = self.note(id, job, ended, due).await?;
+
+                Ok(recorded)
             })
             .await
     }

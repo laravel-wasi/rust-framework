@@ -348,6 +348,13 @@ pub(crate) struct Reached {
 }
 
 #[derive(Debug, Default)]
+pub(crate) struct Recorded {
+    pub(crate) reached: Option<Reached>,
+    /// When to check whether callbacks from when the job was recorded before are still due.
+    pub(crate) check_again: Option<Duration>,
+}
+
+#[derive(Debug, Default)]
 pub struct BatchChanges {
     pub added: Vec<Chain>,
     pub cancel: bool,
@@ -401,21 +408,27 @@ fn record<'a>(
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         let store = Store::open(&QueueManager::of(context.services()))?;
-        if let Some(mut reached) = store.record(id, member, ended, &rest, &joined).await? {
-            let notes = std::mem::take(&mut reached.notes);
-            // Only a retry of the job that failed gets here without its error, if the batch was cancelled...
-            let failed_before = (ended == Ended::Skipped).then(|| {
-                crate::error::fail(format!(
-                    "a job of the batch `{id}` failed, but its worker stopped before the batch's callbacks had run"
-                ))
-            });
-            let calling = fire(id, reached, error.or(failed_before.as_ref()), &context);
-            if let Err(error) = store.call(id, &notes, calling).await {
-                context.report(error);
+        let mut recorded = store.record(id, member, ended, &rest, &joined).await?;
+        loop {
+            if let Some(mut reached) = recorded.reached {
+                let notes = std::mem::take(&mut reached.notes);
+                // Only a retry of the job that failed gets here without its error, if the batch was cancelled...
+                let failed_before = (ended == Ended::Skipped).then(|| {
+                    crate::error::fail(format!(
+                        "a job of the batch `{id}` failed, but its worker stopped before the batch's callbacks had run"
+                    ))
+                });
+                let calling = fire(id, reached, error.or(failed_before.as_ref()), &context);
+                if let Err(error) = store.call(id, &notes, calling).await {
+                    context.report(error);
+                }
             }
+            let Some(delay) = recorded.check_again else {
+                return Ok(());
+            };
+            crate::rt::sleep(delay).await;
+            recorded = store.still_due(id, member, ended).await?;
         }
-
-        Ok(())
     })
 }
 
@@ -964,7 +977,7 @@ impl IntoJobs for PendingBatch {}
 mod unsupported {
     use std::convert::Infallible;
 
-    use super::{Batch, BatchId, BatchSpec, Created, Ended, Options, Reached};
+    use super::{Batch, BatchId, BatchSpec, Created, Ended, Options, Recorded};
     use crate::queue::QueueManager;
 
     use crate::Result;
@@ -994,7 +1007,11 @@ mod unsupported {
             _ended: Ended,
             _rest: &[uuid::Uuid],
             _joined: &[uuid::Uuid],
-        ) -> Result<Option<Reached>> {
+        ) -> Result<Recorded> {
+            match self.0 {}
+        }
+
+        pub(crate) async fn still_due(&self, _id: BatchId, _job: uuid::Uuid, _ended: Ended) -> Result<Recorded> {
             match self.0 {}
         }
 

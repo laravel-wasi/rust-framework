@@ -6,6 +6,8 @@
 //! all of them take effect, or none does. So here each statement works out for itself what to change,
 //! and which callbacks to [note](super::due) as due.
 
+use std::time::Duration;
+
 use jiff::Timestamp;
 use uuid::Uuid;
 
@@ -15,7 +17,7 @@ use crate::Result;
 use crate::clock::system_timestamp;
 use crate::db::identifier::quote;
 use crate::db::{AssertSqlSafe, FromRow as _, ResultSet, Value};
-use crate::queue::batch::{BatchId, Ended, Reached};
+use crate::queue::batch::{BatchId, Ended, Recorded};
 
 /// A step that jobs take from one status to another, and the counter that follows them.
 ///
@@ -62,11 +64,11 @@ impl Store {
         ended: Ended,
         rest: &[Uuid],
         joined: &[Uuid],
-    ) -> Result<Option<Reached>> {
+    ) -> Result<Recorded> {
         let now = system_timestamp();
         let mut statements = Statements::about(self, id, member, now);
 
-        statements.read_job();
+        statements.read_notes();
         match ended {
             Ended::Succeeded => {
                 // A job that failed before brings back the rest of its chain, which its failure skipped...
@@ -83,7 +85,7 @@ impl Store {
                     .value("options")
                     .await?;
                 let Some(options) = options else {
-                    return Ok(None);
+                    return Ok(Recorded::default());
                 };
                 if !decode_options(&options)?.allow_failures {
                     statements.cancel(now);
@@ -100,22 +102,32 @@ impl Store {
             }
         }
         statements.finish(now);
-        statements.read_job();
+        statements.read_notes();
         statements.read_batch(&BATCH_COLUMNS);
         statements.read_batch(&["options"]);
 
         let sets = statements.run().await?;
         let [before, .., after, batch, options] = sets.as_slice() else {
-            return Ok(None);
+            return Ok(Recorded::default());
         };
         let (Some(batch), Some(options)) = (batch.rows.first(), options.rows.first()) else {
-            return Ok(None);
+            return Ok(Recorded::default());
         };
-        let rows = |set: &ResultSet| set.rows.iter().map(due::Row::from_row).collect::<Result<Vec<_>>>();
-        let notes = due::left(&rows(before)?, &rows(after)?, member, now);
+        let notes = |set: &ResultSet| -> Result<Vec<String>> {
+            let notes = set.rows.iter().map(<(String,)>::from_row);
+            notes.map(|note| Ok(note?.0)).collect()
+        };
+        let before = notes(before)?;
+        let new = notes(after)?
+            .into_iter()
+            .filter(|note| !before.contains(note))
+            .collect();
         let (options,) = <(String,)>::from_row(options)?;
 
-        due::reached(notes, member, ended, id, BatchRow::from_row(batch)?, &options)
+        Ok(Recorded {
+            reached: due::reached(new, member, ended, id, BatchRow::from_row(batch)?, &options)?,
+            check_again: (!before.is_empty()).then_some(Duration::ZERO),
+        })
     }
 
     /// Delete those of the batches that are still to prune, along with their jobs, and return how many
@@ -191,13 +203,12 @@ impl<'a> Statements<'a> {
         );
     }
 
-    /// Read the job's own row, and the notes about it.
-    fn read_job(&mut self) {
+    fn read_notes(&mut self) {
         let mut values: Vec<Value<'static>> = vec![self.batch.clone().into()];
-        values.extend(due::ids(self.job).into_iter().map(Into::into));
+        values.extend(Due::ALL.map(|due| due.note(self.job).into()));
         self.push(
             format!(
-                "SELECT job_id, status FROM {} WHERE batch_id = ? AND job_id IN (?, ?, ?, ?)",
+                "SELECT job_id FROM {} WHERE batch_id = ? AND job_id IN (?, ?, ?)",
                 self.jobs
             ),
             values,
