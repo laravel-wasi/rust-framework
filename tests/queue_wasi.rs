@@ -1144,6 +1144,104 @@ async fn wasi_waiting_for_batch_callbacks_costs_no_hook_and_no_tick_its_time_bat
     exercise_waiting_for_callbacks("queue-wasi-waiting-batch-only", true).await
 }
 
+/// Can be retried for a minute.
+#[derive(Queueable)]
+struct WasiBriefJob;
+
+#[job(name = "wasi.brief", retry_for = 1.minutes())]
+impl WasiBriefJob {
+    async fn handle(self, log: Inject<Log>) {
+        log.push("ran");
+    }
+}
+
+/// Another worker takes its batch's callbacks while its `failed` hook runs.
+#[derive(Queueable)]
+struct WasiTakenJob;
+
+#[job(name = "wasi.taken")]
+impl WasiTakenJob {
+    async fn handle(self) {}
+
+    async fn failed(self) -> laravel::Result<()> {
+        db::default_connection()?
+            .table("job_batch_jobs")
+            .filter(db::col("status").eq("due0000000000000"))
+            .update(db::values! { status: "due8000000000000" })
+            .await
+            .map(drop)
+    }
+}
+
+async fn exercise_time_spent_waiting(transport_name: &'static str, batch_only: bool) -> laravel::Result<()> {
+    // The time for which a job waits for another worker isn't part of the time it can be retried for...
+    let (app, log) = build_app(transport_name, batch_only);
+    app.scope(async || {
+        create_queue_tables().await?;
+        create_batch_tables().await?;
+        queue::batch([WasiBriefJob]).then(WasiSlowNote).await?;
+        let payload = take_payloads().await?.remove(0);
+        deliver_and_stop_in("then", &payload, &log).await;
+
+        let mut second = std::pin::pin!(deliver(&payload));
+        tokio::select! {
+            delivered = &mut second => panic!("it didn't wait: {delivered:?}"),
+            () = laravel_rt::sleep(Duration::from_secs(20)) => {}
+        }
+        app.travel(Duration::from_secs(120));
+        log.push("go on");
+        assert_eq!(second.await?, JobOutcome::Succeeded);
+        assert_eq!(log.all(), ["ran", "waiting in then", "go on", "ran", "then"]);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // ...but it's part of the time that a tick has.
+    let (app, log) = build_app(transport_name, batch_only);
+    app.scope(async || {
+        create_queue_tables().await?;
+        create_batch_tables().await?;
+        queue::batch([WasiTakenJob]).then(WasiSlowNote).await?;
+        let options = TickOptions {
+            max_time_ms: 25_000,
+            ..TickOptions::default()
+        };
+        tokio::select! {
+            ticked = queue::work_tick(options.clone()) => panic!("it didn't wait in then: {ticked:?}"),
+            () = logged(&log, "waiting in then") => {}
+        }
+        let jobs = db::default_connection()?.table("jobs");
+        jobs.update(db::values! { reserved_at: None::<String> }).await?;
+        let_go_of(held_notes().await?).await?;
+
+        let started = tokio::time::Instant::now();
+        let mut ticked = std::pin::pin!(queue::work_tick(options));
+        tokio::select! {
+            ticked = &mut ticked => panic!("it didn't wait: {ticked:?}"),
+            () = laravel_rt::sleep(Duration::from_secs(18)) => {}
+        }
+        let_go_of(held_notes().await?).await?;
+        assert_eq!(ticked.await?.failed, 1);
+        assert_eq!(log.all(), ["waiting in then", "waiting in then"]);
+        let took = started.elapsed().as_secs();
+        assert!((45..=50).contains(&took), "{took}s is more than twice the tick's time");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn wasi_time_spent_waiting_for_batch_callbacks_counts_for_the_tick_and_not_the_job_interactive()
+-> laravel::Result<()> {
+    exercise_time_spent_waiting("queue-wasi-time-waiting-interactive", false).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn wasi_time_spent_waiting_for_batch_callbacks_counts_for_the_tick_and_not_the_job_batch_only()
+-> laravel::Result<()> {
+    exercise_time_spent_waiting("queue-wasi-time-waiting-batch-only", true).await
+}
+
 async fn exercise_retry_during_callbacks(transport_name: &'static str, batch_only: bool) -> laravel::Result<()> {
     let (app, log) = build_app(transport_name, batch_only);
     app.scope(async || {

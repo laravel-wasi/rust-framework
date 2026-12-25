@@ -371,6 +371,7 @@ pub(crate) enum Left {
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Limits {
     pub(crate) waiting: Option<Duration>,
+    /// This includes the waiting.
     pub(crate) calling: Option<Duration>,
 }
 
@@ -508,7 +509,7 @@ pub(crate) fn catch_up<'a>(
         };
 
         let calling = call(&store, id, *reached, ended, error, &context);
-        let Some(limit) = limits.calling else {
+        let Some(limit) = limits.calling.map(|limit| limit.saturating_sub(waited)) else {
             calling.await;
             return Ok(true);
         };

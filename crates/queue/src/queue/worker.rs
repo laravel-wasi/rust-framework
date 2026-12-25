@@ -318,6 +318,7 @@ impl Worker {
             started,
             budget,
             defer_on_timeout: defer_on_budget && budget_cuts_short,
+            expired: expired(&payload, &options),
             errors: options.max_errors.map(|max| Errors::new(payload.id, max)),
             options,
             payload,
@@ -500,6 +501,9 @@ struct Run<'a> {
     started: Instant,
     budget: Option<Duration>,
     defer_on_timeout: bool,
+    /// Whether the job was past its `retry_for` when it was reserved. The time it then waits for another
+    /// worker doesn't count.
+    expired: bool,
     errors: Option<Errors>,
 }
 
@@ -538,9 +542,15 @@ impl Run<'_> {
     }
 
     async fn attempt(&mut self) -> Option<(Outcome, Option<Arc<Values>>)> {
-        if let Some(error) = exhausted(self.job, &self.payload, &self.options, self.errors.as_ref())
-            .instrument(untraced())
-            .await
+        if let Some(error) = exhausted(
+            self.job,
+            &self.payload,
+            &self.options,
+            self.expired,
+            self.errors.as_ref(),
+        )
+        .instrument(untraced())
+        .await
         {
             return Some((Outcome::Failed { error, retry: false }, None));
         }
@@ -789,9 +799,15 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-async fn exhausted(job: &Reserved, payload: &Payload, options: &JobOptions, errors: Option<&Errors>) -> Option<Error> {
+async fn exhausted(
+    job: &Reserved,
+    payload: &Payload,
+    options: &JobOptions,
+    expired: bool,
+    errors: Option<&Errors>,
+) -> Option<Error> {
     let tries = options.tries.unwrap_or(DEFAULT_TRIES);
-    if expired(payload, options) {
+    if expired {
         return Some(crate::error::fail(format!(
             "`{}` has run past its `retry_for`",
             payload.name()
