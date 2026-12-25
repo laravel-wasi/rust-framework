@@ -287,6 +287,19 @@ impl Payload {
         .await
     }
 
+    /// [`batch::left_by`] for the job's batch, if it's in one.
+    pub(crate) async fn left_by(&self) -> Result<Option<Ended>> {
+        let Some(id) = self.batch else {
+            return Ok(None);
+        };
+
+        self.in_context(async {
+            let context = Context::expect("a batched job");
+            batch::left_by(id, self.id, &context).await
+        })
+        .await
+    }
+
     /// [`batch::catch_up`] with the job's batch, if it's in one.
     pub(crate) async fn catch_up(
         &self,

@@ -371,7 +371,6 @@ pub(crate) enum Left {
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Limits {
     pub(crate) waiting: Option<Duration>,
-    /// This includes the waiting.
     pub(crate) calling: Option<Duration>,
 }
 
@@ -410,6 +409,16 @@ pub(crate) fn wait(
         }
 
         Ok(!waited.is_zero())
+    })
+}
+
+/// How a job ended when it was recorded before, if it didn't fail and callbacks that this made due are left.
+pub(crate) fn left_by(id: BatchId, job: JobId, context: &Context) -> BoxFuture<'static, Result<Option<Ended>>> {
+    let context = context.clone();
+
+    Box::pin(async move {
+        let store = Store::open(&QueueManager::of(context.services()))?;
+        store.left_by(id, job.into_uuid()).await
     })
 }
 
@@ -509,7 +518,7 @@ pub(crate) fn catch_up<'a>(
         };
 
         let calling = call(&store, id, *reached, ended, error, &context);
-        let Some(limit) = limits.calling.map(|limit| limit.saturating_sub(waited)) else {
+        let Some(limit) = limits.calling else {
             calling.await;
             return Ok(true);
         };
@@ -1132,6 +1141,10 @@ mod unsupported {
         }
 
         pub(crate) async fn is_held(&self, _id: BatchId, _job: uuid::Uuid) -> Result<bool> {
+            match self.0 {}
+        }
+
+        pub(crate) async fn left_by(&self, _id: BatchId, _job: uuid::Uuid) -> Result<Option<Ended>> {
             match self.0 {}
         }
 

@@ -552,7 +552,10 @@ impl Run<'_> {
         .instrument(untraced())
         .await
         {
-            return Some((Outcome::Failed { error, retry: false }, None));
+            return match self.left_by_last_try().await {
+                Some(ended) => self.call_what_is_left(ended).await.map(|outcome| (outcome, None)),
+                None => Some((Outcome::Failed { error, retry: false }, None)),
+            };
         }
         let renewals = heartbeat(Arc::clone(self.job)).instrument(untraced());
         let heartbeat = AbortOnDrop(crate::task::spawn(renewals));
@@ -593,6 +596,35 @@ impl Run<'_> {
         }
 
         ran
+    }
+
+    /// How the job's last try ended, if its worker only stopped in the callbacks of the job's batch after it.
+    /// That's no failure of the job, so it gets one more try for them. If they stop this worker too, the job
+    /// fails, or else they could go on with every worker after it.
+    async fn left_by_last_try(&self) -> Option<Ended> {
+        let tries = self.options.tries.unwrap_or(DEFAULT_TRIES);
+        if self.options.retry_for.is_some() || self.job.attempts() > tries.saturating_add(1) {
+            return None;
+        }
+
+        self.payload.left_by().await.unwrap_or_default()
+    }
+
+    /// Call the callbacks that are left from when the job `ended`. Returns `None` when there's no time left.
+    async fn call_what_is_left(&self, ended: Ended) -> Option<Outcome> {
+        let renewals = heartbeat(Arc::clone(self.job)).instrument(untraced());
+        let _heartbeat = AbortOnDrop(crate::task::spawn(renewals));
+
+        let limits = Limits {
+            waiting: self.time_left(),
+            calling: None,
+        };
+        match self.payload.catch_up(ended, None, limits, None).await {
+            Ok(true) if ended == Ended::Skipped => Some(Outcome::Skipped),
+            Ok(true) => Some(Outcome::Succeeded),
+            Ok(false) => None,
+            Err(error) => Some(Outcome::Failed { error, retry: false }),
+        }
     }
 
     async fn settle(&self, outcome: Outcome, context: Option<&Arc<Values>>) -> Result<(JobOutcome, Option<Error>)> {
@@ -750,14 +782,14 @@ impl Run<'_> {
     /// See to it that the batch's callbacks from when the job failed before run. The job has left its queue,
     /// so when there's no time left for that, it's up to another retry.
     async fn catch_up(&self, error: &Error, context: Option<&Arc<Values>>) {
-        // They have as long as with the worker that left them, but a tick takes only as long again for what
-        // comes after a failure, and the job's own hook came first...
+        // They have as long as the job's own hook, with which they ran first. A tick takes only as long again
+        // for all that comes after a failure...
         let left = self
             .budget
             .map(|budget| (budget * 2).saturating_sub(self.started.elapsed()));
         let limits = Limits {
             waiting: self.time_left(),
-            calling: left,
+            calling: Some(left.map_or(self.timeout, |left| left.min(self.timeout))),
         };
         match self.payload.catch_up(Ended::Failed, Some(error), limits, context).await {
             Ok(true) => {}

@@ -157,6 +157,29 @@ impl Store {
         Ok(held > 0)
     }
 
+    /// How `job` ended when it was recorded before, if it didn't fail and what it made due is still noted.
+    pub(crate) async fn left_by(&self, id: BatchId, job: Uuid) -> Result<Option<Ended>> {
+        let own = job.to_string();
+        let rows: Vec<(String, String)> = self
+            .jobs(&id.to_string())
+            .filter(col("job_id").is_in(Due::ALL.map(|due| due.note(job))) | col("job_id").eq(own.as_str()))
+            .select(["job_id", "status"])
+            .use_write_connection()
+            .get()
+            .await?;
+        let status = rows
+            .iter()
+            .find(|(id, _)| *id == own)
+            .map(|(_, status)| status.as_str());
+        let ended = match status {
+            Some("succeeded") => Ended::Succeeded,
+            Some("skipped") => Ended::Skipped,
+            _ => return Ok(None),
+        };
+
+        Ok((rows.len() > 1).then_some(ended))
+    }
+
     /// Take over what `job` made due when it was recorded before, unless another worker holds it.
     pub(crate) async fn still_due(&self, id: BatchId, job: Uuid, ended: Ended) -> Result<Left> {
         let now = system_timestamp();

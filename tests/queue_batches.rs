@@ -776,8 +776,8 @@ pub(crate) async fn interrupted_callbacks_contract(app: &Application) {
     work(app, "").await.assert_successful();
     assert_eq!(
         records(app).await,
-        ["job", "then starts", "failed job", "then starts", "then", "finally"],
-        "the job is out of tries, but the batch has it as succeeded"
+        ["job", "then starts", "then starts", "then", "finally"],
+        "the job has no tries left, so only its callbacks run"
     );
     assert_eq!(counts(app, id).await, (1, 0, 0));
     let rows = app
