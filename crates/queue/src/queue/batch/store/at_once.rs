@@ -9,8 +9,8 @@
 use jiff::Timestamp;
 use uuid::Uuid;
 
-use super::due::{self, Due, NOTED};
-use super::{BATCH_ONLY_CHUNK, Prune, Store, count, decode_options};
+use super::due::{self, Due};
+use super::{BATCH_COLUMNS, BATCH_ONLY_CHUNK, BatchRow, Prune, Store, count, decode_options};
 use crate::Result;
 use crate::clock::system_timestamp;
 use crate::db::identifier::quote;
@@ -52,9 +52,6 @@ const REVIVE: Step = Step {
     counter: "pending_jobs = pending_jobs +",
 };
 
-/// The batch's pending jobs, cancellation time, finishing time, and options.
-type State = (i64, Option<Timestamp>, Option<Timestamp>, String);
-
 impl Store {
     /// [`Store::record`] in one go. When D1's answer is lost, the job runs and is recorded again, which
     /// changes nothing but finds the callbacks that are still due.
@@ -67,8 +64,9 @@ impl Store {
         joined: &[Uuid],
     ) -> Result<Option<Reached>> {
         let now = system_timestamp();
-        let mut statements = Statements::about(self, id, member);
+        let mut statements = Statements::about(self, id, member, now);
 
+        statements.read_job();
         match ended {
             Ended::Succeeded => {
                 // A job that failed before brings back the rest of its chain, which its failure skipped...
@@ -102,23 +100,22 @@ impl Store {
             }
         }
         statements.finish(now);
-        statements.read();
+        statements.read_job();
+        statements.read_batch(&BATCH_COLUMNS);
+        statements.read_batch(&["options"]);
 
         let sets = statements.run().await?;
-        let [.., state, notes] = sets.as_slice() else {
+        let [before, .., after, batch, options] = sets.as_slice() else {
             return Ok(None);
         };
-        let Some(state) = state.rows.first() else {
+        let (Some(batch), Some(options)) = (batch.rows.first(), options.rows.first()) else {
             return Ok(None);
         };
-        let (pending, cancelled_at, finished_at, options) = State::from_row(state)?;
-        let notes = notes
-            .rows
-            .iter()
-            .map(|row| <(String,)>::from_row(row).map(|(note,)| note))
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = |set: &ResultSet| set.rows.iter().map(due::Row::from_row).collect::<Result<Vec<_>>>();
+        let notes = due::left(&rows(before)?, &rows(after)?, member, now);
+        let (options,) = <(String,)>::from_row(options)?;
 
-        due::reached(&notes, member, ended, pending, cancelled_at, finished_at, &options)
+        due::reached(notes, member, ended, id, BatchRow::from_row(batch)?, &options)
     }
 
     /// Delete those of the batches that are still to prune, along with their jobs, and return how many
@@ -160,12 +157,14 @@ struct Statements<'a> {
     batch: String,
     job: Uuid,
     member: String,
+    /// The status of the notes that these statements write.
+    held: String,
     sql: Vec<String>,
     values: Vec<Value<'static>>,
 }
 
 impl<'a> Statements<'a> {
-    fn about(store: &'a Store, id: BatchId, member: Uuid) -> Self {
+    fn about(store: &'a Store, id: BatchId, member: Uuid, now: Timestamp) -> Self {
         let driver = store.connection.driver();
         Self {
             store,
@@ -174,6 +173,7 @@ impl<'a> Statements<'a> {
             batch: id.to_string(),
             job: member,
             member: member.to_string(),
+            held: due::held_from(now),
             sql: Vec::new(),
             values: Vec::new(),
         }
@@ -184,20 +184,20 @@ impl<'a> Statements<'a> {
         self.values.extend(values);
     }
 
-    /// Read the batch's [`State`], and then the job's notes.
-    fn read(&mut self) {
+    fn read_batch(&mut self, columns: &[&str]) {
         self.push(
-            format!(
-                "SELECT pending_jobs, cancelled_at, finished_at, options FROM {} WHERE id = ?",
-                self.batches
-            ),
+            format!("SELECT {} FROM {} WHERE id = ?", columns.join(", "), self.batches),
             [self.batch.clone().into()],
         );
+    }
+
+    /// Read the job's own row, and the notes about it.
+    fn read_job(&mut self) {
         let mut values: Vec<Value<'static>> = vec![self.batch.clone().into()];
-        values.extend(Due::ALL.map(|due| due.note(self.job).into()));
+        values.extend(due::ids(self.job).into_iter().map(Into::into));
         self.push(
             format!(
-                "SELECT job_id FROM {} WHERE batch_id = ? AND job_id IN (?, ?, ?)",
+                "SELECT job_id, status FROM {} WHERE batch_id = ? AND job_id IN (?, ?, ?, ?)",
                 self.jobs
             ),
             values,
@@ -210,12 +210,13 @@ impl<'a> Statements<'a> {
         let (batches, jobs) = (&self.batches, &self.jobs);
         let note = due.note(self.job);
         let mut sql = format!(
-            "INSERT INTO {jobs} (batch_id, job_id, status) SELECT id, ?, '{NOTED}' FROM {batches} \
+            "INSERT INTO {jobs} (batch_id, job_id, status) SELECT id, ?, ? FROM {batches} \
              WHERE id = ? AND {condition} \
              AND NOT EXISTS (SELECT 1 FROM {jobs} WHERE batch_id = ? AND job_id = ?)"
         );
         let mut values: Vec<Value<'static>> = vec![
             note.clone().into(),
+            self.held.clone().into(),
             self.batch.clone().into(),
             self.batch.clone().into(),
             note.into(),

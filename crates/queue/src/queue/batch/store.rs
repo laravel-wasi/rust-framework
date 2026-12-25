@@ -5,6 +5,7 @@ mod due;
 use jiff::Timestamp;
 use uuid::Uuid;
 
+use self::due::Due;
 use super::{Batch, BatchId, BatchInternals as _, BatchSpec, Created, Ended, Options, Reached};
 use crate::Result;
 use crate::clock::system_timestamp;
@@ -31,6 +32,16 @@ pub(crate) struct Store {
     table: String,
     jobs_table: String,
 }
+
+const BATCH_COLUMNS: [&str; 7] = [
+    "name",
+    "total_jobs",
+    "pending_jobs",
+    "failed_jobs",
+    "created_at",
+    "cancelled_at",
+    "finished_at",
+];
 
 type BatchRow = (
     Option<String>,
@@ -188,7 +199,7 @@ impl Store {
             .transaction(async |_| {
                 let batch = id.to_string();
                 let job = member;
-                let member = member.to_string();
+                let member = job.to_string();
                 let mut changed = self.set_status(&batch, &member, "pending", ended).await?;
                 let retried = ended == Ended::Succeeded
                     && changed == 0
@@ -202,7 +213,7 @@ impl Store {
                     changed = 1;
                 }
                 if changed == 0 && skipped == 0 {
-                    return self.still_due(&batch, job, ended).await;
+                    return self.still_due(id, job, ended).await;
                 }
                 let joined = if ended == Ended::Succeeded { joined } else { &[] };
                 self.insert_members(&batch, joined, CHUNK).await?;
@@ -251,14 +262,12 @@ impl Store {
                     self.batch(&batch).update(values! { finished_at: finished_at }).await?;
                 }
 
-                let reached = Reached {
-                    then: !cancelled && was_pending > 0 && pending == 0,
-                    catch: failed_now && was_failed == 0,
-                    finally: finished_now && !finished,
-                    cancelled,
-                    options,
-                };
-                self.note(&batch, job, reached, retried).await
+                let due = [
+                    (Due::Then, !cancelled && was_pending > 0 && pending == 0),
+                    (Due::Catch, failed_now && was_failed == 0),
+                    (Due::Finally, finished_now && !finished),
+                ];
+                self.note(id, job, ended, due, retried).await
             })
             .await
     }
@@ -363,36 +372,30 @@ impl Store {
     }
 
     pub(crate) async fn find(&self, id: BatchId) -> Result<Option<Batch>> {
-        let row: Option<BatchRow> = self
-            .batch(&id.to_string())
-            .select([
-                "name",
-                "total_jobs",
-                "pending_jobs",
-                "failed_jobs",
-                "created_at",
-                "cancelled_at",
-                "finished_at",
-            ])
+        Ok(self.row(id).await?.map(|row| snapshot(id, row)))
+    }
+
+    async fn row(&self, id: BatchId) -> Result<Option<BatchRow>> {
+        self.batch(&id.to_string())
+            .select(BATCH_COLUMNS)
             .use_write_connection()
             .first()
-            .await?;
-
-        let unsigned = |value: i64| u64::try_from(value).unwrap_or(0);
-
-        Ok(row.map(
-            |(name, total, pending, failed, created_at, cancelled_at, finished_at)| {
-                Batch::new(
-                    id,
-                    name,
-                    (unsigned(total), unsigned(pending), unsigned(failed)),
-                    created_at,
-                    cancelled_at,
-                    finished_at,
-                )
-            },
-        ))
+            .await
     }
+}
+
+fn snapshot(id: BatchId, row: BatchRow) -> Batch {
+    let (name, total, pending, failed, created_at, cancelled_at, finished_at) = row;
+    let unsigned = |value: i64| u64::try_from(value).unwrap_or(0);
+
+    Batch::new(
+        id,
+        name,
+        (unsigned(total), unsigned(pending), unsigned(failed)),
+        created_at,
+        cancelled_at,
+        finished_at,
+    )
 }
 
 fn decode_options(options: &str) -> Result<Options> {

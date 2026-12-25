@@ -150,16 +150,20 @@ impl BatchSpec {
             match store.create(&self).await? {
                 Created::Already => return Ok(id),
                 Created::Empty => {
+                    let batch = store.find(id).await.unwrap_or_else(|error| {
+                        context.report(error);
+                        None
+                    });
                     let reached = Reached {
                         then: true,
                         catch: false,
                         finally: true,
                         cancelled: false,
                         options: self.options,
+                        batch,
+                        notes: Vec::new(),
                     };
-                    if let Err(error) = fire(id, reached, None, &context).await {
-                        context.report(error);
-                    }
+                    fire(id, reached, None, &context).await;
                     return Ok(id);
                 }
                 Created::Pending => {}
@@ -338,6 +342,9 @@ pub(crate) struct Reached {
     pub(crate) finally: bool,
     pub(crate) cancelled: bool,
     pub(crate) options: Options,
+    pub(crate) batch: Option<Batch>,
+    /// The notes that say what's due, to remove once it's done.
+    pub(crate) notes: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -394,9 +401,16 @@ fn record<'a>(
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         let store = Store::open(&QueueManager::of(context.services()))?;
-        if let Some(reached) = store.record(id, member, ended, &rest, &joined).await? {
-            fire(id, reached, error, &context).await?;
-            if let Err(error) = store.called(id, member).await {
+        if let Some(mut reached) = store.record(id, member, ended, &rest, &joined).await? {
+            let notes = std::mem::take(&mut reached.notes);
+            // Only a retry of the job that failed gets here without its error, if the batch was cancelled...
+            let failed_before = (ended == Ended::Skipped).then(|| {
+                crate::error::fail(format!(
+                    "a job of the batch `{id}` failed, but its worker stopped before the batch's callbacks had run"
+                ))
+            });
+            let calling = fire(id, reached, error.or(failed_before.as_ref()), &context);
+            if let Err(error) = store.call(id, &notes, calling).await {
                 context.report(error);
             }
         }
@@ -405,53 +419,46 @@ fn record<'a>(
     })
 }
 
-async fn fire(id: BatchId, reached: Reached, error: Option<&Error>, context: &Context) -> Result<()> {
+async fn fire(id: BatchId, reached: Reached, error: Option<&Error>, context: &Context) {
     let Reached {
         then,
         catch,
         finally,
         cancelled,
         options,
+        batch,
+        notes: _,
     } = reached;
-    let batch = match Store::open(&QueueManager::of(context.services())) {
-        Ok(store) => store.find(id).await,
-        Err(error) => Err(error),
-    };
 
-    match batch {
-        Ok(Some(batch)) => {
-            if catch {
-                let fallback;
-                let error = match error {
-                    Some(error) => error,
-                    None => {
-                        fallback = crate::error::fail(format!("a batch in a chain of the batch `{id}` was cancelled"));
-                        &fallback
-                    }
-                };
-                for callback in &options.catch {
-                    callback.call(Point::Catch(Some(&batch), error), context).await;
+    if let Some(batch) = batch {
+        if catch {
+            let fallback;
+            let error = match error {
+                Some(error) => error,
+                None => {
+                    fallback = crate::error::fail(format!("a batch in a chain of the batch `{id}` was cancelled"));
+                    &fallback
                 }
-                if !options.allow_failures
-                    && let Some(continuation) = &options.continuation
-                {
-                    continuation.chain.call_catch(error, context).await;
-                }
+            };
+            for callback in &options.catch {
+                callback.call(Point::Catch(Some(&batch), error), context).await;
             }
-            if then {
-                for callback in &options.then {
-                    callback.call(Point::Then(&batch), context).await;
-                }
-            }
-            if finally {
-                for callback in &options.finally {
-                    callback.call(Point::Finally(&batch), context).await;
-                }
+            if !options.allow_failures
+                && let Some(continuation) = &options.continuation
+            {
+                continuation.chain.call_catch(error, context).await;
             }
         }
-        Ok(None) => {}
-        // They're still due, so the job must stay on its queue...
-        Err(error) => return Err(error),
+        if then {
+            for callback in &options.then {
+                callback.call(Point::Then(&batch), context).await;
+            }
+        }
+        if finally {
+            for callback in &options.finally {
+                callback.call(Point::Finally(&batch), context).await;
+            }
+        }
     }
 
     if finally
@@ -460,8 +467,6 @@ async fn fire(id: BatchId, reached: Reached, error: Option<&Error>, context: &Co
     {
         context.report(error);
     }
-
-    Ok(())
 }
 
 async fn go_on(id: BatchId, continuation: Continuation, cancelled: bool, context: &Context) -> Result<()> {
@@ -993,7 +998,12 @@ mod unsupported {
             match self.0 {}
         }
 
-        pub(crate) async fn called(&self, _id: BatchId, _job: uuid::Uuid) -> Result<()> {
+        pub(crate) async fn call(
+            &self,
+            _id: BatchId,
+            _notes: &[String],
+            _calling: impl Future<Output = ()>,
+        ) -> Result<()> {
             match self.0 {}
         }
 
