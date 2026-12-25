@@ -1697,15 +1697,15 @@ impl Rules {
             definition
                 .names(declared_name)
                 .find_map(|candidate| self.resolve_submitted(object, candidate))
-                .map_or_else(
-                    || (Cow::Borrowed(declared_name), None),
-                    |(name, value)| (Cow::Owned(name), Some(value)),
-                )
+                .map_or((Cow::Borrowed(declared_name), None), |(name, value)| {
+                    (Cow::Owned(name), Some(value))
+                })
         } else {
-            definition.submitted_direct(declared_name, object).map_or_else(
-                || (Cow::Borrowed(declared_name), None),
-                |(name, value)| (Cow::Borrowed(name), Some(value)),
-            )
+            definition
+                .submitted_direct(declared_name, object)
+                .map_or((Cow::Borrowed(declared_name), None), |(name, value)| {
+                    (Cow::Borrowed(name), Some(value))
+                })
         }
     }
 
