@@ -80,7 +80,8 @@ pub struct TickOptions {
     /// a Redis connection's `block_for`. A long job that other queues' jobs keep running ahead of may go
     /// back again and again, so give it a tick of its own.
     ///
-    /// A job also goes back when another worker is still calling its batch's callbacks from an earlier run.
+    /// A job also goes back when another worker is still calling its batch's callbacks from an earlier run,
+    /// after the tick has run the other jobs.
     ///
     /// A tick can outlast this time: a job that fails for good then runs its `failed` hook and its batch's
     /// callbacks, for up to as long again. So stay well below the time the platform allows a request.
@@ -260,7 +261,7 @@ impl Worker {
     }
 
     pub(crate) async fn process(&self, job: Reserved) -> Result<Processed> {
-        let Some(processed) = self.process_with_budget(job, None, false).await? else {
+        let Ticked::Processed(processed) = self.process_with_budget(job, None, false).await? else {
             unreachable!("unbounded process never defers");
         };
         Ok(processed)
@@ -269,20 +270,22 @@ impl Worker {
     /// Process a reserved job with an optional remaining tick budget.
     ///
     /// When `defer_on_budget` is `true` and the job exceeds `budget` (where `budget` is shorter
-    /// than the job's own timeout), or when another worker holds its batch's callbacks for longer than
-    /// `budget`, the job is returned to the queue via [`ErasedJob::unreserve`], without consuming an attempt
-    /// where the driver can, and `Ok(None)` is returned so the caller can stop the tick cleanly instead of
-    /// falsely failing a healthy job.
+    /// than the job's own timeout), the job is returned to the queue via [`ErasedJob::unreserve`],
+    /// without consuming an attempt where the driver can, and [`Ticked::HandedBack`] is returned so the
+    /// caller can stop the tick cleanly instead of falsely failing a healthy job.
+    ///
+    /// With a `budget`, a job whose batch's callbacks another worker still calls doesn't run either. It
+    /// stays reserved, for the caller to [keep](Self::keep) and hand back.
     pub(crate) async fn process_with_budget(
         &self,
         job: Reserved,
         budget: Option<Duration>,
         defer_on_budget: bool,
-    ) -> Result<Option<Processed>> {
+    ) -> Result<Ticked> {
         let started = Instant::now();
         let payload = match Payload::decode(job.payload()) {
             Ok(payload) => payload,
-            Err(error) => return self.unreadable(&job, error, started).await.map(Some),
+            Err(error) => return self.unreadable(&job, error, started).await.map(Ticked::Processed),
         };
         let options = __Registration::find(&payload.job)
             .map(|registered| registered.options())
@@ -312,13 +315,11 @@ impl Worker {
 
         async {
             if run.wait_for_callbacks().await && budget.is_some() {
-                // The rest of the tick may be too short for the job, so the next one runs it...
-                self.hand_back(&job, false).await;
-                return Ok(None);
+                return Ok(Ticked::Held);
             }
             let Some((outcome, context)) = run.attempt().await else {
                 self.hand_back(&job, true).await;
-                return Ok(None);
+                return Ok(Ticked::HandedBack);
             };
             let settled = run.settle(outcome, context.as_ref()).await;
             if let Err(error) | Ok((JobOutcome::Failed | JobOutcome::Retrying, Some(error))) = &settled {
@@ -341,7 +342,7 @@ impl Worker {
                 })
                 .await;
 
-            Ok(Some(Processed {
+            Ok(Ticked::Processed(Processed {
                 name: payload.name().to_owned(),
                 outcome,
                 duration,
@@ -410,6 +411,16 @@ impl Worker {
     #[expect(clippy::unused_async, reason = "the same signature as with a database")]
     async fn record(&self, _job: &Reserved, _id: JobId, _error: &Error) {}
 
+    /// Keep a job reserved for as long as the result lives.
+    pub(crate) fn keep(job: Reserved) -> Kept {
+        let renewals = heartbeat(Arc::clone(&job)).instrument(untraced());
+
+        Kept {
+            job,
+            _heartbeat: AbortOnDrop(crate::task::spawn(renewals)),
+        }
+    }
+
     /// Return a job to its queue, for a tick with no time left for it. An `interrupted` job had started,
     /// and will run from the start again.
     pub(crate) async fn hand_back(&self, job: &Reserved, interrupted: bool) {
@@ -450,6 +461,21 @@ impl Worker {
     }
 }
 
+/// What became of a job in a tick.
+pub(crate) enum Ticked {
+    Processed(Processed),
+    /// It ran out of the tick's time and went back to its queue.
+    HandedBack,
+    /// It has to wait for another worker, and is still reserved.
+    Held,
+}
+
+/// A job that stays reserved without running.
+pub(crate) struct Kept {
+    pub(crate) job: Reserved,
+    _heartbeat: AbortOnDrop<()>,
+}
+
 /// One reserved job on its way through the worker: its attempt, then how the worker settles it.
 struct Run<'a> {
     worker: &'a Worker,
@@ -471,7 +497,7 @@ impl Run<'_> {
     }
 
     /// Wait while another worker is still calling the callbacks that an earlier run of the job made due in
-    /// its batch. Returns whether one was.
+    /// its batch. Returns whether one was. A tick doesn't wait, since it can run other jobs meanwhile.
     async fn wait_for_callbacks(&self) -> bool {
         if self.payload.batch.is_none() {
             return false;
@@ -480,8 +506,8 @@ impl Run<'_> {
         let _heartbeat = AbortOnDrop(crate::task::spawn(renewals));
 
         // The job runs into the same error when it's recorded, which then counts...
-        let waited = self.payload.wait_for_callbacks(self.time_left()).await;
-        waited.unwrap_or(false)
+        let limit = self.budget.map(|_| Duration::ZERO);
+        self.payload.wait_for_callbacks(limit).await.unwrap_or(false)
     }
 
     async fn attempt(&mut self) -> Option<(Outcome, Option<Arc<Values>>)> {
@@ -687,13 +713,14 @@ impl Run<'_> {
     /// See to it that the batch's callbacks from when the job failed before run. The job has left its queue,
     /// so when there's no time left for that, it's up to another retry.
     async fn catch_up(&self, error: &Error, context: Option<&Arc<Values>>) {
-        // A tick can take as long again for what comes after a failure, and the job's own hook came first...
+        // They have as long as with the worker that left them, but a tick takes only as long again for what
+        // comes after a failure, and the job's own hook came first...
         let left = self
             .budget
             .map(|budget| (budget * 2).saturating_sub(self.started.elapsed()));
         let limits = Limits {
             waiting: self.time_left(),
-            calling: Some(left.map_or(self.timeout, |left| left.min(self.timeout))),
+            calling: left,
         };
         match self.payload.catch_up(Ended::Failed, Some(error), limits, context).await {
             Ok(true) => {}

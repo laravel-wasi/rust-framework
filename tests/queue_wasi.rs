@@ -1064,7 +1064,29 @@ async fn exercise_waiting_for_callbacks(transport_name: &'static str, batch_only
     })
     .await?;
 
-    // ...and a tick doesn't wait for longer than it has, or run the job when it can't record it.
+    // ...or the job is out of tries and they take longer than its timeout, as they could the first time...
+    let (app, log) = build_app(transport_name, batch_only);
+    app.scope(async || {
+        let (id, payload) = dispatch_slow_batch(true).await?;
+        log.push("repaired");
+        deliver_and_stop_in("then", &payload, &log).await;
+        let_go_of(held_notes().await?).await?;
+
+        let before = log.all().len();
+        let mut again = std::pin::pin!(queue::process_delivery("database", "default", payload, 2));
+        tokio::select! {
+            delivered = &mut again => panic!("it didn't wait in then: {delivered:?}"),
+            () = laravel_rt::sleep(Duration::from_secs(90)) => {}
+        }
+        log.push("go on");
+        assert_eq!(again.await?.outcome, JobOutcome::Failed);
+        assert_eq!(called_since(&log, before), ["then", "finally"]);
+
+        assert_nothing_is_due(id).await
+    })
+    .await?;
+
+    // ...and a tick doesn't wait for them, or run the job before it can: it runs the others.
     let (app, log) = build_app(transport_name, batch_only);
     app.scope(async || {
         create_queue_tables().await?;
@@ -1080,20 +1102,19 @@ async fn exercise_waiting_for_callbacks(transport_name: &'static str, batch_only
             .update(db::values! { reserved_at: None::<String>, attempts: 0 })
             .await?;
 
+        WasiRecordJob { label: "other".into() }.dispatch().await?;
         let (before, started) = (log.all().len(), tokio::time::Instant::now());
-        let options = || TickOptions {
-            max_time_ms: 12_000,
-            ..TickOptions::default()
-        };
-        let ticked = queue::work_tick(options()).await?;
-        assert_eq!((ticked.processed, ticked.remaining_hint), (0, true));
-        assert!(started.elapsed() <= Duration::from_secs(12), "{:?}", started.elapsed());
-        assert_eq!(jobs.clone().pluck::<i64>("attempts").await?, [0]);
-        assert_eq!(log.all().len(), before);
+        for processed in [1, 0] {
+            let ticked = queue::work_tick(TickOptions::default()).await?;
+            assert_eq!((ticked.processed, ticked.remaining_hint), (processed, false));
+            assert_eq!(jobs.clone().pluck::<i64>("attempts").await?, [0], "it's still queued");
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(log.all().split_off(before), ["other@database/default#1"]);
 
         let_go_of(held_notes().await?).await?;
         log.push("go on");
-        assert_eq!(queue::work_tick(options()).await?.processed, 1);
+        assert_eq!(queue::work_tick(TickOptions::default()).await?.processed, 1);
         assert_eq!(called_since(&log, before), ["then", "finally"]);
         assert_eq!((jobs.count().await?, due_notes().await?), (0, 0));
         Ok(())

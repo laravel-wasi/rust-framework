@@ -546,25 +546,39 @@ impl QueueManager {
             });
         }
 
+        let mut held = Vec::new();
         let (_stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-        while processed < options.max_jobs && started.elapsed() < max_time {
-            let Some(job) = worker.reserve(&queues, &mut stop_rx).await? else {
-                drained = true;
-                break;
-            };
-            let remaining = max_time.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                worker.hand_back(&job, false).await;
-                break;
+        let ticked: Result<()> = async {
+            while processed < options.max_jobs && started.elapsed() < max_time {
+                let Some(job) = worker.reserve(&queues, &mut stop_rx).await? else {
+                    drained = true;
+                    break;
+                };
+                let remaining = max_time.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    worker.hand_back(&job, false).await;
+                    break;
+                }
+                let ticked = worker.process_with_budget(Arc::clone(&job), Some(remaining), processed > 0);
+                match ticked.await? {
+                    worker::Ticked::Processed(result) => {
+                        processed += 1;
+                        if matches!(result.outcome, events::JobOutcome::Failed) {
+                            failed += 1;
+                        }
+                    }
+                    worker::Ticked::HandedBack => break,
+                    // If it went back now, this tick would get it again instead of the jobs behind it...
+                    worker::Ticked::Held => held.push(worker::Worker::keep(job)),
+                }
             }
-            let Some(result) = worker.process_with_budget(job, Some(remaining), processed > 0).await? else {
-                break;
-            };
-            processed += 1;
-            if matches!(result.outcome, events::JobOutcome::Failed) {
-                failed += 1;
-            }
+            Ok(())
         }
+        .await;
+        for kept in held {
+            worker.hand_back(&kept.job, false).await;
+        }
+        ticked?;
 
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(TickReport {
@@ -579,6 +593,10 @@ impl QueueManager {
     ///
     /// Runs the job through the full worker pipeline (middleware, retries, failed hooks, `failed_jobs`,
     /// and queue events) and returns the settlement [`DeliveryAction`] for the platform consumer.
+    ///
+    /// When another worker is still calling the callbacks that an earlier run of the job made due in its
+    /// batch, this waits for that first: up to 40 seconds if that worker stopped, or else as long as the
+    /// callbacks take. Asking for another delivery instead would use up one of the job's tries.
     ///
     /// # Errors
     ///
