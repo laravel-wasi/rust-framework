@@ -1097,7 +1097,7 @@ async fn exercise_waiting_for_callbacks(transport_name: &'static str, batch_only
             assert_eq!(jobs.clone().pluck::<i64>("attempts").await?, [0], "it's still queued");
         }
         // ...nor does a worker that's told to stop, though it already has the job.
-        let worked = app.command("queue:work database").sends_signal(Signal::Terminate);
+        let worked = app.command("queue:work database").sends_signal(Signal::Interrupt);
         let worked = tokio::time::timeout(Duration::from_secs(1), worked).await;
         let worked = worked.expect("the worker stops at once");
         assert_eq!(
