@@ -377,6 +377,41 @@ pub(crate) struct Limits {
 /// How often a worker checks callbacks that another one holds.
 const CHECKED_EVERY: Duration = Duration::from_secs(5);
 
+/// Wait until callbacks that another worker holds are to be checked again. Returns `false` when that's past
+/// the limit.
+async fn check_again(waited: &mut Duration, limit: Option<Duration>) -> bool {
+    *waited += CHECKED_EVERY;
+    if limit.is_some_and(|limit| *waited > limit) {
+        return false;
+    }
+    crate::rt::sleep(CHECKED_EVERY).await;
+
+    true
+}
+
+/// Wait while another worker holds the callbacks that were due when a job was recorded before, for up to
+/// `limit`. Returns whether one did.
+pub(crate) fn wait(
+    id: BatchId,
+    job: JobId,
+    limit: Option<Duration>,
+    context: &Context,
+) -> BoxFuture<'static, Result<bool>> {
+    let context = context.clone();
+
+    Box::pin(async move {
+        let store = Store::open(&QueueManager::of(context.services()))?;
+        let mut waited = Duration::ZERO;
+        while store.is_held(id, job.into_uuid()).await? {
+            if !check_again(&mut waited, limit).await {
+                break;
+            }
+        }
+
+        Ok(!waited.is_zero())
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct BatchChanges {
     pub added: Vec<Chain>,
@@ -455,6 +490,10 @@ pub(crate) fn catch_up<'a>(
     let context = context.clone();
 
     Box::pin(async move {
+        // Callbacks that are cut short right away would only be held for nothing...
+        if limits.calling.is_some_and(|limit| limit.is_zero()) {
+            return Ok(false);
+        }
         let store = Store::open(&QueueManager::of(context.services()))?;
         let mut waited = Duration::ZERO;
         let reached = loop {
@@ -463,11 +502,9 @@ pub(crate) fn catch_up<'a>(
                 Left::Reached(reached) => break reached,
                 Left::Held => {}
             }
-            waited += CHECKED_EVERY;
-            if limits.waiting.is_some_and(|limit| waited > limit) {
+            if !check_again(&mut waited, limits.waiting).await {
                 return Ok(false);
             }
-            crate::rt::sleep(CHECKED_EVERY).await;
         };
 
         let calling = call(&store, id, *reached, ended, error, &context);
@@ -1090,6 +1127,10 @@ mod unsupported {
             _rest: &[uuid::Uuid],
             _joined: &[uuid::Uuid],
         ) -> Result<Recorded> {
+            match self.0 {}
+        }
+
+        pub(crate) async fn is_held(&self, _id: BatchId, _job: uuid::Uuid) -> Result<bool> {
             match self.0 {}
         }
 

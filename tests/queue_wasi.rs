@@ -522,7 +522,7 @@ async fn create_batch_tables() -> laravel::Result<()> {
 }
 
 /// A stand-in for Cloudflare D1: batch-only, at most 100 parameters to a statement, and on request a
-/// query about batches that fails, as when D1 loses its connection to the database.
+/// query about batches that fails, as when D1 loses its connection to the database, before or after it ran.
 #[derive(Debug)]
 struct D1Transport {
     inner: MemorySqlTransport,
@@ -530,6 +530,8 @@ struct D1Transport {
     queries_left: Mutex<Option<usize>>,
     /// The query that failed.
     failed: Mutex<Option<String>>,
+    /// Whether a query that fails takes effect all the same.
+    only_answer_lost: bool,
     /// What another worker does right before the next batch of statements.
     meanwhile: Mutex<Option<&'static str>>,
 }
@@ -540,7 +542,15 @@ impl D1Transport {
             inner: MemorySqlTransport::batch_only(),
             queries_left: Mutex::new(None),
             failed: Mutex::new(None),
+            only_answer_lost: false,
             meanwhile: Mutex::new(None),
+        }
+    }
+
+    fn losing_answers() -> Self {
+        Self {
+            only_answer_lost: true,
+            ..Self::new()
         }
     }
 
@@ -577,19 +587,27 @@ impl D1Transport {
 #[async_trait::async_trait]
 impl SqlTransport for D1Transport {
     async fn execute(&self, statement: &str, params: &[SqlValue]) -> Result<SqlQueryResult, SqlError> {
-        self.check(statement, params.len())?;
-        self.inner.execute(statement, params).await
+        let checked = self.check(statement, params.len());
+        if !self.only_answer_lost {
+            checked.clone()?;
+        }
+        let answer = self.inner.execute(statement, params).await;
+        checked.and(answer)
     }
 
     async fn batch(&self, statements: &[SqlStatement]) -> Result<Vec<SqlQueryResult>, SqlError> {
-        for statement in statements {
-            self.check(&statement.sql, statement.params.len())?;
+        let checked = statements
+            .iter()
+            .try_for_each(|statement| self.check(&statement.sql, statement.params.len()));
+        if !self.only_answer_lost {
+            checked.clone()?;
         }
         let meanwhile = self.meanwhile.lock().unwrap().take();
         if let Some(sql) = meanwhile {
             self.inner.execute(sql, &[]).await?;
         }
-        self.inner.batch(statements).await
+        let answer = self.inner.batch(statements).await;
+        checked.and(answer)
     }
 
     fn supports_interactive_transactions(&self) -> bool {
@@ -625,10 +643,19 @@ impl WasiBatchNote {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn wasi_batch_only_batch_finishes_whichever_query_about_a_succeeded_job_fails() -> laravel::Result<()> {
+    exercise_failing_queries(D1Transport::new).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn wasi_batch_only_batch_finishes_whichever_answer_about_a_succeeded_job_is_lost() -> laravel::Result<()> {
+    exercise_failing_queries(D1Transport::losing_answers).await
+}
+
+async fn exercise_failing_queries(transport: fn() -> D1Transport) -> laravel::Result<()> {
     for failing in 0.. {
-        let transport = Arc::new(D1Transport::new());
+        let transport = Arc::new(transport());
         let (app, log) = build_app_on(
             "queue-wasi-batch-fault",
             Arc::clone(&transport) as Arc<dyn SqlTransport>,
@@ -824,8 +851,6 @@ async fn exercise_interrupted_callbacks(transport_name: &'static str, batch_only
         allow_failures: bool,
         cancelled: bool,
         stopped_in: &'static str,
-        /// What a retry calls without waiting, since the first worker had no part in it.
-        own: &'static [&'static str],
         outcome: JobOutcome,
         due: &'static [&'static str],
     }
@@ -834,7 +859,6 @@ async fn exercise_interrupted_callbacks(transport_name: &'static str, batch_only
         allow_failures: true,
         cancelled: false,
         stopped_in: "then",
-        own: &[],
         outcome: JobOutcome::Succeeded,
         due: &["then", "finally"],
     };
@@ -860,7 +884,6 @@ async fn exercise_interrupted_callbacks(transport_name: &'static str, batch_only
         // ...or succeeds then, with no failure left to tell of...
         Case {
             repaired: Some("after"),
-            own: &["waiting in then"],
             outcome: JobOutcome::Succeeded,
             due: &["then", "finally"],
             ..fails
@@ -895,10 +918,14 @@ async fn exercise_interrupted_callbacks(transport_name: &'static str, batch_only
                 delivered = &mut second => panic!("{case:?}: it didn't wait: {delivered:?}"),
                 () = laravel_rt::sleep(Duration::from_secs(20)) => {}
             }
-            assert_eq!(log.all().split_off(before), case.own, "{case:?}");
+            assert_eq!(log.all().len(), before, "{case:?}");
             let_go_of(held).await?;
 
             // ...and then only one gets to run the callbacks, however many try.
+            tokio::select! {
+                delivered = &mut second => panic!("{case:?}: the second didn't wait: {delivered:?}"),
+                () = laravel_rt::sleep(Duration::from_secs(10)) => {}
+            }
             let mut third = std::pin::pin!(deliver(&payload));
             tokio::select! {
                 delivered = &mut second => panic!("{case:?}: the second didn't wait: {delivered:?}"),
@@ -936,6 +963,7 @@ impl WasiHurriedJob {
 
     async fn failed(self, log: Inject<Log>) {
         log.push("failed hook");
+        laravel_rt::sleep(Duration::from_secs(30)).await;
     }
 }
 
@@ -949,8 +977,46 @@ async fn due_notes() -> laravel::Result<u64> {
         .await
 }
 
+/// A job that succeeded and dispatched the next of its chain, and then fails for good since its worker stopped
+/// before it left its queue.
+async fn exercise_failure_after_success(transport_name: &'static str, batch_only: bool) -> laravel::Result<()> {
+    let (app, log) = build_app(transport_name, batch_only);
+    app.scope(async || {
+        create_queue_tables().await?;
+        create_batch_tables().await?;
+        let record = |label: &str| WasiRecordJob { label: label.into() };
+        let id = queue::batch([queue::chain(record("a")).then([record("b")])])
+            .then(WasiBatchNote)
+            .finally(WasiBatchNote)
+            .await?;
+        let payload = take_payloads().await?.remove(0);
+        assert_eq!(deliver(&payload).await?, JobOutcome::Succeeded);
+        let again = queue::process_delivery("database", "default", payload, 2).await?;
+        assert_eq!(again.outcome, JobOutcome::Failed);
+
+        assert_eq!(progress(id).await?, (2, 0, 0, true));
+        assert_eq!(
+            called_since(&log, 0),
+            ["then", "finally"],
+            "the rest of the chain is skipped"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wasi_batch_whose_job_fails_after_it_succeeded_calls_its_callbacks_interactive() -> laravel::Result<()> {
+    exercise_failure_after_success("queue-wasi-failure-after-interactive", false).await
+}
+
+#[tokio::test]
+async fn wasi_batch_whose_job_fails_after_it_succeeded_calls_its_callbacks_batch_only() -> laravel::Result<()> {
+    exercise_failure_after_success("queue-wasi-failure-after-batch-only", true).await
+}
+
 async fn exercise_waiting_for_callbacks(transport_name: &'static str, batch_only: bool) -> laravel::Result<()> {
-    // A job that fails again tells of that first, and waits for longer than its timeout...
+    // The callbacks run even when the job fails again, and its own hook takes too long...
     let (app, log) = build_app(transport_name, batch_only);
     app.scope(async || {
         create_queue_tables().await?;
@@ -966,11 +1032,11 @@ async fn exercise_waiting_for_callbacks(transport_name: &'static str, batch_only
             delivered = &mut second => panic!("it didn't wait: {delivered:?}"),
             () = laravel_rt::sleep(Duration::from_secs(20)) => {}
         }
-        assert_eq!(log.all().split_off(before), ["failed hook"]);
+        assert_eq!(log.all().len(), before);
         let_go_of(held).await?;
         log.push("go on");
         assert_eq!(second.await?, JobOutcome::Failed);
-        assert_eq!(called_since(&log, before), ["catch"]);
+        assert_eq!(log.all().split_off(before), ["go on", "failed hook", "catch"]);
         assert_eq!(due_notes().await?, 0);
         Ok::<_, laravel::Error>(())
     })
@@ -998,14 +1064,13 @@ async fn exercise_waiting_for_callbacks(transport_name: &'static str, batch_only
     })
     .await?;
 
-    // ...and a tick doesn't wait for longer than it has.
+    // ...and a tick doesn't wait for longer than it has, or run the job when it can't record it.
     let (app, log) = build_app(transport_name, batch_only);
     app.scope(async || {
         create_queue_tables().await?;
         create_batch_tables().await?;
-        let batch = queue::batch([WasiRepairedJob]);
+        let batch = queue::batch([WasiRecordJob { label: "ran".into() }]);
         batch.then(WasiSlowNote).finally(WasiSlowNote).await?;
-        log.push("repaired");
         let jobs = db::default_connection()?.table("jobs");
         tokio::select! {
             ticked = queue::work_tick(TickOptions::default()) => panic!("it didn't wait in then: {ticked:?}"),
@@ -1024,6 +1089,7 @@ async fn exercise_waiting_for_callbacks(transport_name: &'static str, batch_only
         assert_eq!((ticked.processed, ticked.remaining_hint), (0, true));
         assert!(started.elapsed() <= Duration::from_secs(12), "{:?}", started.elapsed());
         assert_eq!(jobs.clone().pluck::<i64>("attempts").await?, [0]);
+        assert_eq!(log.all().len(), before);
 
         let_go_of(held_notes().await?).await?;
         log.push("go on");
@@ -1046,54 +1112,41 @@ async fn wasi_waiting_for_batch_callbacks_costs_no_hook_and_no_tick_its_time_bat
 }
 
 async fn exercise_retry_during_callbacks(transport_name: &'static str, batch_only: bool) -> laravel::Result<()> {
-    for retry_stops in [false, true] {
-        let (app, log) = build_app(transport_name, batch_only);
-        app.scope(async || {
-            let (id, payload) = dispatch_slow_batch(true).await?;
-            let mut first = std::pin::pin!(deliver(&payload));
-            tokio::select! {
-                delivered = &mut first => panic!("it didn't wait in catch: {delivered:?}"),
-                () = logged(&log, "waiting in catch") => {}
-            }
-            // The first worker still holds the callbacks after a while...
-            let_go_of(held_notes().await?).await?;
-            tokio::select! {
-                delivered = &mut first => panic!("it didn't wait in catch: {delivered:?}"),
-                () = laravel_rt::sleep(Duration::from_secs(20)) => {}
-            }
+    let (app, log) = build_app(transport_name, batch_only);
+    app.scope(async || {
+        let (id, payload) = dispatch_slow_batch(true).await?;
+        let mut first = std::pin::pin!(deliver(&payload));
+        tokio::select! {
+            delivered = &mut first => panic!("it didn't wait in catch: {delivered:?}"),
+            () = logged(&log, "waiting in catch") => {}
+        }
+        // The first worker still holds the callbacks after a while...
+        let_go_of(held_notes().await?).await?;
+        tokio::select! {
+            delivered = &mut first => panic!("it didn't wait in catch: {delivered:?}"),
+            () = laravel_rt::sleep(Duration::from_secs(20)) => {}
+        }
 
-            // ...so a retry that succeeds leaves them to it, but has its own...
-            log.push("repaired");
-            let before = log.all().len();
-            if retry_stops {
-                deliver_and_stop_in("then", &payload, &log).await;
-                log.push("go on");
-                assert_eq!(first.await?, JobOutcome::Failed);
-                assert_eq!(called_since(&log, before), ["catch", "finally"]);
-                let_go_of(held_notes().await?).await?;
-            } else {
-                let mut retry = std::pin::pin!(deliver(&payload));
-                tokio::select! {
-                    delivered = &mut retry => panic!("it didn't wait in then: {delivered:?}"),
-                    () = logged(&log, "waiting in then") => {}
-                }
-                log.push("go on");
-                let (first, retry) = tokio::join!(first, retry);
-                assert_eq!((first?, retry?), (JobOutcome::Failed, JobOutcome::Succeeded));
-            }
+        // ...so a retry waits until they have run, and then has its own.
+        log.push("repaired");
+        let before = log.all().len();
+        let mut retry = std::pin::pin!(deliver(&payload));
+        tokio::select! {
+            delivered = &mut first => panic!("it didn't wait in catch: {delivered:?}"),
+            delivered = &mut retry => panic!("it didn't wait: {delivered:?}"),
+            () = laravel_rt::sleep(Duration::from_secs(20)) => {}
+        }
+        assert_eq!(log.all().len(), before);
+        log.push("go on");
+        let (first, retry) = tokio::join!(first, retry);
+        assert_eq!((first?, retry?), (JobOutcome::Failed, JobOutcome::Succeeded));
+        assert_eq!(called_since(&log, before), ["catch", "finally", "then"]);
+        assert_eq!(deliver(&payload).await?, JobOutcome::Succeeded);
+        assert_eq!(called_since(&log, before).len(), 3, "nothing is due any more");
 
-            // ...which the first worker doesn't take for done.
-            assert_eq!(deliver(&payload).await?, JobOutcome::Succeeded);
-            let mut called = called_since(&log, before);
-            called.sort();
-            assert_eq!(called, ["catch", "finally", "then"], "the retry stops: {retry_stops}");
-
-            assert_nothing_is_due(id).await
-        })
-        .await?;
-    }
-
-    Ok(())
+        assert_nothing_is_due(id).await
+    })
+    .await
 }
 
 #[tokio::test(start_paused = true)]

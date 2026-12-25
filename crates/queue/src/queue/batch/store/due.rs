@@ -7,8 +7,8 @@
 //! failed for good has left its queue by then, and its notes are found when it's retried.
 //!
 //! Either can happen while the first worker is still calling the callbacks. So a worker holds the notes it
-//! goes by, as it does a job: until a time that it keeps moving. Another worker waits for that, and then
-//! goes by the notes that are left.
+//! goes by, as it does a job: until a time that it keeps moving. Another worker waits for that before it runs
+//! the job, and then goes by the notes that are left.
 //!
 //! A note is a row of the table that holds the batch's jobs, so it needs no migration, and pruning the
 //! batch deletes it.
@@ -101,6 +101,7 @@ impl Store {
         job: Uuid,
         ended: Ended,
         due: [(Due, bool); 3],
+        held: &str,
     ) -> Result<Option<Reached>> {
         let batch = id.to_string();
         let notes: Vec<String> = due
@@ -120,10 +121,9 @@ impl Store {
             .await?;
         let notes: Vec<String> = notes.into_iter().filter(|note| !known.contains(note)).collect();
         if !notes.is_empty() {
-            let status = held_from(system_timestamp());
             let rows: Vec<Values> = notes
                 .iter()
-                .map(|note| values! { batch_id: batch.as_str(), job_id: note, status: status.as_str() })
+                .map(|note| values! { batch_id: batch.as_str(), job_id: note, status: held })
                 .collect();
             self.connection.table(self.jobs_table.as_str()).insert(rows).await?;
         }
@@ -131,9 +131,46 @@ impl Store {
         self.go_by(id, job, ended, notes).await
     }
 
+    /// Free the notes of `job` that a query may have given the status `held`, though it returned an error: the
+    /// database can have done it all the same, when only its answer got lost. This worker or the next one
+    /// then doesn't wait for a hold that nobody has.
+    pub(super) async fn let_go(&self, id: BatchId, job: Uuid, held: &str) {
+        let freed = self
+            .jobs(&id.to_string())
+            .filter(col("job_id").is_in(Due::ALL.map(|due| due.note(job))) & col("status").eq(held))
+            .update(values! { status: until(Timestamp::UNIX_EPOCH) })
+            .await;
+        // Without an answer to this either, the hold runs out by itself...
+        drop(freed);
+    }
+
+    /// Whether another worker holds what `job` made due when it was recorded before.
+    pub(crate) async fn is_held(&self, id: BatchId, job: Uuid) -> Result<bool> {
+        let held = self
+            .jobs(&id.to_string())
+            .filter(col("job_id").is_in(Due::ALL.map(|due| due.note(job))))
+            .filter(col("status").ge(until(system_timestamp())))
+            .use_write_connection()
+            .count()
+            .await?;
+
+        Ok(held > 0)
+    }
+
     /// Take over what `job` made due when it was recorded before, unless another worker holds it.
     pub(crate) async fn still_due(&self, id: BatchId, job: Uuid, ended: Ended) -> Result<Left> {
-        let (batch, now) = (id.to_string(), system_timestamp());
+        let now = system_timestamp();
+        let held = held_from(now);
+        let left = self.take_over(&held, now, id, job, ended).await;
+        if left.is_err() {
+            self.let_go(id, job, &held).await;
+        }
+
+        left
+    }
+
+    async fn take_over(&self, held: &str, now: Timestamp, id: BatchId, job: Uuid, ended: Ended) -> Result<Left> {
+        let batch = id.to_string();
         let rows: Vec<(String, String)> = self
             .jobs(&batch)
             .filter(col("job_id").is_in(Due::ALL.map(|due| due.note(job))))
@@ -152,7 +189,7 @@ impl Store {
         let taken = self
             .jobs(&batch)
             .filter(col("job_id").is_in(&notes) & col("status").lt(until(now)))
-            .update(values! { status: held_from(now) })
+            .update(values! { status: held })
             .await?;
         if count(taken) < count(notes.len()) {
             return Ok(Left::Held);
@@ -172,9 +209,16 @@ impl Store {
         let Some(row) = self.row(id).await? else {
             return Ok(None);
         };
-        let options: Option<String> = self.batch(&id.to_string()).value("options").await?;
+        let options: Option<String> = self
+            .batch(&id.to_string())
+            .use_write_connection()
+            .value("options")
+            .await?;
+        let Some(options) = options else {
+            return Ok(None);
+        };
 
-        reached(notes, job, ended, id, row, options.as_deref().unwrap_or("{}"))
+        reached(notes, job, ended, id, row, &options)
     }
 
     async fn remove(&self, batch: &str, notes: &[String]) -> Result<()> {

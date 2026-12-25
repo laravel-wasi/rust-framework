@@ -52,11 +52,15 @@ const REVIVE: Step = Step {
     counter: "pending_jobs = pending_jobs +",
 };
 
+/// That skipping jobs left none pending, in a batch that isn't cancelled.
+const NONE_LEFT: &str = "finished_at IS NULL AND pending_jobs = 0 AND cancelled_at IS NULL";
+
 impl Store {
     /// [`Store::record`] in one go. When D1's answer is lost, the job runs and is recorded again, which
     /// changes nothing but finds the callbacks that are still due.
     pub(super) async fn record_at_once(
         &self,
+        held: &str,
         id: BatchId,
         member: Uuid,
         ended: Ended,
@@ -64,7 +68,7 @@ impl Store {
         joined: &[Uuid],
     ) -> Result<Recorded> {
         let now = system_timestamp();
-        let mut statements = Statements::about(self, id, member, now);
+        let mut statements = Statements::about(self, id, member, held);
 
         statements.read_notes();
         match ended {
@@ -91,12 +95,12 @@ impl Store {
                 statements.note(Due::Catch, "failed_jobs = 0", Some("pending"));
                 statements.take(&FAIL, &[member], None);
                 statements.take(&SKIP, rest, None);
+                statements.note(Due::Then, NONE_LEFT, None);
             }
             Ended::Skipped => {
                 statements.take(&SKIP, &[member], None);
                 statements.take(&SKIP, rest, None);
-                let last = "finished_at IS NULL AND pending_jobs = 0 AND cancelled_at IS NULL";
-                statements.note(Due::Then, last, None);
+                statements.note(Due::Then, NONE_LEFT, None);
             }
         }
         statements.finish(now);
@@ -174,7 +178,7 @@ struct Statements<'a> {
 }
 
 impl<'a> Statements<'a> {
-    fn about(store: &'a Store, id: BatchId, member: Uuid, now: Timestamp) -> Self {
+    fn about(store: &'a Store, id: BatchId, member: Uuid, held: &str) -> Self {
         let driver = store.connection.driver();
         Self {
             store,
@@ -183,7 +187,7 @@ impl<'a> Statements<'a> {
             batch: id.to_string(),
             job: member,
             member: member.to_string(),
-            held: due::held_from(now),
+            held: held.to_owned(),
             sql: Vec::new(),
             values: Vec::new(),
         }

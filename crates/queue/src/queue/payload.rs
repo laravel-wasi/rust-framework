@@ -274,6 +274,19 @@ impl Payload {
         .map(|()| true)
     }
 
+    /// [`batch::wait`] for the job's batch, if it's in one.
+    pub(crate) async fn wait_for_callbacks(&self, limit: Option<Duration>) -> Result<bool> {
+        let Some(id) = self.batch else {
+            return Ok(false);
+        };
+
+        self.in_context(async {
+            let context = Context::expect("a batched job");
+            batch::wait(id, self.id, limit, &context).await
+        })
+        .await
+    }
+
     /// [`batch::catch_up`] with the job's batch, if it's in one.
     pub(crate) async fn catch_up(
         &self,
@@ -320,7 +333,9 @@ impl Payload {
                     if let Err(error) = finished {
                         self.report(error, context).await;
                     }
-                    if self.run_failed_hook(place, &error, context).await {
+                    let mut recorded_before = false;
+                    self.run_failed_hook(place, &error, context, &mut recorded_before).await;
+                    if recorded_before {
                         let caught_up = self.catch_up(Ended::Failed, Some(&error), Limits::default(), context);
                         if let Err(error) = caught_up.await {
                             self.report(error, context).await;
@@ -368,10 +383,16 @@ impl Payload {
         )
     }
 
-    /// Tell the job's batch, its chain and the job itself that it failed for good. Returns whether the batch
-    /// knew, in which case the caller goes on with [`Payload::catch_up`].
-    pub(crate) async fn run_failed_hook(&self, place: Place<'_>, error: &Error, values: Option<&Arc<Values>>) -> bool {
-        let mut recorded_before = false;
+    /// Tell the job's batch, its chain and the job itself that it failed for good. `recorded_before` becomes
+    /// whether the batch knew, in which case the caller goes on with [`Payload::catch_up`], even if it cuts
+    /// this short.
+    pub(crate) async fn run_failed_hook(
+        &self,
+        place: Place<'_>,
+        error: &Error,
+        values: Option<&Arc<Values>>,
+        recorded_before: &mut bool,
+    ) {
         self.in_context_with(values, async {
             let context = Context::expect("a failed job's chain");
             if let Some(id) = self.batch {
@@ -385,7 +406,7 @@ impl Payload {
                     &context,
                 );
                 match recorded.await {
-                    Ok(before) => recorded_before = before,
+                    Ok(before) => *recorded_before = before,
                     Err(error) => context.report(error),
                 }
             }
@@ -393,7 +414,7 @@ impl Payload {
         })
         .await;
         let Ok(registered) = __Registration::find(&self.job) else {
-            return recorded_before;
+            return;
         };
 
         self.in_context_with(values, async {
@@ -409,8 +430,6 @@ impl Payload {
             }
         })
         .await;
-
-        recorded_before
     }
 
     pub(crate) async fn report(&self, error: Error, values: Option<&Arc<Values>>) {

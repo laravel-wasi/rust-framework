@@ -80,8 +80,10 @@ pub struct TickOptions {
     /// a Redis connection's `block_for`. A long job that other queues' jobs keep running ahead of may go
     /// back again and again, so give it a tick of its own.
     ///
-    /// A tick can outlast this time: a job that fails for good then runs its `failed` hook, for up to as
-    /// long again. So stay well below the time the platform allows a request.
+    /// A job also goes back when another worker is still calling its batch's callbacks from an earlier run.
+    ///
+    /// A tick can outlast this time: a job that fails for good then runs its `failed` hook and its batch's
+    /// callbacks, for up to as long again. So stay well below the time the platform allows a request.
     #[serde(default = "default_tick_max_time_ms")]
     pub max_time_ms: u64,
 }
@@ -309,6 +311,11 @@ impl Worker {
         crate::foundation::telemetry::continue_from(&span, &run.payload.trace);
 
         async {
+            if run.wait_for_callbacks().await && budget.is_some() {
+                // The rest of the tick may be too short for the job, so the next one runs it...
+                self.hand_back(&job, false).await;
+                return Ok(None);
+            }
             let Some((outcome, context)) = run.attempt().await else {
                 self.hand_back(&job, true).await;
                 return Ok(None);
@@ -461,6 +468,20 @@ impl Run<'_> {
     /// How much of the tick's time is left, or `None` when there's no limit.
     fn time_left(&self) -> Option<Duration> {
         self.budget.map(|budget| budget.saturating_sub(self.started.elapsed()))
+    }
+
+    /// Wait while another worker is still calling the callbacks that an earlier run of the job made due in
+    /// its batch. Returns whether one was.
+    async fn wait_for_callbacks(&self) -> bool {
+        if self.payload.batch.is_none() {
+            return false;
+        }
+        let renewals = heartbeat(Arc::clone(self.job)).instrument(untraced());
+        let _heartbeat = AbortOnDrop(crate::task::spawn(renewals));
+
+        // The job runs into the same error when it's recorded, which then counts...
+        let waited = self.payload.wait_for_callbacks(self.time_left()).await;
+        waited.unwrap_or(false)
     }
 
     async fn attempt(&mut self) -> Option<(Outcome, Option<Arc<Values>>)> {
@@ -639,15 +660,13 @@ impl Run<'_> {
             Failed::Kept => {}
         }
         self.release_unique().await;
-        let hook = payload.run_failed_hook(place, error, context);
-        let recorded_before = match crate::rt::timeout(self.timeout, hook).await {
-            Ok(recorded_before) => recorded_before,
-            Err(_) => {
-                let error = JobTimedOut::new(payload.name(), self.timeout).into();
-                payload.report(error, context).await;
-                false
-            }
-        };
+        let mut recorded_before = false;
+        let hook = payload.run_failed_hook(place, error, context, &mut recorded_before);
+        if crate::rt::timeout(self.timeout, hook).await.is_err() {
+            payload
+                .report(JobTimedOut::new(payload.name(), self.timeout).into(), context)
+                .await;
+        }
         payload
             .in_context_with(context, async {
                 emit(JobFailed {
@@ -668,9 +687,13 @@ impl Run<'_> {
     /// See to it that the batch's callbacks from when the job failed before run. The job has left its queue,
     /// so when there's no time left for that, it's up to another retry.
     async fn catch_up(&self, error: &Error, context: Option<&Arc<Values>>) {
+        // A tick can take as long again for what comes after a failure, and the job's own hook came first...
+        let left = self
+            .budget
+            .map(|budget| (budget * 2).saturating_sub(self.started.elapsed()));
         let limits = Limits {
             waiting: self.time_left(),
-            calling: Some(self.timeout),
+            calling: Some(left.map_or(self.timeout, |left| left.min(self.timeout))),
         };
         match self.payload.catch_up(Ended::Failed, Some(error), limits, context).await {
             Ok(true) => {}

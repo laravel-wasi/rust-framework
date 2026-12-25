@@ -190,10 +190,28 @@ impl Store {
         rest: &[Uuid],
         joined: &[Uuid],
     ) -> Result<Recorded> {
+        let held = due::held_from(system_timestamp());
+        let recorded = self.record_holding(&held, id, member, ended, rest, joined).await;
+        if recorded.is_err() {
+            self.let_go(id, member, &held).await;
+        }
+
+        recorded
+    }
+
+    async fn record_holding(
+        &self,
+        held: &str,
+        id: BatchId,
+        member: Uuid,
+        ended: Ended,
+        rest: &[Uuid],
+        joined: &[Uuid],
+    ) -> Result<Recorded> {
         // Every other kind of connection can hold a transaction open...
         #[cfg(feature = "database-wasi")]
         if !crate::db::supports_interactive_transactions(&self.connection).await? {
-            return self.record_at_once(id, member, ended, rest, joined).await;
+            return self.record_at_once(held, id, member, ended, rest, joined).await;
         }
         self.connection
             .transaction(async |_| {
@@ -272,7 +290,7 @@ impl Store {
                     (Due::Catch, failed_now && was_failed == 0),
                     (Due::Finally, finished_now && !finished),
                 ];
-                recorded.reached = self.note(id, job, ended, due).await?;
+                recorded.reached = self.note(id, job, ended, due, held).await?;
 
                 Ok(recorded)
             })
