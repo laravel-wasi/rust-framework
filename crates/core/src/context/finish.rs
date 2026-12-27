@@ -434,6 +434,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "WebAssembly can't spawn a thread")]
     fn replacing_a_keyed_callback_drops_the_previous_one_outside_the_lock() {
         use std::sync::mpsc;
         use std::time::Duration;

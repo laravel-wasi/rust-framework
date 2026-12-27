@@ -30,7 +30,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/core/src/{task.rs,task/ticks.rs,hash/mod.rs,container/lazy.rs,clock.rs,str/random.rs}` | Spawn, sleep, timeout and clock calls go through `crate::rt` |
 | `crates/core/src/tls.rs`, `crates/core/Cargo.toml` | Native uses `aws-lc-rs` + `prefer-post-quantum`, WASI uses `ring` (because `aws-lc-sys` traps with OOB memory access during classical ECDHE in `wasm32-wasip2` release builds), and Workers links no `rustls`; `getrandom` reads from JavaScript on Workers; the facade is a native-only dev-dependency |
 | `crates/core/src/foundation/cloud.rs` | `let _ = self` instead of `drop(self)` where the stream has no destructor |
-| `crates/core/src/{config/env.rs,embed.rs,context/once.rs,errors/panic.rs}` | Six tests ignored on WebAssembly: they need a temporary directory or an unwinding panic |
+| `crates/core/src/{config/env.rs,embed.rs,context/{finish,once}.rs,errors/panic.rs}` | Seven tests ignored on WebAssembly: they need a temporary directory, an unwinding panic or a thread |
 | `Cargo.toml`, `crates/http/Cargo.toml` | Axum without its default features and `tower-http` without `fs` in the workspace; the HTTP crate adds them back natively, and Axum's `tokio` on WASI. `cap-std` and `reqwest` are native-only |
 | `crates/http/src/lib.rs` | `storage` is the real module natively and `storage/wasm.rs` on WebAssembly |
 | `crates/http/src/http/upload.rs`, `crates/http/src/http/middleware/pipeline.rs` | Two lint expectations that only hold natively are scoped to it |
