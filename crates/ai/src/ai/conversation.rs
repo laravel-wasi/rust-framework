@@ -551,16 +551,41 @@ pub(crate) async fn append_conversation_message(
 
 #[cfg(feature = "database")]
 pub(crate) async fn mark_latest_assistant_status(id: &ConversationId, status: MessageStatus) -> Result<()> {
-    // One statement, as D1 can't read what a transaction has written. MySQL needs the derived table to update the
-    // table it reads...
-    let (id, status) = (id.as_str(), status.as_str());
-    crate::db::query!(
-        "UPDATE agent_conversation_messages SET status = {status} WHERE id = (SELECT id FROM \
-         (SELECT MAX(id) AS id FROM agent_conversation_messages \
-         WHERE conversation_id = {id} AND role = 'assistant') AS latest)"
-    )
-    .update()
-    .await?;
+    #[derive(crate::db::FromRow)]
+    struct IdRow {
+        id: i64,
+    }
+
+    // D1 can't read what a transaction has written, so it takes one statement. MySQL would lock the messages that
+    // statement reads, and two runs in a conversation could then deadlock...
+    if !crate::db::supports_interactive_transactions(&crate::db::default_connection()?).await? {
+        let (id, status) = (id.as_str(), status.as_str());
+        crate::db::query!(
+            "UPDATE agent_conversation_messages SET status = {status} WHERE id = \
+             (SELECT MAX(id) FROM agent_conversation_messages WHERE conversation_id = {id} AND role = 'assistant')"
+        )
+        .update()
+        .await?;
+
+        return Ok(());
+    }
+
+    let latest = crate::db::table("agent_conversation_messages")
+        .select(["id"])
+        .filter(crate::db::col("conversation_id").eq(id.as_str()))
+        .filter(crate::db::col("role").eq("assistant"))
+        .order_by(crate::db::col("id").desc())
+        .first::<IdRow>()
+        .await?;
+
+    if let Some(row) = latest {
+        crate::db::table("agent_conversation_messages")
+            .filter(crate::db::col("id").eq(row.id))
+            .update(crate::db::values! {
+                status: status.as_str(),
+            })
+            .await?;
+    }
 
     Ok(())
 }
