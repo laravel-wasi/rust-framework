@@ -82,7 +82,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/core/src/config/mail.rs`, `crates/notifications/Cargo.toml`, `crates/notifications/src/{mail.rs,mail/{email,transport}.rs}` | SES HTTP (SigV4) mail transport and Resend/log/fake mail support on Wasm |
 | `crates/client/src/http/client/{body,error,pending}.rs` | Workers `fetch` transport and WASI file uploads |
 | `crates/ai/src/ai/{classification,embeddings,loop_runner,message}.rs` | The AI SDK's clocks, timeouts, stream task and file attachments go through `laravel_core::rt` |
-| `crates/ai/src/ai/conversation.rs` | Without interactive transactions, marks a conversation's last answer in one statement, as D1 can't read what its transaction has written |
+| `crates/ai/src/ai/conversation.rs` | On SQLite and D1, marks a conversation's last answer in one statement, as D1 can't read what its transaction has written |
 | `Cargo.toml`, `crates/ai/Cargo.toml` | `database-wasi` reaches the AI SDK, which stores conversations in the database |
 | `crates/events/Cargo.toml`, `crates/feature/Cargo.toml`, `crates/workflow/Cargo.toml`, `crates/workflow/src/workflow/{advance,run,store/memory}.rs` | `laravel_rt` timers/clocks in `workflow` and `database-wasi` feature forwarding across events/workflow/feature |
 

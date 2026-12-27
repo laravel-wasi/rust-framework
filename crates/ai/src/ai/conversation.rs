@@ -556,9 +556,9 @@ pub(crate) async fn mark_latest_assistant_status(id: &ConversationId, status: Me
         id: i64,
     }
 
-    // D1 can't read what a transaction has written, so it takes one statement. MySQL would lock the messages that
-    // statement reads, and two runs in a conversation could then deadlock...
-    if !crate::db::supports_interactive_transactions(&crate::db::default_connection()?).await? {
+    // D1, whose driver is SQLite's, can't read what a transaction has written, so it takes one statement. MySQL would
+    // lock the messages that statement reads, and two runs in a conversation could then deadlock...
+    if crate::db::default_connection()?.driver() == crate::db::Driver::Sqlite {
         let (id, status) = (id.as_str(), status.as_str());
         crate::db::query!(
             "UPDATE agent_conversation_messages SET status = {status} WHERE id = \

@@ -908,11 +908,10 @@ async fn answering_a_tool_approval_completes_the_paused_assistant_message() -> R
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_config(|config, _| {
             let transport = Arc::new(db::sqlx_wasi::MemorySqlTransport::batch_only());
+            let mut connection = laravel::config::database::ConnectionConfig::wasi_transport("ai-approvals", transport);
+            connection.max_connections = 1;
             config.database.default = "d1".into();
-            config.database.connections.insert(
-                "d1".into(),
-                laravel::config::database::ConnectionConfig::wasi_transport("ai-approvals", transport),
-            );
+            config.database.connections.insert("d1".into(), connection);
         })
         .create()
         .scope(async || {
