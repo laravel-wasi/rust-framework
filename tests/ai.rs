@@ -891,8 +891,44 @@ async fn answering_a_tool_approval_completes_the_paused_assistant_message() -> R
         .with_envs([("DATABASE_URL", "sqlite::memory:"), ("DB_MAX_CONNECTIONS", "1")])
         .create();
 
-    app.scope(async || {
-        db::transaction(async |tx| tables::migrate(tx).await).await?;
+    let definitions = app
+        .scope(async || {
+            db::transaction(async |tx| tables::migrate(tx).await).await?;
+            answer_approvals().await?;
+            db::query!("SELECT sql FROM sqlite_master WHERE type = 'table' AND name LIKE 'agent_%'")
+                .select_as::<(String,)>()
+                .await
+        })
+        .await?;
+    assert_eq!(definitions.len(), 2);
+
+    // D1's transactions can't read what they have written, and its tables come from SQL files...
+    #[cfg(feature = "database-wasi")]
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            let transport = Arc::new(db::sqlx_wasi::MemorySqlTransport::batch_only());
+            config.database.default = "d1".into();
+            config.database.connections.insert(
+                "d1".into(),
+                laravel::config::database::ConnectionConfig::wasi_transport("ai-approvals", transport),
+            );
+        })
+        .create()
+        .scope(async || {
+            for (definition,) in definitions {
+                db::default_connection()?
+                    .query(db::AssertSqlSafe(definition))
+                    .statement()
+                    .await?;
+            }
+            answer_approvals().await
+        })
+        .await?;
+
+    return Ok(());
+
+    async fn answer_approvals() -> Result<()> {
         let billing = || RefundAgent::default().for_user(("users", 1));
 
         for decision in [
@@ -922,8 +958,7 @@ async fn answering_a_tool_approval_completes_the_paused_assistant_message() -> R
         }
 
         Ok(())
-    })
-    .await
+    }
 }
 
 #[tokio::test]

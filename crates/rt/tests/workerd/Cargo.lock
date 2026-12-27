@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-core"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -950,20 +950,23 @@ dependencies = [
  "http",
  "http-body",
  "icu_locale_core",
+ "icu_locale_fallback",
  "icu_plurals",
  "idna",
  "indexmap",
  "inventory",
  "jiff",
+ "laravel-rust-inflector",
  "laravel-rust-macros",
  "laravel-wasi-rt",
  "log",
- "pluralizer",
  "regex",
  "rustls",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
+ "subtle",
  "thiserror",
  "tokio",
  "tracing",
@@ -975,8 +978,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-rust-inflector"
+version = "0.7.0"
+dependencies = [
+ "regex",
+]
+
+[[package]]
 name = "laravel-rust-macro-support"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -985,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-macros"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -995,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-wasi-rt"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1190,16 +1200,6 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
-
-[[package]]
-name = "pluralizer"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04ce2d0ba56221e6c35e611c313f5cdff3686691d59ff212a042256cc0b93c37"
-dependencies = [
- "once_cell",
- "regex",
-]
 
 [[package]]
 name = "polyval"
@@ -1460,6 +1460,17 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]
