@@ -15,7 +15,7 @@ pub(crate) fn expand(options: Options, item: FnOrImpl) -> syn::Result<TokenStrea
         }
         FnOrImpl::Impl(implementation) => Err(syn::Error::new_spanned(
             implementation.impl_token,
-            "`command` on an impl takes only `long_running`, `with_ticks`, `isolatable`, `isolated`, and `isolated_exit_code`: name the command with clap's `#[command(name = ..)]` on its struct",
+            "`command` on an impl takes only `long_running`, `with_ticks`, `isolatable`, `isolated`, `isolated_exit_code`, and `isolated_for`: name the command with clap's `#[command(name = ..)]` on its struct",
         )),
     }
 }
@@ -33,13 +33,16 @@ fn expand_impl(implementation: ItemImpl, options: Options) -> syn::Result<TokenS
             }
         }
     });
-    let expiry = has_hook("isolation_lock_expires_at").then(|| {
-        quote! {
-            fn isolation_lock_expires_at(&self) -> ::laravel::time::Span {
-                self.isolation_lock_expires_at()
-            }
+    let expiry = match (has_hook("isolated_for"), &options.isolated_for) {
+        (true, Some(expires)) => {
+            return Err(syn::Error::new_spanned(
+                expires,
+                "choose either the `isolated_for` option or an `isolated_for` method",
+            ));
         }
-    });
+        (true, None) => Some(lock_expiry(quote!(self.isolated_for()))),
+        (false, expires) => expires.as_ref().map(|expires| lock_expiry(quote!(#expires))),
+    };
 
     let handler = syntax::consuming_method(&implementation, "handle")?
         .ok_or_else(|| syn::Error::new_spanned(&implementation, "a command requires an async `handle` method"))?;
@@ -96,6 +99,17 @@ fn expand_impl(implementation: ItemImpl, options: Options) -> syn::Result<TokenS
     })
 }
 
+fn lock_expiry(expires: TokenStream) -> TokenStream {
+    quote! {
+        fn isolated_for(&self) -> ::laravel::time::Span {
+            #[allow(unused_imports)]
+            use ::laravel::time::ToSpan as _;
+
+            #expires
+        }
+    }
+}
+
 enum Isolation {
     Optional,
     Always,
@@ -107,6 +121,7 @@ pub(crate) struct Options {
     long_running: bool,
     isolation: Option<Isolation>,
     isolated_exit_code: Option<syn::Expr>,
+    isolated_for: Option<syn::Expr>,
     /// Whether the command runs the application's ticks, which makes it long-running too.
     ticks: bool,
     /// Clap's `#[command(..)]` options.
@@ -129,6 +144,7 @@ impl Parse for Options {
         let mut ticks = false;
         let mut isolation = None;
         let mut isolated_exit_code = None;
+        let mut isolated_for = None;
         let mut rest = Vec::new();
         for option in Punctuated::<Meta, Token![,]>::parse_terminated(input)? {
             match option {
@@ -148,34 +164,47 @@ impl Parse for Options {
                     });
                 }
                 Meta::NameValue(value) if value.path.is_ident("isolated_exit_code") => {
-                    if isolated_exit_code.replace(value.value).is_some() {
-                        return Err(syn::Error::new_spanned(
-                            value.path,
-                            "specify `isolated_exit_code` only once",
-                        ));
-                    }
+                    set_once(&mut isolated_exit_code, value)?;
+                }
+                Meta::NameValue(value) if value.path.is_ident("isolated_for") => {
+                    set_once(&mut isolated_for, value)?;
                 }
                 _ => rest.push(option),
             }
         }
-        if let Some(code) = &isolated_exit_code
-            && isolation.is_none()
-        {
-            return Err(syn::Error::new_spanned(
-                code,
-                "`isolated_exit_code` requires `isolatable` or `isolated`",
-            ));
+        for (name, value) in [
+            ("isolated_exit_code", &isolated_exit_code),
+            ("isolated_for", &isolated_for),
+        ] {
+            if let Some(value) = value
+                && isolation.is_none()
+            {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    format!("`{name}` requires `isolatable` or `isolated`"),
+                ));
+            }
         }
 
         Ok(Self {
             name,
             isolation,
             isolated_exit_code,
+            isolated_for,
             long_running: long_running || ticks,
             ticks,
             rest,
         })
     }
+}
+
+fn set_once(option: &mut Option<syn::Expr>, given: syn::MetaNameValue) -> syn::Result<()> {
+    let name = given.path.require_ident()?;
+    if option.replace(given.value).is_some() {
+        return Err(syn::Error::new_spanned(name, format!("specify `{name}` only once")));
+    }
+
+    Ok(())
 }
 
 impl Options {
@@ -304,6 +333,10 @@ fn expand_function(options: Options, mut function: ItemFn) -> syn::Result<TokenS
     let long_running = options.long_running;
     let ticks = options.ticks;
     let isolation = options.isolation();
+    let expiry = options
+        .isolated_for
+        .as_ref()
+        .map(|expires| lock_expiry(in_module(quote!(#expires))));
     let path = quote!(#module::#name);
 
     function
@@ -343,6 +376,7 @@ fn expand_function(options: Options, mut function: ItemFn) -> syn::Result<TokenS
                 const LONG_RUNNING: bool = #long_running;
                 const TICKS: bool = #ticks;
                 #isolation
+                #expiry
 
                 async fn handle(
                     self,
@@ -472,6 +506,10 @@ mod tests {
             (
                 "isolated_exit_code = 1",
                 "`isolated_exit_code` requires `isolatable` or `isolated`",
+            ),
+            (
+                "isolated_for = 10.minutes()",
+                "`isolated_for` requires `isolatable` or `isolated`",
             ),
             (
                 "isolated, isolated_exit_code = 1, isolated_exit_code = 2",

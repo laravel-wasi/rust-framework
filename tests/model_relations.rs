@@ -495,6 +495,49 @@ async fn a_limit_in_a_constrained_eager_load_applies_to_each_parent() -> laravel
 }
 
 #[tokio::test]
+async fn a_limit_in_a_distinct_eager_load_counts_each_joined_model_once() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            seed().await?;
+            let commented =
+                || User::posts.query(|posts| posts.join("comments", Comment::post_id.eq(Post::id)).distinct());
+
+            let user = User::query()
+                .with(commented().query(|posts| posts.order_by(Post::votes.desc()).limit(2)))
+                .find_or_fail(1)
+                .await?;
+            assert_eq!(titles(&user.posts), ["Two", "One"]);
+
+            let user = User::query()
+                .with(commented().query(|posts| posts.order_by(Comment::id.asc()).limit(2)))
+                .find_or_fail(1)
+                .await?;
+            assert_eq!(
+                titles(&user.posts),
+                ["One", "Two"],
+                "each post takes its first comment's place"
+            );
+
+            let user = User::query()
+                .with(commented().query(|posts| posts.offset(1).limit(1)))
+                .find_or_fail(1)
+                .await?;
+            assert_eq!(titles(&user.posts), ["Two"]);
+
+            let user = User::query()
+                .with(commented().query(|posts| posts.order_by(db::random()).limit(2)))
+                .find_or_fail(1)
+                .await?;
+            let mut shuffled = titles(&user.posts);
+            shuffled.sort_unstable();
+            assert_eq!(shuffled, ["One", "Two"]);
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn a_limited_load_keeps_its_nested_relations() -> laravel::Result<()> {
     app()
         .scope(async || {
@@ -580,6 +623,68 @@ async fn a_relations_count_filters_and_orders_as_a_condition() -> laravel::Resul
 }
 
 #[tokio::test]
+async fn a_relations_sum_min_max_and_avg_filter_and_order() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            seed().await?;
+            let pluck_names = async |query: laravel::db::Builder<User>| query.pluck(User::name).await;
+
+            assert_eq!(
+                pluck_names(User::query().order_by(User::posts.sum(Post::votes))).await?,
+                ["James", "Abigail", "Taylor"],
+                "a user without posts sums to 0"
+            );
+            assert_eq!(
+                pluck_names(User::query().filter(User::posts.sum(Post::votes).lt(5))).await?,
+                ["James"]
+            );
+            assert_eq!(
+                pluck_names(User::query().filter(User::posts.sum(Post::votes).eq(60))).await?,
+                ["Taylor"]
+            );
+
+            let posted = || User::query().has(User::posts);
+            assert_eq!(
+                pluck_names(posted().order_by(User::posts.max(Post::votes).desc())).await?,
+                ["Taylor", "Abigail"]
+            );
+            assert_eq!(
+                pluck_names(posted().order_by(User::posts.min(Post::title).asc())).await?,
+                ["Abigail", "Taylor"]
+            );
+            assert_eq!(
+                pluck_names(posted().order_by(User::posts.avg(Post::votes))).await?,
+                ["Abigail", "Taylor"]
+            );
+            assert_eq!(
+                pluck_names(User::query().filter(User::posts.min(Post::votes).le(5))).await?,
+                ["Abigail"]
+            );
+            assert_eq!(
+                pluck_names(User::query().filter(User::posts.min(Post::title).eq("One"))).await?,
+                ["Taylor"]
+            );
+            assert_eq!(
+                pluck_names(User::query().filter(User::posts.avg(Post::votes).between(19.5, 20.5))).await?,
+                ["Taylor"]
+            );
+
+            let parents = Category::query()
+                .filter(Category::children.max(Category::name).eq("Child"))
+                .pluck(Category::name)
+                .await?;
+            assert_eq!(
+                parents,
+                ["Root"],
+                "a self-relation aggregates its children's column, not the parent's"
+            );
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn with_sum_max_min_avg_and_exists_put_each_value_in_the_relation_field() -> laravel::Result<()> {
     app()
         .scope(async || {
@@ -646,6 +751,48 @@ async fn with_sum_max_min_avg_and_exists_put_each_value_in_the_relation_field() 
                     (false, None),
                     (false, None)
                 ]
+            );
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn aggregates_of_a_distinct_relation_query_read_each_joined_model_once() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            seed().await?;
+            db::table("posts")
+                .insert(db::values! { user_id: 1, title: "Five", votes: 10 })
+                .await?;
+            db::table("comments")
+                .insert(db::values! { post_id: 5, body: "e" })
+                .await?;
+            let commented =
+                || User::posts.query(|posts| posts.join("comments", Comment::post_id.eq(Post::id)).distinct());
+
+            let mut users = User::query()
+                .with_count(commented())
+                .with_sum(commented(), Post::votes)
+                .order_by(User::id)
+                .get()
+                .await?;
+            users.load_avg(commented(), Post::votes).await?;
+            let values: Vec<(u64, i64, Option<f64>)> = users
+                .iter()
+                .map(|user| {
+                    (
+                        user.posts.count(),
+                        user.posts.sum(Post::votes),
+                        user.posts.avg(Post::votes),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                values,
+                [(3, 50, Some(50.0 / 3.0)), (0, 0, None), (0, 0, None)],
+                "two posts with the same votes both count"
             );
 
             Ok(())
@@ -1478,6 +1625,12 @@ async fn has_has_where_and_doesnt_have_filter_by_related_rows() -> laravel::Resu
 
             let parents = Category::query().has(Category::children).pluck(Category::name).await?;
             assert_eq!(parents, ["Root"], "a self relation compares with the outer row");
+            let name = Category::name;
+            let parents = Category::query()
+                .has_where(Category::children, db::raw!("{name} = 'Child'"))
+                .pluck(Category::name)
+                .await?;
+            assert_eq!(parents, ["Root"], "a column captured in raw SQL reads the related row");
             let leaves = Category::query()
                 .doesnt_have(Category::children)
                 .order_by(Category::id)

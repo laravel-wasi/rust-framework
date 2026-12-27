@@ -87,8 +87,11 @@ async fn text_is_translated_into_the_chosen_locale_then_its_language_then_the_fa
             assert_eq!(lang::get!(":name is here.", name = "abigail"), "Abigail está aquí.");
             lang::set_locale("pt-br");
             assert_eq!(lang::get!("Dashboard"), "Painel");
-            lang::set_locale("zh_Hant_TW");
-            assert_eq!(lang::get!("Dashboard"), "儀表板");
+            for (locale, dashboard) in [("zh_Hant_TW", "儀表板"), ("zh_TW", "儀表板"), ("zh_Hans_CN", "仪表板")]
+            {
+                lang::set_locale(locale);
+                assert_eq!(lang::get!("Dashboard"), dashboard, "{locale}");
+            }
         })
         .await;
 }
@@ -258,6 +261,33 @@ async fn the_preferred_locale_is_the_best_match_among_the_applications_languages
     }
 }
 
+#[tokio::test]
+async fn the_preferred_locale_is_in_the_script_that_the_visitors_region_reads() {
+    for (files, header, expected) in [
+        (["zh_Hans", "zh_Hant"], "zh-TW,zh;q=0.9", "zh_Hant"),
+        (["zh_Hans", "zh_Hant"], "zh-HK", "zh_Hant"),
+        (["zh_Hans", "zh_Hant"], "zh-CN", "zh_Hans"),
+        (["zh", "zh_Hant"], "zh-TW", "zh_Hant"),
+        (["zh_CN", "zh_TW"], "zh-HK", "zh_TW"),
+        (["zh_CN", "zh_TW"], "zh-SG", "zh_CN"),
+        (["es", "es_AR"], "es-MX", "es"),
+    ] {
+        let paths = files.map(|locale| format!("lang/{locale}.json"));
+        let root = root("scripts", &paths.each_ref().map(|path| (path.as_str(), "{}")));
+        let app = configure(&root)
+            .with_routing(|routing, _| {
+                routing.routes(|route: &mut Router| {
+                    route.get("/locale", async |request: Request| request.preferred_locale());
+                });
+            })
+            .create();
+
+        let response = app.get("/locale").header("accept-language", header).await;
+
+        assert_eq!(response.text(), expected, "{header} with {files:?}");
+    }
+}
+
 #[cfg(feature = "minijinja")]
 #[tokio::test]
 async fn templates_translate_text_and_escape_the_replacements() {
@@ -286,6 +316,26 @@ async fn templates_translate_text_and_escape_the_replacements() {
         html.into_string(),
         "<h1>¡Bienvenido de nuevo, &lt;b&gt;Taylor&lt;/b&gt;!</h1>1 item"
     );
+}
+
+#[cfg(feature = "minijinja")]
+#[tokio::test]
+async fn translation_placeholders_show_nothing_for_none() {
+    let root = root(
+        "nullable",
+        &[(
+            "resources/views/receipt.html",
+            r#"{{ __("[:notes]", notes=notes) }} {{ trans_choice(2, "item", ":count items [:notes]", notes=notes) }}"#,
+        )],
+    );
+
+    let html = configure(&root)
+        .create()
+        .scope(async || laravel::view::view("receipt", laravel::view::data! { notes => None::<&str> }).render())
+        .await
+        .unwrap();
+
+    assert_eq!(html.into_string(), "[] 2 items []");
 }
 
 #[derive(Default)]

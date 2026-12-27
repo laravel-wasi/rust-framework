@@ -412,7 +412,8 @@ impl PendingRedirect {
     #[track_caller]
     pub fn redirect(self) -> crate::Result<Redirect> {
         let context = Context::expect("laravel::auth::social::redirect()");
-        let registration = registration(&context, &self.provider)?;
+        let registration = context.part::<Registered>().get(&self.provider)?;
+
         if let Some(fake) = Fakes::of(&context).active() {
             let url = format!("https://social.fake/{}/authorize", self.provider);
             fake.record_redirect(self.provider);
@@ -446,7 +447,8 @@ impl PendingRedirect {
     /// Panics when [`user`](fn@user) would panic.
     pub async fn user(self) -> Result<User, Error> {
         let context = Context::expect("laravel::auth::social::user()");
-        let registration = registration(&context, &self.provider)?;
+        let registration = context.part::<Registered>().get(&self.provider)?;
+
         if let Some(fake) = Fakes::of(&context).active() {
             return fake.user(&self.provider);
         }
@@ -478,12 +480,18 @@ impl PendingRedirect {
         })
     }
 
-    /// The [`client`](Self::client) of this login, or else the provider's configured one.
     fn credentials<'a>(&'a self, context: &'a Context, label: &str) -> Result<&'a Credentials, Error> {
-        match &self.client {
-            Some(client) => Ok(client),
-            None => credentials(&context.config().social, &self.provider, label),
+        if let Some(client) = &self.client {
+            return Ok(client);
         }
+
+        let name = self.provider.as_str();
+        context.config().social.client(name).ok_or_else(|| {
+            let prefix = Social::env_prefix(name);
+            tracing::warn!("set {prefix}_CLIENT_ID and {prefix}_CLIENT_SECRET to log in with {label}");
+
+            Error::NotConfigured(self.provider.clone())
+        })
     }
 
     /// The provider's authorization URL for the login, with the driver's scopes and then these.
@@ -547,14 +555,6 @@ fn leave_for(context: &Context, url: String) -> Redirect {
 /// the `web` group start a session.
 pub async fn user(provider: impl Into<Provider>) -> Result<User, Error> {
     self::provider(provider).user().await
-}
-
-/// The driver registered under the provider's name.
-fn registration<'a>(context: &'a Context, provider: &Provider) -> Result<&'a Registration, Error> {
-    context
-        .part::<Registered>()
-        .get(provider)
-        .ok_or_else(|| Error::UnknownProvider(provider.clone()))
 }
 
 /// Checks the callback's query against the session's pending login, which it pulls so each state
@@ -682,17 +682,6 @@ struct PendingLogin {
     state: String,
     verifier: String,
     callback_url: String,
-}
-
-/// The provider's OAuth client, or [`Error::NotConfigured`] with a warning that names the
-/// variables to set.
-fn credentials<'a>(social: &'a Social, provider: &Provider, label: &str) -> Result<&'a Credentials, Error> {
-    social.client(provider.as_str()).ok_or_else(|| {
-        let prefix = Social::env_prefix(provider.as_str());
-        tracing::warn!("set {prefix}_CLIENT_ID and {prefix}_CLIENT_SECRET to log in with {label}");
-
-        Error::NotConfigured(provider.clone())
-    })
 }
 
 fn session_key(provider: &Provider) -> String {

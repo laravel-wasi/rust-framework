@@ -47,7 +47,7 @@ pub use classification::{
 pub use classification_fake::{
     ClassificationFake, ClassificationReply, IntoClassificationReply, RecordedClassification, fake_classification,
 };
-pub use config::Model;
+pub use config::{Modality, Model};
 pub use conversation::{ConversationId, ConversationStore, ForUser, MessageStatus, Participant, prune_conversations};
 pub use embedding_fake::{EmbeddingsFake, RecordedEmbedding, fake_embedding, fake_embedding_for, fake_embeddings};
 #[cfg(feature = "database")]
@@ -77,9 +77,9 @@ pub use provider::{
     registry,
 };
 pub use prune::{Keep, Prune, prune_messages};
-#[doc(hidden)]
-pub use schema::__validate_constraints;
 pub use schema::Schema;
+#[doc(hidden)]
+pub use schema::{__from_value, __validate_constraints};
 pub use step::{
     BoxedMiddleware, IntoMiddlewareList, IntoStops, Middleware, Next, PendingStep, ProviderOptions, ResponseFormat,
     Step, StepEvent, StepRequest, StepResponse, StepResult, StepStream, Stop, StopContext, middleware_fn,

@@ -1,5 +1,6 @@
 //! `laravel::task`, which the `laravel-rust` package documents.
 
+mod fake;
 #[doc(hidden)]
 pub mod ticks;
 
@@ -8,6 +9,7 @@ use std::future::{Future, IntoFuture};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use futures_util::future::Either;
 use futures_util::stream::FuturesUnordered;
 use jiff::ZonedDateTimeArithmetic;
 use tracing::Instrument;
@@ -18,6 +20,8 @@ use crate::foundation::shutdown::Background;
 use crate::rt::{Handle, JoinHandle};
 use crate::{Error, Result};
 
+use self::fake::FakedSleep;
+pub use self::fake::{SleepFake, SleepFakes, fake_sleep};
 pub use self::ticks::{Tick, Ticks};
 pub use tokio::{join, select, try_join};
 
@@ -139,7 +143,7 @@ pub fn timeout<F: IntoFuture>(
 /// Waits for `span`, such as `500.milliseconds()`, without blocking the thread.
 ///
 /// Other requests and tasks keep running while the caller waits. The wait starts when you call
-/// `sleep`.
+/// `sleep`. In a test, [`fake_sleep`] skips the wait and records its duration.
 ///
 /// ```no_run
 /// use laravel::task;
@@ -150,7 +154,12 @@ pub fn timeout<F: IntoFuture>(
 /// # }
 /// ```
 pub fn sleep(span: impl Into<ZonedDateTimeArithmetic>) -> impl Future<Output = ()> + Send + Sync + 'static {
-    crate::rt::sleep(crate::clock::exact_duration(span))
+    let duration = crate::clock::exact_duration(span);
+
+    match FakedSleep::active() {
+        Some(fake) => Either::Left(fake.sleep(duration.into())),
+        None => Either::Right(crate::rt::sleep(duration)),
+    }
 }
 
 /// The error for an operation that didn't finish within the limit that [`timeout`] gave it.

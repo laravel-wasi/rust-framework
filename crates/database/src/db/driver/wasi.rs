@@ -12,7 +12,7 @@ use sqlx_wasi::{
 };
 use uuid::Uuid;
 
-use crate::db::Value;
+use crate::db::{RawColumn, Value};
 use crate::numeric::Decimal;
 
 use super::error::{DatabaseError, ErrorKind, ServerError};
@@ -490,19 +490,8 @@ impl WasiRow {
         self.columns.iter().map(String::as_str).collect()
     }
 
-    pub(crate) fn column_index(&self, name: &str) -> Result<usize, DatabaseError> {
-        if let Some(pos) = self.columns.iter().position(|c| c == name) {
-            return Ok(pos);
-        }
-        Err(DatabaseError::ColumnNotFound(name.to_owned()))
-    }
-
-    pub(crate) fn check_position(&self, index: usize) -> Result<usize, DatabaseError> {
-        if index < self.values.len() {
-            Ok(index)
-        } else {
-            Err(DatabaseError::ColumnNotFound(index.to_string()))
-        }
+    pub(crate) fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|column| column == name)
     }
 
     pub(crate) fn is_null(&self, index: usize) -> Result<bool, DatabaseError> {
@@ -519,6 +508,16 @@ impl WasiRow {
             Some(cell) => Ok(cell),
             None => Err(DatabaseError::ColumnNotFound(index.to_string()).into()),
         }
+    }
+
+    pub(crate) fn raw_column(&self, index: usize) -> crate::Result<RawColumn<'_>> {
+        let (type_name, bytes) = match self.cell(index)? {
+            SqlValue::Text(text) => ("text", text.as_bytes()),
+            SqlValue::Blob(bytes) => ("blob", bytes.as_slice()),
+            other => return Err(wasi_type_mismatch("RawColumn", other)),
+        };
+
+        Ok(RawColumn { type_name, bytes })
     }
 
     pub(crate) fn decode_bool(&self, index: usize) -> crate::Result<bool> {

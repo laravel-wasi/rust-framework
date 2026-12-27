@@ -739,11 +739,10 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
 }
 
 fn find<'a>(spans: &'a [SpanData], name: &str) -> &'a SpanData {
-    let names: Vec<_> = spans.iter().map(|span| &span.name).collect();
-    spans
-        .iter()
-        .find(|span| span.name == name)
-        .unwrap_or_else(|| panic!("no span is named `{name}`: {names:?}"))
+    spans.iter().find(|span| span.name == name).unwrap_or_else(|| {
+        let names: Vec<_> = spans.iter().map(|span| &span.name).collect();
+        panic!("no span is named `{name}`: {names:?}")
+    })
 }
 
 /// The span's attribute names, without the code location every span carries.

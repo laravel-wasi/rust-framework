@@ -8,6 +8,7 @@ mod values;
 
 use std::any::Any;
 use std::fmt;
+use std::net::IpAddr;
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
@@ -202,14 +203,31 @@ impl From<String> for LazyOrigin {
     }
 }
 
+/// The matched route as logs and error reports describe it, built once per route when the
+/// application starts.
+#[derive(Debug)]
+pub struct RouteDetails {
+    /// The HTTP methods, as `route:list` shows them.
+    pub methods: Vec<String>,
+    /// The domain pattern, or `None` for a route on any host.
+    pub domain: Option<String>,
+    /// The URI pattern, such as `/users/{user}`.
+    pub uri: String,
+    /// The path of the route's handler, such as `app::http::handlers::users::show`, or a
+    /// description of a route without one, such as `view about`.
+    pub handler: String,
+    /// Where the route was registered.
+    pub location: &'static Location<'static>,
+}
+
 pub struct RequestState {
     id: Option<http::HeaderValue>,
+    client_ip: Option<IpAddr>,
     method: http::Method,
     origin: LazyOrigin,
     /// The request's URI, cloned cheaply via its reference-counted bytes.
     uri: http::Uri,
-    route: OnceLock<Arc<str>>,
-    route_location: OnceLock<&'static Location<'static>>,
+    route: OnceLock<Arc<RouteDetails>>,
     current_route: OnceLock<Arc<dyn Any + Send + Sync>>,
     boundary_snapshot: OnceLock<Arc<http::request::Parts>>,
     boundary_snapshot_clean: AtomicBool,
@@ -255,11 +273,11 @@ impl RequestState {
 
         Self {
             id: None,
+            client_ip: None,
             method: request.method().clone(),
             origin: origin.into(),
             uri: request.uri().clone(),
             route: OnceLock::new(),
-            route_location: OnceLock::new(),
             current_route: OnceLock::new(),
             boundary_snapshot: OnceLock::new(),
             boundary_snapshot_clean: AtomicBool::new(false),
@@ -287,6 +305,18 @@ impl RequestState {
     pub fn with_id(mut self, id: http::HeaderValue) -> Self {
         self.id = Some(id);
         self
+    }
+
+    /// Attach the client's address, as `Request::ip()` resolves it behind trusted proxies.
+    #[must_use]
+    pub fn with_client_ip(mut self, ip: IpAddr) -> Self {
+        self.client_ip = (!ip.is_unspecified()).then_some(ip);
+        self
+    }
+
+    /// The client's address, when the kernel knows it.
+    pub fn client_ip(&self) -> Option<IpAddr> {
+        self.client_ip
     }
 
     /// The request's ID, when the kernel generated or accepted one.
@@ -327,24 +357,21 @@ impl RequestState {
         self.uri.query().unwrap_or_default()
     }
 
-    /// The matched route pattern, such as `/users/{user}`, once routing matches a route.
-    pub fn route(&self) -> Option<&str> {
+    /// The request's URL with its query, such as `https://example.com/users?page=2`.
+    pub fn full_url(&self) -> String {
+        let path_and_query = self.uri.path_and_query().map_or("/", |path| path.as_str());
+
+        format!("{}{path_and_query}", self.origin())
+    }
+
+    /// The matched route, once routing matches one.
+    pub fn route(&self) -> Option<&RouteDetails> {
         self.route.get().map(Arc::as_ref)
     }
 
-    /// Record the matched route pattern for this request.
-    pub fn set_route(&self, route: Arc<str>) {
+    /// Record the matched route.
+    pub fn set_route(&self, route: Arc<RouteDetails>) {
         let _ = self.route.set(route);
-    }
-
-    /// Where the matched route was registered, once routing matches a route.
-    pub fn route_location(&self) -> Option<&'static Location<'static>> {
-        self.route_location.get().copied()
-    }
-
-    /// Record where the matched route was registered.
-    pub fn set_route_location(&self, location: &'static Location<'static>) {
-        let _ = self.route_location.set(location);
     }
 
     /// Record the matched route metadata (erased `CurrentRoute`) so routing doesn't need to
@@ -412,26 +439,23 @@ impl RequestState {
 
     /// The input the request's form was validated from, which a failed validation flashes.
     pub fn form_input(&self) -> Option<FormMap> {
-        let input = self
-            .cold
-            .get()?
-            .input
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
+        let input = self.form_providers()?;
         Some((input.make)())
     }
 
     /// The request's submitted `_form` field, read without converting the whole body to JSON.
     pub fn submitted_form(&self) -> Option<String> {
-        let input = self
-            .cold
+        let input = self.form_providers()?;
+        (input.submitted_form)()
+    }
+
+    fn form_providers(&self) -> Option<Arc<FormInput>> {
+        self.cold
             .get()?
             .input
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
-        (input.submitted_form)()
+            .clone()
     }
 
     /// Register lazy providers for the request's submitted `_form` name and flashable form input.
@@ -462,6 +486,24 @@ impl RequestState {
 }
 
 impl Context {
+    fn from_parts(app: Arc<App>, request: Option<RequestState>, finish: Finish) -> Self {
+        Self {
+            state: Arc::new(State {
+                app,
+                cold: OnceLock::new(),
+                request,
+                finish,
+            }),
+            finish: None,
+            building: None,
+            locale: None,
+            #[cfg(feature = "database")]
+            transaction: None,
+            #[cfg(feature = "database")]
+            database_defaults: crate::db::defaults::Defaults::default(),
+        }
+    }
+
     /// The context a factory runs in. A transient belongs to the one resolution that builds it, so
     /// it runs in the resolving context, such as a request. A singleton outlives that context, so
     /// it runs in one of its own.
@@ -746,39 +788,11 @@ pub trait Internals: Sized {
 
 impl Internals for Context {
     fn new(app: Arc<App>, request: Option<RequestState>) -> Self {
-        Self {
-            state: Arc::new(State {
-                app,
-                cold: OnceLock::new(),
-                request,
-                finish: Finish::open(),
-            }),
-            finish: None,
-            building: None,
-            locale: None,
-            #[cfg(feature = "database")]
-            transaction: None,
-            #[cfg(feature = "database")]
-            database_defaults: crate::db::defaults::Defaults::default(),
-        }
+        Self::from_parts(app, request, Finish::open())
     }
 
     fn unowned(app: Arc<App>) -> Self {
-        Self {
-            state: Arc::new(State {
-                app,
-                cold: OnceLock::new(),
-                request: None,
-                finish: Finish::unowned(),
-            }),
-            finish: None,
-            building: None,
-            locale: None,
-            #[cfg(feature = "database")]
-            transaction: None,
-            #[cfg(feature = "database")]
-            database_defaults: crate::db::defaults::Defaults::default(),
-        }
+        Self::from_parts(app, None, Finish::unowned())
     }
 
     fn with_own_finish(mut self) -> Self {

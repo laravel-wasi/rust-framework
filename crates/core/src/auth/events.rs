@@ -26,8 +26,8 @@
 //! });
 //! ```
 //!
-//! Authenticating through a [`RequestGuard`](super::RequestGuard) or setting a user with
-//! [`TestRequest::acting_as`](crate::testing::TestRequest::acting_as) doesn't fire login events.
+//! Authenticating through a `RequestGuard` or setting a user with `TestRequest::acting_as`
+//! doesn't fire login events. Queued listeners receive a fresh copy of the user model.
 //! For events Laravel dispatches automatically, it reports listener errors and panics without
 //! interrupting authentication. This also applies to listeners that run after a transaction commits.
 
@@ -50,9 +50,8 @@ pub struct Registered<U> {
     pub user: U,
 }
 
-/// Dispatched when [`PendingAttempt::throttle`](super::PendingAttempt::throttle) blocks a login
-/// before the guard checks the credentials.
-#[derive(Clone, Debug)]
+/// Dispatched when the login limit blocks a password check.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LoginThrottled {
     /// The login the user entered.
     pub login: String,
@@ -62,8 +61,8 @@ pub struct LoginThrottled {
     pub retry_after: ExactDuration,
 }
 
-/// Dispatched just before [`Auth::attempt`](super::Auth::attempt) checks the credentials.
-#[derive(Clone, Debug)]
+/// Dispatched just before `Auth::attempt` checks the credentials.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AttemptingLogin {
     /// The login the user entered, such as their email address. The event doesn't hold the
     /// password.
@@ -72,16 +71,14 @@ pub struct AttemptingLogin {
     pub remember: bool,
 }
 
-/// Dispatched when [`Auth::attempt`](super::Auth::attempt) or [`Auth::validate`](super::Auth::validate)
-/// finds that the credentials are valid, before the user is logged in.
+/// Dispatched when `Auth::attempt` or `Auth::validate` accepts the password, before any second factor.
 #[derive(Clone, Debug)]
 pub struct CredentialsValidated<U> {
     /// The user whose credentials are valid.
     pub user: U,
 }
 
-/// Dispatched when [`Auth::attempt`](super::Auth::attempt) fails because the credentials are
-/// wrong.
+/// Dispatched when `Auth::attempt` fails because the credentials are wrong.
 ///
 /// A listener that does slow work only when `user` is `Some` makes failed logins for existing
 /// accounts take longer, which tells an attacker which logins have accounts.
@@ -94,8 +91,7 @@ pub struct LoginFailed<U> {
     pub login: String,
 }
 
-/// Dispatched when a user logs in through [`Auth::login`](super::Auth::login) or
-/// [`Auth::attempt`](super::Auth::attempt), or when a remember cookie logs them back in.
+/// Dispatched when a user finishes logging in or a remember cookie logs them back in.
 #[derive(Clone, Debug)]
 pub struct LoggedIn<U> {
     /// The user who logged in.
@@ -104,32 +100,30 @@ pub struct LoggedIn<U> {
     pub remember: bool,
 }
 
-/// Dispatched when a request loads its user from the session, and after
-/// [`Auth::login`](super::Auth::login) or [`Auth::attempt`](super::Auth::attempt) logs a user in.
+/// Dispatched when a request loads its user from a session or personal access token, and after
+/// a user finishes logging in.
 #[derive(Clone, Debug)]
 pub struct UserAuthenticated<U> {
     /// The logged-in user.
     pub user: U,
 }
 
-/// Dispatched when [`Auth::logout`](super::Auth::logout) logs a user out.
+/// Dispatched when `Auth::logout` logs a user out.
 #[derive(Clone, Debug)]
 pub struct LoggedOut<U> {
     /// The user who logged out.
     pub user: U,
 }
 
-/// Dispatched when [`Auth::logout_current_device`](super::Auth::logout_current_device) logs a
-/// user out of the current device, or when a session's user changed their password elsewhere, so
-/// the session no longer logs them in.
+/// Dispatched when `Auth::logout_current_device` logs a user out of the current device or
+/// a change to their credentials invalidates the session.
 #[derive(Clone, Debug)]
 pub struct CurrentDeviceLoggedOut<U> {
     /// The user who logged out.
     pub user: U,
 }
 
-/// Dispatched when [`Auth::update_password`](super::Auth::update_password) logs a user out of
-/// their other devices.
+/// Dispatched when `Auth::update_password` or `Auth::logout_other_devices` signs out other devices.
 #[derive(Clone, Debug)]
 pub struct OtherDevicesLoggedOut<U> {
     /// The user, with their new password hash.
@@ -155,4 +149,64 @@ pub struct PasswordReset<U> {
 pub struct EmailVerified<U> {
     /// The user with their verified email address.
     pub user: U,
+}
+
+/// Dispatched after `Auth::update_password` changes the user's password.
+#[derive(Clone, Debug)]
+pub struct PasswordUpdated<U> {
+    /// The user, with their new password hash.
+    pub user: U,
+}
+
+/// Dispatched when a login needs a second factor.
+#[derive(Clone, Debug)]
+pub struct TwoFactorChallenged<U> {
+    /// The user who must enter a code.
+    pub user: U,
+}
+
+/// Dispatched when a user enters an invalid or previously used code at login.
+#[derive(Clone, Debug)]
+pub struct TwoFactorFailed<U> {
+    /// The challenged user.
+    pub user: U,
+}
+
+/// Dispatched when the rate limit blocks a code check during login or setup.
+#[derive(Clone, Debug)]
+pub struct TwoFactorThrottled<U> {
+    /// The user who reached the limit.
+    pub user: U,
+    /// How long the user must wait before trying again.
+    pub retry_after: ExactDuration,
+}
+
+/// Dispatched when a user confirms their authenticator app.
+#[derive(Clone, Debug)]
+pub struct TwoFactorEnabled<U> {
+    /// The user, with their new credentials.
+    pub user: U,
+}
+
+/// Dispatched when a user removes their authenticator app.
+#[derive(Clone, Debug)]
+pub struct TwoFactorDisabled<U> {
+    /// The user, without credentials.
+    pub user: U,
+}
+
+/// Dispatched when a user confirms setup or replaces their recovery codes.
+#[derive(Clone, Debug)]
+pub struct RecoveryCodesGenerated<U> {
+    /// The user, with their new codes.
+    pub user: U,
+}
+
+/// A user finished a two-factor challenge with a recovery code, which no longer works.
+#[derive(Clone, Debug)]
+pub struct RecoveryCodeUsed<U> {
+    /// The user, without the used code.
+    pub user: U,
+    /// How many recovery codes the user has left.
+    pub remaining: usize,
 }

@@ -260,7 +260,7 @@ fn describe(requests: &[Request]) -> String {
 }
 
 /// A fake response's status, headers, and body.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[must_use = "a fake response does nothing unless it's given to a fake's `with`"]
 pub struct FakeResponse {
     status: StatusCode,
@@ -314,16 +314,6 @@ impl FakeResponse {
 
     fn into_response(self, request: &Request, redact_url: bool) -> Response {
         Response::new(self.status, self.headers, self.body, request.url.clone(), redact_url)
-    }
-}
-
-impl Default for FakeResponse {
-    fn default() -> Self {
-        Self {
-            status: StatusCode::OK,
-            headers: HeaderMap::new(),
-            body: Bytes::new(),
-        }
     }
 }
 

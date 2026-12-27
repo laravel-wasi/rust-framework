@@ -1383,6 +1383,42 @@ async fn retry_batch_pushes_back_the_failed_jobs_of_batches_that_were_not_cancel
 }
 
 #[tokio::test]
+async fn application_code_retries_a_batchs_failed_job_unless_the_batch_was_cancelled() {
+    let directory = crate::support::TempDir::new("queue-batches-retry-function");
+    let app = sqlite(&directory, "database").await;
+    let failed_ids = async || {
+        app.scope(async || db::table("failed_jobs").order_by("id").pluck::<String>("job_id").await)
+            .await
+            .unwrap()
+    };
+
+    dispatch(&app, queue::batch([item_then("a", "fail")])).await;
+    work(&app, "").await.assert_successful();
+    let cancelled = failed_ids().await;
+    let error = app
+        .scope(async || queue::retry(cancelled[0].parse()?).await)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("was cancelled"), "{error}");
+    assert_eq!(failed_ids().await, cancelled, "the failed job is kept");
+
+    let id = dispatch(&app, queue::batch([item_then("b", "fail")]).allow_failures()).await;
+    work(&app, "").await.assert_successful();
+    clear(&app).await;
+    app.resolve::<Repaired>().await.0.store(true, Ordering::SeqCst);
+    let failed = failed_ids().await;
+    assert!(
+        app.scope(async || queue::retry(failed[1].parse()?).await)
+            .await
+            .unwrap()
+    );
+    work(&app, "").await.assert_successful();
+    assert_eq!(records(&app).await, ["b"]);
+    assert_eq!(counts(&app, id).await, (1, 0, 0));
+    assert_eq!(failed_ids().await, cancelled);
+}
+
+#[tokio::test]
 async fn prune_batches_deletes_old_batches_with_their_jobs() {
     let directory = crate::support::TempDir::new("queue-batches-prune");
     let app = sqlite(&directory, "database").await;

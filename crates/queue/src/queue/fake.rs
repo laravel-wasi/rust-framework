@@ -367,14 +367,9 @@ impl QueueFake {
         let jobs: Vec<EncodedJob> = self
             .recording
             .state()
-            .batches
-            .iter()
-            .flat_map(|batch| batch.spec.jobs.iter())
-            .flat_map(|chain| chain.jobs.iter())
-            .filter_map(|link| match link {
-                Link::Job(job) if job.job == J::NAME => Some(job.clone()),
-                _ => None,
-            })
+            .batched_jobs()
+            .filter(|job| job.job == J::NAME)
+            .cloned()
             .collect();
 
         // Decode outside the lock, since deserialization may reenter the application...
@@ -476,25 +471,16 @@ impl QueueFake {
     fn batched_job_count<J: Job>(&self) -> usize {
         self.recording
             .state()
-            .batches
-            .iter()
-            .flat_map(|batch| batch.spec.jobs.iter())
-            .flat_map(|chain| chain.jobs.iter())
-            .filter(|link| matches!(link, Link::Job(job) if job.job == J::NAME))
+            .batched_jobs()
+            .filter(|job| job.job == J::NAME)
             .count()
     }
 
     fn recorded_batched_names(&self) -> Vec<String> {
         self.recording
             .state()
-            .batches
-            .iter()
-            .flat_map(|batch| batch.spec.jobs.iter())
-            .flat_map(|chain| chain.jobs.iter())
-            .filter_map(|link| match link {
-                Link::Job(job) => Some(job.job.clone()),
-                Link::Batch { .. } => None,
-            })
+            .batched_jobs()
+            .map(|job| job.job.clone())
             .collect()
     }
 }
@@ -994,6 +980,17 @@ struct RecordedBatch {
 impl State {
     fn selects(&self, job: &str) -> bool {
         !self.except.contains(job) && (self.only.is_empty() || self.only.contains(job))
+    }
+
+    fn batched_jobs(&self) -> impl Iterator<Item = &EncodedJob> {
+        self.batches
+            .iter()
+            .flat_map(|batch| &batch.spec.jobs)
+            .flat_map(|chain| &chain.jobs)
+            .filter_map(|link| match link {
+                Link::Job(job) => Some(job),
+                Link::Batch { .. } => None,
+            })
     }
 }
 

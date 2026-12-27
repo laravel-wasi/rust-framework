@@ -146,6 +146,9 @@ pub(super) const BUILTINS: &[Builtin] = {
     ]
 };
 
+/// `distinct(email)`, which compares one field of a list's items. The bare `distinct` compares whole items.
+pub(super) const DISTINCT_BY: &Builtin = &rule("distinct_by", Arguments::ItemReference);
+
 #[derive(Clone, Copy)]
 pub(super) enum Arguments {
     Bare,
@@ -157,6 +160,7 @@ pub(super) enum Arguments {
     Conditional,
     Reference,
     References,
+    ItemReference,
     Choices,
     ChoiceList,
     Values,
@@ -181,8 +185,10 @@ impl Arguments {
             Self::Conditional => format!("expected `{name}(other_field, value)`"),
             Self::Reference => format!("expected `{name}(other_field)`"),
             Self::References => format!("expected `{name}(other_field, ...)`"),
+            Self::ItemReference => format!("expected `{name}` or `{name}(item_field)`"),
             Self::Choices => format!("expected `{name}(\"value\", ...)`"),
-            Self::ChoiceList | Self::Values => format!("expected `{name}([value, ...])`"),
+            Self::ChoiceList => format!("expected `{name}([value, ...])` or `{name}(CONSTANT)`"),
+            Self::Values => format!("expected `{name}([value, ...])`"),
             Self::Schemes => format!("expected `{name}` or `{name}(\"https\", ...)`"),
             Self::Bounds => format!("expected `{name}(1, 10)`"),
             Self::Places => format!("expected `{name}(2)` or `{name}(2, 4)`"),
@@ -312,6 +318,29 @@ impl Arguments {
                     .collect::<syn::Result<Vec<_>>>()?;
                 quote!(#rule::#ident([#(#resolved),*]))
             }
+            (Self::ItemReference, Shape::Listed(content)) => {
+                if content.is_empty() {
+                    return Err(usage(span));
+                }
+                let segments = parse_field_ref(&content, &usage)?;
+                content.parse::<Option<Token![,]>>()?;
+                if !content.is_empty() {
+                    return Err(syn::Error::new(
+                        span,
+                        format!(
+                            "`{ident}` compares one field; to compare several, repeat the rule, as in `{ident}(email), {ident}(phone)`"
+                        ),
+                    ));
+                }
+                let (_, item) = super::collection_item(target.ty).ok_or_else(|| {
+                    syn::Error::new(
+                        span,
+                        format!("`{ident}(..)` compares a field of each item, so it requires a `Vec` or map field"),
+                    )
+                })?;
+                let resolved = navigate(&quote!(#item), &segments)?;
+                quote!(#rule::distinct_by(#resolved))
+            }
             (Self::Choices, Shape::Listed(content)) => {
                 let choices = strings(&content).map_err(fix)?;
                 if choices.is_empty() {
@@ -333,6 +362,14 @@ impl Arguments {
                 }
                 let resolved = reference(&other, target.fields)?;
                 quote!(#rule::#ident(#resolved, #value))
+            }
+            (Self::ChoiceList, Shape::Listed(content)) if !content.peek(syn::token::Bracket) => {
+                let constant: syn::ExprPath = content.parse().map_err(fix)?;
+                content.parse::<Option<Token![,]>>()?;
+                if !content.is_empty() {
+                    return Err(usage(span));
+                }
+                quote!(#rule::#ident(#constant))
             }
             (Self::ChoiceList | Self::Values, Shape::Listed(content)) => {
                 let values: syn::ExprArray = content.parse().map_err(fix)?;
@@ -800,6 +837,11 @@ fn reference(segments: &[syn::Ident], fields: &[String]) -> syn::Result<TokenStr
             format!("`{first}` isn't a field of this struct; name the Rust field{help}"),
         ));
     }
+    navigate(&quote!(Self), segments)
+}
+
+/// The input path of the field that `segments` reach from the struct `root`, checked at compile time.
+fn navigate(root: &TokenStream, segments: &[syn::Ident]) -> syn::Result<TokenStream> {
     let steps = segments
         .iter()
         .map(|segment| {
@@ -812,7 +854,7 @@ fn reference(segments: &[syn::Ident], fields: &[String]) -> syn::Result<TokenStr
 
     Ok(quote!({
         let mut __laravel_path = ::laravel::validation::__private::FieldPath::new();
-        let __laravel_field = ::laravel::validation::__private::FieldNav::<Self>::NEW;
+        let __laravel_field = ::laravel::validation::__private::FieldNav::<#root>::NEW;
         #(#steps)*
         let _ = __laravel_field;
         __laravel_path.finish()

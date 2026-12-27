@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
-use laravel::config::filesystems::{Filesystems, LocalDisk, ReadThroughDisk};
-use laravel::storage::{Disk, InvalidPath, NotFound, StorageManager, TooLarge};
+use laravel::config::filesystems::{DiskConfig, Filesystems, LocalDisk, ReadThroughDisk};
+use laravel::storage::{DeleteFailed, Disk, InvalidPath, NotFound, StorageManager, TooLarge};
 
 fn application() -> laravel::Application {
     laravel::Application::configure()
@@ -10,10 +10,17 @@ fn application() -> laravel::Application {
 }
 
 fn fixture() -> (tempfile::TempDir, StorageManager) {
+    read_through_fixture(LocalDisk::new("primary"), LocalDisk::new("fallback"))
+}
+
+fn read_through_fixture(
+    primary: impl Into<DiskConfig>,
+    fallback: impl Into<DiskConfig>,
+) -> (tempfile::TempDir, StorageManager) {
     let root = tempfile::tempdir().unwrap();
     let mut config = Filesystems::default();
-    config.add_disk("primary", LocalDisk::new("primary"));
-    config.add_disk("fallback", LocalDisk::new("fallback"));
+    config.add_disk("primary", primary);
+    config.add_disk("fallback", fallback);
     config.add_disk("through", ReadThroughDisk::new("primary", "fallback"));
     config.add_disk(
         "no-copy",
@@ -766,7 +773,7 @@ mod bucket_protocol {
         response::Response,
     };
     use http::{Method, StatusCode, header};
-    use laravel::config::filesystems::{DiskConfig, LaravelCloudDisk};
+    use laravel::config::filesystems::LaravelCloudDisk;
     use std::sync::{Arc, Mutex};
 
     /// The drivers that speak S3's protocol, which each test runs against.
@@ -855,7 +862,7 @@ mod bucket_protocol {
         let condition = request.headers().get(header::IF_MATCH).cloned();
         let body = to_bytes(request.into_body(), 10 * 1024 * 1024).await.unwrap();
         let mut recording = recording.lock().unwrap();
-        recording.requests.push((method.clone(), uri, body));
+        recording.requests.push((method.clone(), uri, body.clone()));
         let xml = if method == Method::HEAD {
             return Response::builder()
                 .header(header::CONTENT_LENGTH, "7")
@@ -914,6 +921,12 @@ mod bucket_protocol {
                 .header(header::CONTENT_TYPE, "text/plain")
                 .body(Body::from("payload"))
                 .unwrap();
+        } else if method == Method::POST && query.contains("delete") {
+            if String::from_utf8_lossy(&body).contains("<Key>reports/q1 &amp; q2.csv</Key>") {
+                "<DeleteResult><Error><Key>reports/q1 &amp; q2.csv</Key><Code>AccessDenied</Code><Message>delete denied</Message></Error></DeleteResult>"
+            } else {
+                "<DeleteResult></DeleteResult>"
+            }
         } else if method == Method::POST && query.contains("uploads") {
             "<InitiateMultipartUploadResult><Bucket>target</Bucket><Key>large</Key><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>"
         } else if method == Method::POST && query.contains("uploadId=") {
@@ -955,6 +968,54 @@ mod bucket_protocol {
                 .find(|(method, uri, _)| *method == Method::PUT && uri.split('?').next() == Some("/target/file"))
                 .unwrap();
             assert_eq!(contents, "payload");
+        }
+    }
+
+    #[laravel::test(app = crate::storage::application)]
+    async fn deleting_many_files_sends_batches_and_reports_the_refused_paths(_app: laravel::Application) {
+        for &driver in DRIVERS {
+            let (_root, manager) = fixture();
+            let server = Server::start().await;
+            let disk = server.disk(&manager, driver, "source");
+            let mut paths: Vec<String> = (0..2500).map(|index| format!("reports/{index}.csv")).collect();
+            paths[500] = "reports/q1 & q2.csv".into();
+
+            let error = disk.delete_many(&paths).await.unwrap_err();
+
+            let [(path, reason)] = error.downcast_ref::<DeleteFailed>().unwrap().failures() else {
+                panic!("{error:#}");
+            };
+            assert_eq!(path, "reports/q1 & q2.csv");
+            assert!(format!("{reason:#}").contains("AccessDenied"), "{reason:#}");
+            let recording = server.recording.lock().unwrap();
+            let batches: Vec<usize> = recording
+                .requests
+                .iter()
+                .map(|(_, _, body)| String::from_utf8_lossy(body).matches("<Key>").count())
+                .collect();
+            assert_eq!(batches, [1000, 1000, 500]);
+        }
+    }
+
+    #[laravel::test(app = crate::storage::application)]
+    async fn read_through_disks_keep_the_primary_copy_of_a_file_the_fallback_refuses_to_delete(
+        _app: laravel::Application,
+    ) {
+        for &driver in DRIVERS {
+            let server = Server::start().await;
+            let (_root, manager) =
+                read_through_fixture(LocalDisk::new("primary"), driver.config(&server.url, "fallback"));
+            let primary = manager.disk("primary").unwrap();
+            let paths = ["reports/q1 & q2.csv", "reports/q3.csv"];
+            for path in paths {
+                primary.put(path, "report").await.unwrap();
+            }
+
+            let error = manager.disk("through").unwrap().delete_many(paths).await.unwrap_err();
+
+            assert_eq!(error.downcast_ref::<DeleteFailed>().unwrap().failures().len(), 1);
+            assert!(primary.exists(paths[0]).await.unwrap());
+            assert!(primary.missing(paths[1]).await.unwrap());
         }
     }
 
@@ -1030,13 +1091,9 @@ mod bucket_protocol {
     #[laravel::test(app = crate::storage::application)]
     async fn read_through_primary_hits_use_a_single_request(_app: laravel::Application) {
         for &driver in DRIVERS {
-            let root = tempfile::tempdir().unwrap();
             let server = Server::start().await;
-            let mut config = Filesystems::default();
-            config.add_disk("primary", driver.config(&server.url, "primary"));
-            config.add_disk("fallback", LocalDisk::new("fallback"));
-            config.add_disk("through", ReadThroughDisk::new("primary", "fallback"));
-            let manager = StorageManager::new(&config, root.path());
+            let (_root, manager) =
+                read_through_fixture(driver.config(&server.url, "primary"), LocalDisk::new("fallback"));
             let through = manager.disk("through").unwrap();
 
             assert_eq!(through.metadata("file").await.unwrap().size, 7);
@@ -1057,13 +1114,9 @@ mod bucket_protocol {
     #[laravel::test(app = crate::storage::application)]
     async fn read_error_on_existing_primary_never_reads_fallback(_app: laravel::Application) {
         for &driver in DRIVERS {
-            let root = tempfile::tempdir().unwrap();
             let server = Server::start().await;
-            let mut config = Filesystems::default();
-            config.add_disk("primary", driver.config(&server.url, "primary"));
-            config.add_disk("fallback", LocalDisk::new("fallback"));
-            config.add_disk("through", ReadThroughDisk::new("primary", "fallback"));
-            let manager = StorageManager::new(&config, root.path());
+            let (_root, manager) =
+                read_through_fixture(driver.config(&server.url, "primary"), LocalDisk::new("fallback"));
             manager
                 .disk("fallback")
                 .unwrap()

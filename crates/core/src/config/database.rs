@@ -1114,6 +1114,9 @@ pub struct SqliteOptions {
     pub filename: PathBuf,
     /// Open an in-memory database instead of a file.
     pub in_memory: bool,
+    /// Name of the registered [VFS](https://www.sqlite.org/vfs.html) that opens the database file,
+    /// such as `unix-dotfile`. Defaults to SQLite's default VFS. In-memory databases ignore it.
+    pub vfs: Option<String>,
     /// Create the database file if it doesn't exist. Defaults to `false`.
     pub create_if_missing: bool,
     /// Open the database in read-only mode. Defaults to `false`.
@@ -1147,6 +1150,7 @@ impl SqliteOptions {
         Self {
             filename: PathBuf::from(":memory:"),
             in_memory: true,
+            vfs: None,
             create_if_missing: false,
             read_only: false,
             shared_cache: false,
@@ -1171,6 +1175,12 @@ impl SqliteOptions {
         if in_memory {
             self.filename = PathBuf::from(":memory:");
         }
+        self
+    }
+
+    #[must_use]
+    pub fn vfs(mut self, name: impl Into<String>) -> Self {
+        self.vfs = Some(name.into());
         self
     }
 

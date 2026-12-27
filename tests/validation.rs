@@ -1247,6 +1247,44 @@ async fn membership_rules_accept_arrays_of_enum_variants() {
         .assert_invalid(&["roles"]);
 }
 
+#[tokio::test]
+async fn choice_rules_accept_constant_lists() {
+    #[derive(Serialize, Deserialize, laravel::Enum)]
+    #[serde(rename_all = "snake_case")]
+    enum DocumentKind {
+        PurchaseInvoice,
+        Receipt,
+        Imported,
+    }
+
+    const KINDS: [DocumentKind; 2] = [DocumentKind::PurchaseInvoice, DocumentKind::Receipt];
+
+    impl StoreDocument {
+        const RESERVED_NAMES: &[&str] = &["admin", "root"];
+    }
+
+    #[laravel::input]
+    #[validate(anyone)]
+    struct StoreDocument {
+        #[validate(one_of(KINDS))]
+        kind: DocumentKind,
+        #[validate(not_one_of(Self::RESERVED_NAMES))]
+        name: String,
+    }
+
+    let app = api_app(|route| {
+        route.post("/documents", |Valid(_): Valid<StoreDocument>| async { "ok" });
+    });
+    app.post("/api/documents")
+        .json(json!({"kind": "purchase_invoice", "name": "march"}))
+        .await
+        .assert_ok();
+    app.post("/api/documents")
+        .json(json!({"kind": "imported", "name": "root"}))
+        .await
+        .assert_invalid(&["kind", "name"]);
+}
+
 #[test]
 fn enum_lists_its_variants_in_declaration_order() {
     #[derive(Debug, PartialEq, Deserialize, Serialize, laravel::Enum)]
@@ -5931,7 +5969,6 @@ async fn duplicate_set_items_walk_once_and_scrub_passwords() {
         });
     });
 
-    // Duplicate set items run child rules only once for the kept item.
     let mut entries = vec![json!({ "id": 1, "body": "a".repeat(64 * 1024), "tags": { "1": "ok" } })];
     entries.extend((0..1_000).map(|_| json!({ "id": 1, "body": "b", "tags": { "1": "a", "01": "b" } })));
     CHECKS.store(0, Ordering::Relaxed);
@@ -5941,7 +5978,6 @@ async fn duplicate_set_items_walk_once_and_scrub_passwords() {
         .assert_ok();
     assert_eq!(CHECKS.load(Ordering::Relaxed), 1);
 
-    // Colliding nested map in entry 0 fails only at items.0.tags, and failed primitives keep their indices.
     let response = app
         .post("/api/items")
         .json(json!({
@@ -5956,7 +5992,6 @@ async fn duplicate_set_items_walk_once_and_scrub_passwords() {
         .assert_status(422)
         .assert_invalid(&["items.0.tags", "nums.0", "nums.1"]);
 
-    // Passwords inside discarded duplicate set entries are still scrubbed from flashed old input.
     let redirect = app
         .post("/secrets")
         .header("referer", "/form")
@@ -6045,14 +6080,13 @@ async fn transformed_sets_reject_entries_that_merge_during_transform() {
         });
     });
 
-    // Distinct pre-transform entries ("a" vs "A") that merge on transform are rejected.
     app.post("/api/coded")
         .json(json!({ "items": [{ "code": "a", "price": "1.00" }, { "code": "A", "price": "9.999" }] }))
         .await
         .assert_status(422)
         .assert_invalid(&["items"]);
 
-    // Identical pre-transform entries discard the duplicate at deserialize time.
+    // The set discards duplicate codes before validation, so only the first price matters...
     app.post("/api/coded")
         .json(json!({ "items": [{ "code": "a", "price": "1.00" }, { "code": "a", "price": "9.999" }] }))
         .await
@@ -6065,7 +6099,7 @@ async fn transformed_sets_reject_entries_that_merge_during_transform() {
         .assert_status(422)
         .assert_invalid(&["items.0.price"]);
 
-    // Field-level #[transform] rejects composite merges while plain string sets still deduplicate.
+    // A transform can merge plain strings, but merging maps could hide invalid entries...
     app.post("/api/composite")
         .json(json!({ "maps": [{ "1": "a" }, { "1": "A", "01": "A" }], "regions": ["us-east", "US-EAST"] }))
         .await

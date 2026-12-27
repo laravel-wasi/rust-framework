@@ -6,7 +6,7 @@ use syn::ext::IdentExt;
 use syn::parse::ParseStream;
 use syn::{Expr, LitStr, Token, Type};
 
-use super::builtins::{Arguments, BUILTINS, Builtin, check_identifier};
+use super::builtins::{Arguments, BUILTINS, Builtin, DISTINCT_BY, check_identifier};
 use super::optional;
 use super::settings::STRUCT_SETTINGS;
 use crate::syntax::is_named;
@@ -104,6 +104,18 @@ impl Entry {
             let name = ident.to_string();
             if let Some(rule) = BUILTINS.iter().find(|rule| rule.name == name) {
                 input.call(syn::Ident::parse_any)?;
+                let compares_items = rule.name == "distinct";
+                if compares_items && is_scalar(target.ty) {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        "`distinct` compares the items of a list, so it goes on the `Vec` or map field; to compare one field across the items, name it there, as in `distinct(email)`",
+                    ));
+                }
+                let rule = if compares_items && input.peek(syn::token::Paren) {
+                    DISTINCT_BY
+                } else {
+                    rule
+                };
                 let mut tokens = rule.arguments.parse(&ident, input, target)?;
                 if let Some(message) = parse_chained_message(input)? {
                     if rule.name == "bail" {
@@ -400,7 +412,10 @@ impl ParsedRules {
         for entry in entries {
             match entry {
                 Entry::Builtin(rule, ident, tokens) => {
-                    let repeatable = matches!(rule.arguments, Arguments::Conditional | Arguments::References);
+                    let repeatable = matches!(
+                        rule.arguments,
+                        Arguments::Conditional | Arguments::References | Arguments::ItemReference
+                    );
                     if !parsed.builtins.insert(rule.name) && !repeatable {
                         return Err(syn::Error::new_spanned(ident, "duplicate validation rule"));
                     }
@@ -478,6 +493,40 @@ impl ParsedRules {
         let invalid = self.invalid.as_ref().map(|invalid| quote!(.invalid(#name, #invalid)));
         quote!(#label #invalid)
     }
+}
+
+/// Whether the type is known to hold one value, never a list or map.
+fn is_scalar(ty: &Type) -> bool {
+    const SCALARS: [&str; 26] = [
+        "String",
+        "Password",
+        "bool",
+        "char",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "i128",
+        "isize",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "u128",
+        "usize",
+        "f32",
+        "f64",
+        "Decimal",
+        "Uuid",
+        "Ulid",
+        "IpAddr",
+        "Ipv4Addr",
+        "Ipv6Addr",
+        "Date",
+        "Timestamp",
+    ];
+
+    SCALARS.iter().any(|name| is_named(ty, name))
 }
 
 /// The format rule a field of a parsed type implies, such as `ip` for an `IpAddr`, so that input the type can't

@@ -322,7 +322,7 @@ async fn changed<M: Searchable>(model: &M) -> Result<()> {
                 "the write of `{model}` {key} is saved, but syncing it failed, so the index may be stale; sync the \
                  row again with `search::sync`, or run `search:import {model}`"
             ));
-            crate::report(error);
+            crate::error::report_from_framework(error);
         }
         Ok(())
     })
@@ -463,7 +463,7 @@ async fn embed_rows<M: Searchable>(
         return Ok(());
     }
 
-    let vectors = semantic::embed(index, M::META.name, "sync", texts, false).await?;
+    let vectors = semantic::embed(index, "sync", texts, false).await?;
     for (position, vector) in embedded.into_iter().zip(vectors) {
         if in_table {
             store(&models[position], Some(vector)).await?;

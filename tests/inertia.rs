@@ -1,16 +1,17 @@
 #![cfg(feature = "inertia")]
 
-use crate::support::received_cookie;
-
 use laravel::Application;
 use laravel::broadcast::{Broadcast, Channel};
 use laravel::config::Env;
 use laravel::config::session::Driver;
 use laravel::crypt::{Cipher, Encrypter};
+use laravel::foundation::ApplicationBuilder;
 use laravel::http::{IntoResponse, Request};
 use laravel::inertia::{self, HttpResponse, Inertia, Page, Props, ValidationErrors, props};
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
+
+use crate::support::{TempDir, received_cookie};
 
 struct HandleInertiaRequests;
 
@@ -44,42 +45,51 @@ async fn store(inertia: Inertia) -> HttpResponse {
     inertia.back_with_errors(ValidationErrors::new().with("name", "Required."))
 }
 
-#[tokio::test]
-async fn devtools_records_only_local_opt_in() {
-    const ID: &str = "x-inertia-devtools-id";
-    use laravel::config::app::Environment::{Local, Production};
-
+fn devtools_app() -> ApplicationBuilder {
     struct DevToolsPage;
+
     impl inertia::Middleware for DevToolsPage {
         fn root_view(&self, page: &inertia::RootPage<'_>) -> laravel::Result<laravel::view::Html> {
             Ok(page.body())
         }
     }
 
+    Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+            config.session.driver = Driver::Memory;
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/settings", || async {
+                    inertia::render("Settings", props! { "name" => "Avery", "api_token" => "private-value" })
+                });
+            });
+        })
+        .with_middleware(|middleware, _| {
+            middleware.global.append(test_peer);
+            middleware.web(|web| {
+                web.append(inertia::middleware(DevToolsPage));
+            });
+        })
+}
+
+#[tokio::test]
+async fn devtools_records_only_local_opt_in() {
+    use laravel::config::app::Environment::{Local, Production};
+
+    const ID: &str = "x-inertia-devtools-id";
+
     for (environment, enabled) in [(Local, true), (Local, false), (Production, true)] {
         let records = environment == Local && enabled;
-        let app = Application::configure()
-            .replace_env(Env::default())
+        let app = devtools_app()
             .with_config(move |config, _| {
-                config.app.env = environment.clone();
+                config.app.env = environment;
                 config.inertia.devtools = enabled;
-                config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
-                config.session.driver = Driver::Memory;
-            })
-            .with_routing(|routing, _| {
-                routing.web(|route| {
-                    route.get("/settings", || async {
-                        inertia::render("Settings", props! { "name" => "Avery", "api_token" => "private-value" })
-                    });
-                });
-            })
-            .with_middleware(|middleware, _| {
-                middleware.global.append(test_peer);
-                middleware.web(|web| {
-                    web.append(inertia::middleware(DevToolsPage));
-                });
             })
             .create();
+
         let initial = app.get("/settings").header("host", "localhost").await;
         initial.assert_ok();
         if !records {
@@ -110,34 +120,11 @@ async fn devtools_records_only_local_opt_in() {
 
 #[tokio::test]
 async fn devtools_records_listed_hosts_from_any_address() {
-    struct DevToolsPage;
-    impl inertia::Middleware for DevToolsPage {
-        fn root_view(&self, page: &inertia::RootPage<'_>) -> laravel::Result<laravel::view::Html> {
-            Ok(page.body())
-        }
-    }
-
-    let app = Application::configure()
-        .replace_env(Env::default())
+    let app = devtools_app()
         .with_config(|config, _| {
             config.app.env = laravel::config::app::Environment::Local;
             config.inertia.devtools = true;
             config.inertia.devtools_hosts = vec!["*.tunnel.test".to_owned()];
-            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
-            config.session.driver = Driver::Memory;
-        })
-        .with_routing(|routing, _| {
-            routing.web(|route| {
-                route.get("/settings", || async {
-                    inertia::render("Settings", props! { "name" => "Avery" })
-                });
-            });
-        })
-        .with_middleware(|middleware, _| {
-            middleware.global.append(test_peer);
-            middleware.web(|web| {
-                web.append(inertia::middleware(DevToolsPage));
-            });
         })
         .create();
 
@@ -1219,15 +1206,8 @@ async fn inertia_render_returns_page_directly_without_shadowing_response() {
         .flash("toast", "Loaded!");
 }
 
-#[tokio::test]
-async fn page_with_status_preserves_page_type_for_document_and_inertia_visits() {
-    async fn throttled() -> Page {
-        inertia::render("Errors/TooManyAttempts", props! { seconds => 30 }).with_status(429)
-    }
-
-    let dir =
-        crate::support::TempDir::with_files("inertia-with-status", &[("resources/views/app.html", "{{ inertia }}")]);
-    let app = Application::configure()
+fn with_root_view(dir: &TempDir, middleware: impl inertia::Middleware) -> ApplicationBuilder {
+    Application::configure()
         .replace_env(Env::from_iter([("APP_BASE_PATH", dir.to_str().unwrap())]))
         .with_config(|config, _| {
             config.app.name = "Test".to_owned();
@@ -1235,11 +1215,21 @@ async fn page_with_status_preserves_page_type_for_document_and_inertia_visits() 
             config.session.driver = Driver::Memory;
             config.session.cookie = "test_session".to_owned();
         })
-        .with_middleware(|middleware, _| {
-            middleware.web(|web| {
-                web.append(inertia::middleware(HandleInertiaRequests));
+        .with_middleware(move |config, _| {
+            config.web(|web| {
+                web.append(inertia::middleware(middleware));
             });
         })
+}
+
+#[tokio::test]
+async fn page_with_status_preserves_page_type_for_document_and_inertia_visits() {
+    async fn throttled() -> Page {
+        inertia::render("Errors/TooManyAttempts", props! { seconds => 30 }).with_status(429)
+    }
+
+    let dir = TempDir::with_files("inertia-with-status", &[("resources/views/app.html", "{{ inertia }}")]);
+    let app = with_root_view(&dir, HandleInertiaRequests)
         .with_routing(|routing, _| {
             routing.web(|route: &mut Router| {
                 route.get("/throttled", throttled);
@@ -1280,21 +1270,8 @@ async fn an_expired_inertia_form_redirects_back_without_catching_other_forbidden
         }
     }
 
-    let dir =
-        crate::support::TempDir::with_files("inertia-csrf-expired", &[("resources/views/app.html", "{{ inertia }}")]);
-    let app = Application::configure()
-        .replace_env(Env::from_iter([("APP_BASE_PATH", dir.to_str().unwrap())]))
-        .with_config(|config, _| {
-            config.app.name = "Test".to_owned();
-            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
-            config.session.driver = Driver::Memory;
-            config.session.cookie = "test_session".to_owned();
-        })
-        .with_middleware(|middleware, _| {
-            middleware.web(|web| {
-                web.append(inertia::middleware(ShareNotice));
-            });
-        })
+    let dir = TempDir::with_files("inertia-csrf-expired", &[("resources/views/app.html", "{{ inertia }}")]);
+    let app = with_root_view(&dir, ShareNotice)
         .with_errors(|errors, _| {
             errors.render(|_: &TokenMismatch, request, _| {
                 if request.header("X-Inertia").is_some() {

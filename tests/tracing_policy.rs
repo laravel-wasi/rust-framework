@@ -62,7 +62,7 @@ const MARKERS: [&str; 15] = [
     RESPONSE_SECRET,
 ];
 
-/// The fields a framework log line may export, shared with Laravel for Go.
+/// The fields a framework log line may export.
 const EXPORTED_FIELDS: [&str; 34] = [
     "action",
     "asset",
@@ -452,20 +452,16 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
     drop(logs);
     let spans = exported.0.lock().unwrap().clone();
 
-    // The leak check: no planted value in any exported name, attribute, event, or status...
-    let leaks: Vec<_> = spans
-        .iter()
-        .flat_map(|span| {
-            let exported = serialize(span);
-            MARKERS
-                .iter()
-                .filter(|marker| exported.contains(*marker))
-                .map(|marker| format!("`{}` exports `{marker}`: {exported}", span.name))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let mut leaks = Vec::new();
+    for span in &spans {
+        let exported = serialize(span);
+        for marker in MARKERS {
+            if exported.contains(marker) {
+                leaks.push(format!("`{}` exports `{marker}`: {exported}", span.name));
+            }
+        }
+    }
 
-    // The conformance check: one row per span type, each exported span matching it...
     let postgres = cfg!(feature = "database-postgres") && std::env::var("LARAVEL_TEST_POSTGRES_URL").is_ok();
     let redis = cfg!(feature = "redis") && std::env::var("LARAVEL_TEST_REDIS_URL").is_ok();
     let mut rows = vec![
@@ -916,14 +912,13 @@ fn balanced(text: &str) -> &str {
 
 /// Whether a log macro's arguments carry an error: an `error` field, or `{error}` in its message.
 fn mentions_error(call: &str) -> bool {
-    let words: Vec<&str> = call
-        .split(|character: char| !(character.is_alphanumeric() || character == '_' || character == '{'))
-        .collect();
     let field = call.split([',', '(']).any(|argument| {
-        let argument = argument.trim();
-        let name = argument.trim_start_matches(['%', '?']);
+        let name = argument.trim().trim_start_matches(['%', '?']);
         name == "error" || name.starts_with("error =") || name.starts_with("error)")
     });
 
-    field || words.iter().any(|word| word.starts_with("{error"))
+    field
+        || call
+            .split(|character: char| !(character.is_alphanumeric() || character == '_' || character == '{'))
+            .any(|word| word.starts_with("{error"))
 }

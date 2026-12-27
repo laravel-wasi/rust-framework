@@ -103,7 +103,11 @@ pub fn expand(input: Input) -> syn::Result<TokenStream> {
 
 /// Expand `db::raw!`. A literal follows `query!`'s template rules, binding `{value}` and
 /// `{...values}`. Any other expression is SQL the caller vouches for, such as `AssertSqlSafe(..)`.
-pub fn expand_raw(input: Expr) -> syn::Result<TokenStream> {
+pub fn expand_raw(mut input: Expr) -> syn::Result<TokenStream> {
+    // A `macro_rules!` fragment, such as `$sql:literal`, arrives in an invisible group...
+    while let Expr::Group(group) = input {
+        input = *group.expr;
+    }
     let Expr::Lit(syn::ExprLit {
         lit: Lit::Str(literal), ..
     }) = input
@@ -278,7 +282,9 @@ fn is_dollar_quote_tag(tag: &str) -> bool {
 
 fn parse_binding(hole: &str, span: Span) -> syn::Result<Part> {
     let (capture, spread) = hole.strip_prefix("...").map_or((hole, false), |name| (name, true));
-    let expression = syn::parse_str::<Expr>(capture).map_err(|_| binding_error(span))?;
+    let expression = LitStr::new(capture, span)
+        .parse::<Expr>()
+        .map_err(|_| binding_error(span))?;
     if !spread {
         if !is_field_path(&expression) {
             return Err(binding_error(span));

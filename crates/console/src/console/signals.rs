@@ -208,12 +208,8 @@ impl Callbacks {
                 },
                 listeners,
             })
-            .map_err(|_| finished())
+            .map_err(|_| io::Error::other("can't register a trap after the command has finished"))
     }
-}
-
-fn finished() -> io::Error {
-    io::Error::other("can't register a trap after the command has finished")
 }
 
 type Received = io::Result<(Signal, Listener)>;
@@ -227,7 +223,7 @@ impl ScriptedSignals {
     }
 
     pub fn unmet(&self) -> Option<String> {
-        let remaining = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let remaining = self.queued();
 
         (!remaining.is_empty()).then(|| format!("the command didn't trap these scripted signals: {remaining:?}"))
     }
@@ -327,15 +323,13 @@ impl SignalScope {
     }
 
     fn traps(&self, signal: Signal) -> bool {
-        self.callbacks
-            .iter()
-            .any(|registration| registration.signals.contains(&signal))
+        self.callbacks.iter().any(|trap| trap.signals.contains(&signal))
     }
 
     fn call(&mut self, signal: Signal) {
-        for registration in &mut self.callbacks {
-            if registration.signals.contains(&signal) {
-                (registration.callback)(signal);
+        for trap in &mut self.callbacks {
+            if trap.signals.contains(&signal) {
+                (trap.callback)(signal);
             }
         }
     }

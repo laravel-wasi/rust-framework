@@ -375,6 +375,19 @@ impl TestRequest {
         self
     }
 
+    /// Send the request as a user who just confirmed their password.
+    ///
+    /// ```no_run
+    /// # use laravel::testing::MakesHttpRequests;
+    /// # async fn test<U: laravel::auth::Authenticatable>(app: laravel::Application, user: U) {
+    /// app.get("/settings/security").acting_as(&user).password_confirmed().await.assert_ok();
+    /// # }
+    /// ```
+    pub fn password_confirmed(self) -> Self {
+        let now = self.application.clock().now();
+        self.with_session(serde_json::json!({ (crate::auth::PASSWORD_CONFIRMED_AT): now }))
+    }
+
     /// Send the request as a logged-in user, for the guard that authenticates the user's type.
     ///
     /// The user isn't stored in the session, and
@@ -389,6 +402,18 @@ impl TestRequest {
     /// ```
     pub fn acting_as<U: crate::auth::Authenticatable>(mut self, user: &U) -> Self {
         crate::auth::RequestUser::acting_as(&mut self.extensions, user.clone());
+        self
+    }
+
+    /// Limit the [`acting_as`](Self::acting_as) user to the given token scopes without
+    /// creating a token. Use [`token`](Self::token) to test a real token instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics if you haven't called `acting_as` on this request.
+    #[track_caller]
+    pub fn with_scopes(mut self, scopes: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        crate::auth::limit_scopes(&mut self.extensions, scopes);
         self
     }
 

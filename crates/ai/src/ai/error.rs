@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use super::message::Usage;
 use crate::Error;
 use crate::time::ExactDuration;
 
@@ -98,6 +99,8 @@ pub struct ProviderError {
     pub message: String,
     /// Whether this error is safe to fail over to another provider.
     pub failoverable: bool,
+    /// Token usage reported with an unusable classification response.
+    pub usage: Option<Usage>,
 }
 
 impl ProviderError {
@@ -115,6 +118,7 @@ impl ProviderError {
             code: None,
             message: message.into(),
             failoverable,
+            usage: None,
         }
     }
 
@@ -129,11 +133,11 @@ impl ProviderError {
     }
 }
 
-/// The model's structured reply could not be parsed or failed schema validation.
+/// The model refused the request or returned structured output that failed parsing or validation.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("structured output failed validation: {reason}")]
 pub struct InvalidOutput {
-    /// Why parsing or validation failed.
+    /// The refusal message or the reason parsing or validation failed.
     pub reason: String,
     /// Raw text returned by the model.
     pub raw_text: String,
@@ -220,7 +224,10 @@ pub(crate) fn is_failoverable(error: &Error) -> bool {
     if let Some(provider) = error.downcast_ref::<ProviderError>() {
         return provider.failoverable;
     }
-    error.is::<crate::http::client::ConnectionError>()
+    matches!(
+        error.downcast_ref::<crate::http::client::Error>(),
+        Some(crate::http::client::Error::Connection(_))
+    ) || error.is::<crate::http::client::ConnectionError>()
 }
 
 /// What a tool failure is allowed to tell the model, matching Laravel's JSON error response rule:

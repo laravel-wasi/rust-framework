@@ -19,6 +19,7 @@ use super::{Field, InputValue, Number, RuleError, ValidationRule};
 /// attributes:
 ///
 /// - `decimal(2, 4)` is [`Rule::decimal_between`].
+/// - `distinct(email)` is `Rule::distinct_by("email")`.
 /// - A bare `url` is `Rule::url(["http", "https"])`, and a bare `uuid` is `Rule::uuid(None)`.
 /// - [`Rule::regex`], [`Rule::not_regex`], and [`Rule::date_format`] return a `Result`, because a
 ///   pattern can be invalid. The attributes check their patterns at compile time.
@@ -318,6 +319,7 @@ enum Kind {
     Contains(Vec<InputValue>),
     DoesntContain(Vec<InputValue>),
     Distinct,
+    DistinctBy(String),
 
     File,
     Image,
@@ -754,6 +756,10 @@ impl Rule {
     /// [`Rule::datetime`] accepts. Timestamps compare as instants, to the nanosecond. Comparing a
     /// calendar date with a timestamp fails. A value that's neither fails with the `date` message.
     ///
+    /// A field with [`Rule::date_format`] is read in its own formats instead, which may also
+    /// describe a time of day, or a date and time without an offset. When only this field has
+    /// formats, the other field may use them too.
+    ///
     /// The argument always names a field, never a literal date, and resolves relative to the
     /// current object. The comparison fails when the other field is missing, null, or malformed.
     ///
@@ -779,8 +785,9 @@ impl Rule {
 
     /// Requires a date after today. Today is the current date in UTC, as
     /// [`laravel::time::today`](crate::time::today) returns it. A timestamp that
-    /// [`Rule::datetime`] accepts compares by its date in UTC. A value that's neither a date nor a
-    /// timestamp fails with the `date` message.
+    /// [`Rule::datetime`] accepts compares by its date in UTC, and a field with
+    /// [`Rule::date_format`] is read in its own formats. A value without a date fails with the
+    /// `date` message.
     ///
     /// ```
     /// use laravel::validation::{Rule, Rules};
@@ -1328,6 +1335,40 @@ impl Rule {
         Self::new(Kind::Distinct)
     }
 
+    /// Requires a field to differ across the items of a submitted array or object, such as the email
+    /// address of each invitee. Each duplicate gets an error under its own path, such as
+    /// `invitees.1.email`. A value that isn't an array or object fails with the `array` message.
+    ///
+    /// Name the field as the request sends it, with dots to reach a nested field. Values compare as
+    /// for [`Rule::distinct`]. The rule ignores items whose field is missing, null, or blank. A set
+    /// drops equal items before this rule compares the rest.
+    ///
+    /// ```
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::validation::{Rule, Rules, ValidationError};
+    /// use serde_json::json;
+    ///
+    /// let rules = Rules::new().field("invitees", [Rule::distinct_by("email")]);
+    ///
+    /// let input = serde_json::from_value(json!({
+    ///     "invitees": [{ "email": "a@example.com" }, { "email": "a@example.com" }],
+    /// }))?;
+    ///
+    /// let Err(ValidationError::Invalid(errors)) = rules.validate(&input).await else {
+    ///     unreachable!();
+    /// };
+    ///
+    /// assert_eq!(
+    ///     errors.errors()["invitees.1.email"],
+    ///     ["The invitees.1.email field has a duplicate value."],
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn distinct_by(field: impl Into<String>) -> Self {
+        Self::new(Kind::DistinctBy(field.into()))
+    }
+
     /// Requires a submitted array or object to contain every one of these values.
     ///
     /// The values compare as for [`Rule::distinct`]: typed items by their decoded values, untyped
@@ -1483,13 +1524,23 @@ impl Rule {
         self.kind.is_format_or_type_rule()
     }
 
-    /// The messages of the field's failures: one for most rules, and one per missed requirement for
-    /// a password's strength unless a custom message is attached.
-    pub(super) async fn failures(&self, field: &Field<'_>) -> crate::Result<Vec<String>> {
+    /// Whether this rule reports its failures on the fields of a list's items, rather than on the list.
+    pub(super) const fn reports_on_items(&self) -> bool {
+        matches!(self.kind, Kind::DistinctBy(_))
+    }
+
+    /// The path and message of each failure: one for most rules, one per missed requirement for a
+    /// password's strength unless a custom message is attached, and one per duplicate for
+    /// [`distinct_by`](Self::distinct_by).
+    pub(super) async fn failures(&self, field: &Field<'_>) -> crate::Result<Vec<(String, String)>> {
         let field = Field {
             message_override: self.message.as_deref().or(field.message_override),
             ..*field
         };
+        let on_field = |message| (field.name.to_owned(), message);
+        if let Kind::DistinctBy(path) = &self.kind {
+            return Ok(super::collections::distinct_by(&field, path));
+        }
         if let Kind::StrongPassword(rule) = &self.kind {
             let failures = super::passwords::strength(&field, *rule).boxed().await?;
             if field.message_override.is_some() {
@@ -1497,19 +1548,32 @@ impl Rule {
                     combined.extend_replacements(failure);
                     combined
                 });
-                return Ok(combined.iter().map(|failure| field.message(failure)).collect());
+                return Ok(combined
+                    .iter()
+                    .map(|failure| on_field(field.message(failure)))
+                    .collect());
             }
-            return Ok(failures.iter().map(|failure| field.message(failure)).collect());
+            return Ok(failures
+                .iter()
+                .map(|failure| on_field(field.message(failure)))
+                .collect());
         }
         match self.kind.validate(&field).await {
             Ok(()) => Ok(Vec::new()),
-            Err(RuleError::Invalid(message)) => Ok(vec![message]),
+            Err(RuleError::Invalid(message)) => Ok(vec![on_field(message)]),
             Err(RuleError::Failed(error)) => Err(error),
         }
     }
 
     pub(super) const fn queries_database(&self) -> bool {
         matches!(self.kind, Kind::Database(_))
+    }
+
+    pub(super) fn date_formats(&self) -> Option<&[String]> {
+        match &self.kind {
+            Kind::DateFormat(formats) => Some(formats),
+            _ => None,
+        }
     }
 
     pub(super) const fn item_limit(&self) -> Option<usize> {
@@ -1772,6 +1836,12 @@ impl Kind {
             Self::Contains(values) => collections::contains(field, values),
             Self::DoesntContain(values) => collections::doesnt_contain(field, values),
             Self::Distinct => collections::distinct(field),
+            Self::DistinctBy(path) => {
+                return match collections::distinct_by(field, path).into_iter().next() {
+                    Some((_, message)) => Err(RuleError::invalid(message)),
+                    None => Ok(()),
+                };
+            }
 
             Self::File => files::file(field),
             Self::Image => files::image(field),
@@ -1888,6 +1958,7 @@ impl Kind {
             | Self::Contains(_)
             | Self::DoesntContain(_)
             | Self::Distinct
+            | Self::DistinctBy(_)
             | Self::File
             | Self::Image
             | Self::Mimes(_)

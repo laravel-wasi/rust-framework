@@ -8,7 +8,7 @@ use crate::config::database::ConnectionConfig;
 use crate::context::Internals;
 use crate::{Error, Result};
 
-use super::callbacks::Enclosing;
+use super::callbacks::{Enclosing, TransactionObserver};
 use super::driver::DatabaseError;
 use super::pools::{Lease, Pools};
 use super::query::Source;
@@ -171,6 +171,12 @@ impl Connection {
     #[must_use]
     pub fn in_transaction(&self) -> bool {
         matches!(self.joined(None), Ok(Some(_)))
+    }
+
+    /// An observer for the open transaction level that this handle's queries join, if any.
+    pub(crate) fn observe_transaction(&self) -> Option<TransactionObserver> {
+        let joined = self.joined(None).ok().flatten()?;
+        Some(joined.frame.observe())
     }
 
     /// How many attempts a transaction gets, and which errors retry it. Inside a pending transaction of

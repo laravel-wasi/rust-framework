@@ -353,7 +353,7 @@ where
         services.resolve().await.map(Inject).map_err(|error| {
             let location = context
                 .as_ref()
-                .and_then(|context| context.request()?.route_location())
+                .and_then(|context| Some(context.request()?.route()?.location))
                 .or_else(|| parts.extensions.get::<RouteLocation>().map(|location| location.0));
             match location {
                 Some(location) if !services.is_registered(TypeId::of::<T>()) => error.at(location),

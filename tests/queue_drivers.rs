@@ -936,6 +936,50 @@ mod sqs {
     }
 
     #[tokio::test]
+    async fn overflow_payloads_survive_the_delay_and_sqs_retention_period() {
+        use axum::http::HeaderMap;
+        use serde_json::{Value, json};
+
+        let message = Arc::new(Mutex::new(None));
+        let server = axum::Router::new().fallback(move |headers: HeaderMap, body: String| {
+            let message = Arc::clone(&message);
+            async move {
+                let mut message = message.lock().unwrap();
+                match headers["x-amz-target"].to_str().unwrap() {
+                    "AmazonSQS.SendMessage" => {
+                        let request: Value = serde_json::from_str(&body).unwrap();
+                        *message = Some(request["MessageBody"].clone());
+                        axum::Json(json!({"MessageId": "1"}))
+                    }
+                    "AmazonSQS.ReceiveMessage" if let Some(body) = message.take() => {
+                        axum::Json(json!({"Messages": [{"Body": body, "ReceiptHandle": "1"}]}))
+                    }
+                    _ => axum::Json(json!({})),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+        let directory = crate::support::TempDir::new("queue-sqs-delayed-overflow");
+        let sqs = SqsQueue::new()
+            .region("us-east-1")
+            .credentials("test", "test")
+            .prefix(&endpoint)
+            .endpoint(endpoint)
+            .overflow(SqsOverflow::new().always());
+        let app = application(&directory, sqs.into()).await;
+        app.scope(async || Flaky { id: 7, failures: 0 }.dispatch().delay(15.days()).await)
+            .await
+            .unwrap();
+
+        app.travel(28.days());
+        work(&app, "").await.assert_successful();
+        assert_eq!(records(&app).await, ["flaky 7 ran as attempt 1"]);
+    }
+
+    #[tokio::test]
     #[ignore = "requires LARAVEL_TEST_SQS_ENDPOINT pointing to an SQS emulator"]
     async fn payloads_too_large_for_sqs_overflow_into_the_cache() {
         let client = client().await;

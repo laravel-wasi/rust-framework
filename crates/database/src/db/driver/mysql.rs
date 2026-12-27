@@ -17,7 +17,7 @@ use mysql_async::{
 use uuid::Uuid;
 
 use crate::config::database::{MySqlOptions, SslMode};
-use crate::db::Value;
+use crate::db::{RawColumn, Value};
 use crate::numeric::Decimal;
 
 use super::error::{DatabaseError, ServerError, classify_mysql};
@@ -551,20 +551,11 @@ impl MySqlRow {
             .collect()
     }
 
-    pub(crate) fn column_index(&self, name: &str) -> Result<usize, DatabaseError> {
-        let cols = self.0.columns_ref();
-        if let Some(pos) = cols.iter().position(|c| c.name_ref() == name.as_bytes()) {
-            return Ok(pos);
-        }
-        Err(DatabaseError::ColumnNotFound(name.to_owned()))
-    }
-
-    pub(crate) fn check_position(&self, index: usize) -> Result<usize, DatabaseError> {
-        if index < self.0.len() {
-            Ok(index)
-        } else {
-            Err(DatabaseError::ColumnNotFound(index.to_string()))
-        }
+    pub(crate) fn column_index(&self, name: &str) -> Option<usize> {
+        self.0
+            .columns_ref()
+            .iter()
+            .position(|column| column.name_ref() == name.as_bytes())
     }
 
     pub(crate) fn is_null(&self, index: usize) -> Result<bool, DatabaseError> {
@@ -589,6 +580,17 @@ impl MySqlRow {
 
     fn is_unsigned(&self, index: usize) -> bool {
         self.0.columns_ref()[index].flags().contains(ColumnFlags::UNSIGNED_FLAG)
+    }
+
+    pub(crate) fn raw_column(&self, index: usize) -> crate::Result<RawColumn<'_>> {
+        let column = &self.0.columns_ref()[index];
+        match self.cell(index)? {
+            MyValue::Bytes(bytes) => Ok(RawColumn {
+                type_name: type_name(column),
+                bytes,
+            }),
+            _ => Err(mysql_type_mismatch("RawColumn", column.column_type())),
+        }
     }
 
     pub(crate) fn decode_bool(&self, index: usize) -> crate::Result<bool> {
@@ -799,8 +801,33 @@ impl MySqlRow {
             ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_DATETIME2 => self.decode_datetime(index)?.into(),
             ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE => self.decode_date(index)?.into(),
             ColumnType::MYSQL_TYPE_TIME | ColumnType::MYSQL_TYPE_TIME2 => self.decode_time(index)?.into(),
+            _ if matches!(type_name(&self.0.columns_ref()[index]), "binary" | "varbinary" | "blob") => {
+                self.decode_bytes(index)?.into()
+            }
             _ => self.decode_string(index)?.into(),
         })
+    }
+}
+
+/// The SQL name of a type whose values arrive as bytes. MySQL reports text and binary columns as the same
+/// type, and only the character set tells them apart.
+fn type_name(column: &mysql_async::Column) -> &'static str {
+    // The `binary` character set...
+    let binary = column.character_set() == 63;
+    match column.column_type() {
+        ColumnType::MYSQL_TYPE_GEOMETRY => "geometry",
+        ColumnType::MYSQL_TYPE_VECTOR => "vector",
+        ColumnType::MYSQL_TYPE_JSON => "json",
+        ColumnType::MYSQL_TYPE_BIT => "bit",
+        ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => "decimal",
+        _ if column.flags().contains(ColumnFlags::ENUM_FLAG) => "enum",
+        _ if column.flags().contains(ColumnFlags::SET_FLAG) => "set",
+        ColumnType::MYSQL_TYPE_STRING if binary => "binary",
+        ColumnType::MYSQL_TYPE_STRING => "char",
+        ColumnType::MYSQL_TYPE_VARCHAR | ColumnType::MYSQL_TYPE_VAR_STRING if binary => "varbinary",
+        ColumnType::MYSQL_TYPE_VARCHAR | ColumnType::MYSQL_TYPE_VAR_STRING => "varchar",
+        _ if binary => "blob",
+        _ => "text",
     }
 }
 

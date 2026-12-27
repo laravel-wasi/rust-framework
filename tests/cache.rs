@@ -555,8 +555,9 @@ pub(crate) async fn concurrency_contract() -> laravel::Result<()> {
 
     // Concurrent attempts swap the same bucket, and exactly the limit succeed...
     let limit = laravel::rate_limit::Limit::per_minute(3);
-    let tasks =
-        (0..10).map(|_| laravel::task::spawn(async move { laravel::rate_limit::attempt("imports", limit).await }));
+    let tasks: Vec<_> = (0..10)
+        .map(|_| laravel::task::spawn(async move { laravel::rate_limit::attempt("imports", limit).await }))
+        .collect();
     let mut allowed = 0;
     for task in tasks {
         allowed += usize::from(task.await.expect("the task doesn't panic")?.is_ok());

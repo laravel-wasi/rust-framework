@@ -20,7 +20,6 @@ use super::message::Usage;
 use super::provider::{IntoProvider, ProviderTarget, Registry};
 use super::step::ProviderOptions;
 use crate::clock::exact_duration;
-use crate::context::Context;
 use crate::{Error, Result};
 
 /// Default HTTP timeout applied to audio generation requests when `.timeout(..)` is omitted.
@@ -294,7 +293,7 @@ async fn execute_audio(pending: PendingAudio) -> Result<AudioResponse> {
     let primary = &targets[0];
     let timeout = pending.timeout.unwrap_or(DEFAULT_AUDIO_TIMEOUT);
 
-    dispatch_event(events::GeneratingAudio {
+    events::dispatch(events::GeneratingAudio {
         invocation_id: invocation_id.clone(),
         provider: primary.provider_name.clone(),
         model: primary.model.clone(),
@@ -376,7 +375,7 @@ async fn execute_audio(pending: PendingAudio) -> Result<AudioResponse> {
 
     match result {
         Ok(response) => {
-            dispatch_event(events::AudioGenerated {
+            events::dispatch(events::AudioGenerated {
                 invocation_id,
                 provider: response.provider.clone(),
                 model: response.model.clone(),
@@ -387,7 +386,7 @@ async fn execute_audio(pending: PendingAudio) -> Result<AudioResponse> {
             Ok(response)
         }
         Err(error) => {
-            dispatch_event(events::AudioFailed {
+            events::dispatch(events::AudioFailed {
                 invocation_id,
                 provider: primary.provider_name.clone(),
                 model: primary.model.clone(),
@@ -396,11 +395,5 @@ async fn execute_audio(pending: PendingAudio) -> Result<AudioResponse> {
             .await;
             Err(error)
         }
-    }
-}
-
-async fn dispatch_event<E: Send + Sync + 'static>(event: E) {
-    if Context::current().is_some() {
-        let _ = crate::event::dispatch(event).await;
     }
 }

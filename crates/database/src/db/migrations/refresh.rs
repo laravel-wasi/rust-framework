@@ -4,7 +4,8 @@
 //! numbered copies of the configured database, such as `laravel_test_1`. A file lock marks the
 //! slots in use, so tests on other threads and in other processes take other slots. Each
 //! connection runs in a transaction that begins when it connects and never commits, so the slot is
-//! unchanged when the test gives it back.
+//! unchanged when the test gives it back. The pools share the slot, so the test gives it back once
+//! the last of them has closed its connections.
 //!
 //! A slot holds one row: the fingerprint of the build that built it. Each `migrations!` call writes
 //! a number that's new each time its crate compiles, so any change to the application's code, a
@@ -48,7 +49,7 @@ pub struct RefreshDatabase;
 /// The connection a test refreshes, and the slot it borrowed. An in-memory database has no slot.
 pub(in crate::db) struct Refresh {
     connection: String,
-    slot: Option<Slot>,
+    slot: Option<Arc<Slot>>,
     /// The seeders that have seeded the test's database: the slot's `seed_once` seeders, and the
     /// ones the test ran.
     seeded: Mutex<BTreeSet<String>>,
@@ -81,12 +82,12 @@ impl Refresh {
     pub(in crate::db) fn mode(&self, name: &str) -> Mode {
         if name != self.connection {
             return Mode::Test {
-                database: None,
+                slot: None,
                 pinned: true,
             };
         }
         Mode::Test {
-            database: self.slot.as_ref().map(|slot| Arc::clone(&slot.source)),
+            slot: self.slot.clone(),
             pinned: self.slot.is_some(),
         }
     }
@@ -108,7 +109,7 @@ pub async fn refresh(
         migrations,
         dump: dumps.for_connection(&name, &entry.base_path)?,
     };
-    let slot = Slot::lease(&entry, migrations.unit_tests, seed.map(|seed| seed.name))?;
+    let slot = Slot::lease(&entry, migrations.unit_tests, seed.map(|seed| seed.name))?.map(Arc::new);
     let refresh = manager.refresh.get_or_init(|| Refresh {
         connection: name,
         slot,
@@ -143,7 +144,7 @@ pub async fn refresh(
 
     // Rebuild outside the test's transaction, once the claim's has rolled back...
     let unpinned = Mode::Test {
-        database: Some(Arc::clone(&slot.source)),
+        slot: Some(Arc::clone(slot)),
         pinned: false,
     };
     entry.connect_with(unpinned).close().await;
@@ -279,8 +280,8 @@ async fn rebuild(
 }
 
 /// A database that one test uses at a time, held by a lock on a file in the temporary directory.
-struct Slot {
-    source: Arc<Source>,
+pub(in crate::db) struct Slot {
+    pub(in crate::db) source: Source,
     lock: File,
 }
 
@@ -316,7 +317,7 @@ impl Slot {
             match file.try_lock() {
                 Ok(()) => {
                     return Ok(Some(Self {
-                        source: Arc::new(database.slot(&suffix)),
+                        source: database.slot(&suffix),
                         lock: file,
                     }));
                 }
@@ -520,7 +521,7 @@ mod tests {
         let mut outcome = Ok(());
         for iteration in 0..5_000 {
             let slot = Slot::lease(&entry, true, None)?.expect("file-backed SQLite uses a slot");
-            let Source::Sqlite(options) = &*slot.source else {
+            let Source::Sqlite(options) = &slot.source else {
                 unreachable!("SQLite slot produces a SQLite source");
             };
             if options.filename != expected {

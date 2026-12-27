@@ -1,12 +1,17 @@
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::{ConnectionConfig, Database};
-use laravel::db::{self, AssertSqlSafe, Connection, DatabaseError, DatabaseManager, Driver, QueryError};
+use laravel::db::{
+    self, AssertSqlSafe, Connection, DatabaseError, DatabaseManager, Decode, Driver, Nullable, QueryError, Row, Value,
+    col,
+};
+use laravel::time::civil::Time;
 
 fn connection() -> laravel::Result<Connection> {
     let mut config = ConnectionConfig::new("sqlite::memory:").initialize("PRAGMA foreign_keys = ON");
@@ -439,24 +444,7 @@ async fn cursors_restore_context_and_release_leases_on_drop_and_error() -> larav
 #[tokio::test]
 async fn escaped_literals_round_trip_and_reject_values_sql_cannot_represent() -> laravel::Result<()> {
     let connection = connection()?;
-    let text = "O'Reilly\\雪'); SELECT 999; --";
-    let literal = connection.escape(text)?;
-    assert_eq!(
-        connection
-            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
-            .scalar::<String>()
-            .await?,
-        Some(text.into())
-    );
-    let bytes = vec![0, 39, 92, 255];
-    let literal = connection.escape(bytes.clone())?;
-    assert_eq!(
-        connection
-            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
-            .scalar::<Vec<u8>>()
-            .await?,
-        Some(bytes)
-    );
+    assert_literal_round_trips(&connection).await?;
     assert_eq!(connection.escape(None::<i64>)?.as_str(), "NULL");
     for literal in [connection.escape(-7_i64)?, connection.escape(-7.0_f64)?] {
         let sql = format!("SELECT CAST(10-{} AS INTEGER)", literal.as_str());
@@ -469,6 +457,29 @@ async fn escaped_literals_round_trip_and_reject_values_sql_cannot_represent() ->
     }
     assert!(connection.escape(f64::NAN).is_err());
     assert!(connection.escape("contains\0nul").is_err());
+    Ok(())
+}
+
+async fn assert_literal_round_trips(connection: &Connection) -> laravel::Result<()> {
+    let text = "O'Reilly\\雪'); SELECT 999; --";
+    let literal = connection.escape(text)?;
+    assert_eq!(
+        connection
+            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
+            .scalar::<String>()
+            .await?,
+        Some(text.into())
+    );
+
+    let bytes = vec![0, 39, 92, 255];
+    let literal = connection.escape(bytes.clone())?;
+    assert_eq!(
+        connection
+            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
+            .scalar::<Vec<u8>>()
+            .await?,
+        Some(bytes)
+    );
     Ok(())
 }
 
@@ -730,24 +741,8 @@ async fn postgres_retries_pooled_queries_once_and_preserves_session_settings() -
         connection.query("SHOW TimeZone").scalar::<String>().await?.as_deref(),
         Some("Asia/Tokyo")
     );
-    let text = "O'Reilly\\雪'); SELECT 999; --";
-    let literal = connection.escape(text)?;
-    assert_eq!(
-        connection
-            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
-            .scalar::<String>()
-            .await?,
-        Some(text.into())
-    );
-    let bytes = vec![0, 39, 92, 255];
-    let literal = connection.escape(bytes.clone())?;
-    assert_eq!(
-        connection
-            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
-            .scalar::<Vec<u8>>()
-            .await?,
-        Some(bytes)
-    );
+    assert_literal_round_trips(&connection).await?;
+
     connection
         .query("ALTER SEQUENCE laravel_disconnect_sequence RESTART WITH 1")
         .statement()
@@ -819,15 +814,8 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
             .as_deref(),
         Some("+09:00")
     );
-    let text = "O'Reilly\\雪'); SELECT 999; --";
-    let literal = connection.escape(text)?;
-    assert_eq!(
-        connection
-            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
-            .scalar::<String>()
-            .await?,
-        Some(text.into())
-    );
+    assert_literal_round_trips(&connection).await?;
+
     connection
         .query(
             "DROP TABLE IF EXISTS laravel_collated;
@@ -848,15 +836,6 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
             .as_deref(),
         Some("Taylor"),
         "text literals take the column's collation"
-    );
-    let bytes = vec![0, 39, 92, 255];
-    let literal = connection.escape(bytes.clone())?;
-    assert_eq!(
-        connection
-            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
-            .scalar::<Vec<u8>>()
-            .await?,
-        Some(bytes)
     );
     connection
         .query("DROP PROCEDURE laravel_result_groups; DROP TABLE laravel_collated")
@@ -1244,6 +1223,59 @@ async fn postgres_statement_cache_handles_plan_cache_mode_mixed_types_and_schema
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_expands_wildcards_without_named_statements_when_the_cache_is_off() -> laravel::Result<()> {
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let mut config = ConnectionConfig::new(format!("{url}{separator}statement_cache_capacity=0"));
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+    // Take the names the driver would use, as another client of the pooler might have.
+    connection
+        .query(
+            "DO $$ BEGIN
+                 FOR i IN 0..20000 LOOP EXECUTE format('PREPARE s%s AS SELECT 1', i); END LOOP;
+             END $$;
+             CREATE TEMPORARY TABLE wildcard_authors (id BIGINT, name TEXT);
+             CREATE TEMPORARY TABLE wildcard_books (id BIGINT, author_id BIGINT, title TEXT);
+             INSERT INTO wildcard_authors VALUES (1, 'Ann'), (2, 'Bea'), (3, 'Cat');
+             INSERT INTO wildcard_books VALUES (1, 1, 'Go'), (2, 2, 'Rust'), (3, 3, 'Rust'), (4, 3, 'Rust')",
+        )
+        .unprepared()
+        .await?;
+
+    let title = "Rust";
+    let authors = || {
+        connection.table("wildcard_authors as a").join(
+            "wildcard_books as b",
+            col("b.author_id").eq(col("a.id")) & col("b.title").eq(title),
+        )
+    };
+    let wildcard = || authors().select(["a.*"]).distinct();
+    let pages: Vec<Vec<(i64, String)>> = wildcard().chunk_by_id(1, "a.id").try_collect().await?;
+    assert_eq!(pages, [[(2, "Bea".to_owned())], [(3, "Cat".to_owned())]]);
+    assert_eq!(wildcard().count().await?, 2);
+    assert_eq!(db::union_all([wildcard(), wildcard()]).count().await?, 4);
+
+    let prefix = "by ";
+    let named = authors().select((db::raw!("{prefix} || a.name, b.title"), "b.id"));
+    let pages: Vec<Vec<(String, String, i64)>> = named.chunk_by_id(2, "b.id").try_collect().await?;
+    assert_eq!(
+        pages,
+        [
+            vec![
+                ("by Bea".to_owned(), title.to_owned(), 2),
+                ("by Cat".to_owned(), title.to_owned(), 3)
+            ],
+            vec![("by Cat".to_owned(), title.to_owned(), 4)],
+        ]
+    );
+    connection.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_types_nullable_primitives_and_decimals_without_retry() -> laravel::Result<()> {
     use laravel::db::DatabaseError;
     use laravel::numeric::Decimal;
@@ -1446,6 +1478,273 @@ async fn postgres_refuses_to_read_binary_types_as_strings() -> laravel::Result<(
     assert_eq!(citext.as_deref(), Some("Taylor"));
 
     connection.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_reads_times_with_a_time_zone_in_utc() -> laravel::Result<()> {
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+    connection
+        .query("CREATE TEMPORARY TABLE shifts (ends_at timetz)")
+        .statement()
+        .await?;
+    connection
+        .query("INSERT INTO shifts VALUES ('01:00:00+02'), ('18:45:00.5+05:30'), ('23:00:00-05')")
+        .insert()
+        .await?;
+
+    // PostgreSQL doesn't wrap at midnight when it orders these, so `01:00:00+02` comes first...
+    let pages: Vec<Vec<Time>> = connection
+        .table("shifts")
+        .chunk_by_id(1, "ends_at")
+        .take(4)
+        .try_collect()
+        .await?;
+    assert_eq!(
+        pages,
+        [
+            ["23:00:00".parse::<Time>()?],
+            ["13:15:00.5".parse()?],
+            ["04:00:00".parse()?]
+        ]
+    );
+
+    connection.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_inet_columns_hold_ip_addresses() -> laravel::Result<()> {
+    #[derive(Debug, PartialEq, db::FromRow)]
+    struct Login {
+        id: i64,
+    }
+
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+    connection
+        .schema()
+        .create("inet_logins", |table| {
+            table.temporary();
+            table.id();
+            table.ip_address("ip").nullable();
+        })
+        .await?;
+    let logins = || connection.table("inet_logins");
+    let v4: IpAddr = "203.0.113.7".parse()?;
+    let v6: IpAddr = "2001:db8::7".parse()?;
+    for ip in [Some(v6), None, Some(v4)] {
+        logins().insert(db::values! { ip: ip }).await?;
+    }
+
+    assert_eq!(
+        logins().order_by("id").pluck::<Option<IpAddr>>("ip").await?,
+        [Some(v6), None, Some(v4)]
+    );
+    assert_eq!(logins().filter(col("ip").eq(v6)).value::<i64>("id").await?, Some(1));
+    assert_eq!(
+        logins().filter(col("id").eq(3)).value::<Ipv4Addr>("ip").await?,
+        Some("203.0.113.7".parse()?)
+    );
+    let error = logins()
+        .filter(col("id").eq(1))
+        .value::<Ipv4Addr>("ip")
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("`2001:db8::7` isn't an IPv4 address"),
+        "{error}"
+    );
+
+    // PostgreSQL orders `203.0.113.7/24` before `203.0.113.7`, so paging has to keep the netmask...
+    logins().filter(col("ip").is_null()).delete().await?;
+    connection
+        .query("INSERT INTO inet_logins (ip) VALUES ('203.0.113.7/24')")
+        .insert()
+        .await?;
+    let pages: Vec<Vec<Login>> = logins().chunk_by_id(1, "ip").take(4).try_collect().await?;
+    assert_eq!(pages, [[Login { id: 4 }], [Login { id: 3 }], [Login { id: 1 }]]);
+    let error = logins()
+        .filter(col("id").eq(4))
+        .value::<IpAddr>("ip")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("`203.0.113.7/24` has a netmask"), "{error}");
+
+    connection.close().await;
+    Ok(())
+}
+
+/// An `ltree`, which PostgreSQL sends as a version byte and then the path's text.
+#[derive(Clone, Debug, PartialEq)]
+struct CategoryPath(String);
+
+impl Decode for CategoryPath {
+    fn decode(row: &Row, index: usize) -> laravel::Result<Self> {
+        let column = row.raw(index)?;
+        match (column.type_name, column.bytes) {
+            ("ltree", [1, path @ ..]) => Ok(Self(std::str::from_utf8(path)?.to_owned())),
+            (type_name, _) => Err(laravel::Error::msg(format!(
+                "can't read `{type_name}` as a category path"
+            ))),
+        }
+    }
+}
+
+impl From<CategoryPath> for Value<'_> {
+    fn from(path: CategoryPath) -> Self {
+        path.0.into()
+    }
+}
+
+impl Nullable for CategoryPath {
+    fn null() -> Value<'static> {
+        Value::Text(None)
+    }
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_types_without_a_rust_type_round_trip_through_their_raw_bytes() -> laravel::Result<()> {
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+    connection
+        .query("CREATE EXTENSION IF NOT EXISTS ltree")
+        .statement()
+        .await?;
+    connection
+        .schema()
+        .create("raw_categories", |table| {
+            table.temporary();
+            table.id();
+            table.raw_column("path", "ltree").nullable();
+        })
+        .await?;
+    let categories = || connection.table("raw_categories");
+    let path = CategoryPath("books.science".into());
+    categories().insert(db::values! { path: path.clone() }).await?;
+    categories().insert(db::values! { path: None::<CategoryPath> }).await?;
+
+    assert_eq!(
+        categories()
+            .order_by("id")
+            .pluck::<Option<CategoryPath>>("path")
+            .await?,
+        [Some(path.clone()), None]
+    );
+    assert_eq!(categories().filter(col("path").eq(path)).count().await?, 1);
+    let error = connection
+        .query("SELECT '127.0.0.1'::inet")
+        .scalar::<CategoryPath>()
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("can't read `inet` as a category path"),
+        "{error}"
+    );
+
+    connection.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn mysql_raw_columns_name_their_type() -> laravel::Result<()> {
+    let mut config = ConnectionConfig::new(crate::support::mysql_or_mariadb_url().await?);
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+    connection
+        .query(
+            "CREATE TEMPORARY TABLE raw_types (`geometry` geometry, `varchar` varchar(9), `varbinary` varbinary(9), \
+             `char` char(9), `binary` binary(1), `text` text, `blob` blob, `enum` enum('a'), `set` set('a'), \
+             `decimal` decimal(4, 2), `bit` bit(1), number int)",
+        )
+        .statement()
+        .await?;
+    connection
+        .query("INSERT INTO raw_types VALUES (POINT(1, 2), 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 1.5, 1, 1)")
+        .insert()
+        .await?;
+    let row = connection.query("SELECT * FROM raw_types").select_one().await?.unwrap();
+
+    for name in row.column_names().into_iter().filter(|name| *name != "number") {
+        assert_eq!(row.raw(name)?.type_name, name);
+    }
+    // The SRID, then the point's well-known binary...
+    let point = [
+        &[0; 4][..],
+        &[1, 1, 0, 0, 0],
+        &1_f64.to_le_bytes(),
+        &2_f64.to_le_bytes(),
+    ]
+    .concat();
+    assert_eq!(row.raw("geometry")?.bytes, point);
+    assert_eq!(row.raw("decimal")?.bytes, b"1.50");
+    assert!(row.raw("number").is_err());
+
+    connection.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_binds_null_to_a_type_without_a_binary_format() -> laravel::Result<()> {
+    let connection = DatabaseManager::new(&Database::default(), "/tmp")
+        .connect(ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?))?;
+
+    for null in [Value::Text(None), Value::Json(None)] {
+        let is_null = db::query!(connection, "SELECT {null}::aclitem IS NULL")
+            .scalar::<bool>()
+            .await?;
+        assert_eq!(is_null, Some(true), "{null:?}");
+    }
+
+    connection.close().await;
+    Ok(())
+}
+
+macro_rules! select_value {
+    ($connection:expr, $sql:literal) => {
+        db::query!($connection, $sql)
+    };
+}
+
+#[tokio::test]
+async fn queries_bind_captures_in_sql_that_another_macro_passes() -> laravel::Result<()> {
+    let votes = 5;
+    let found = select_value!(connection()?, "SELECT {votes} + 1")
+        .scalar::<i64>()
+        .await?;
+    assert_eq!(found, Some(6));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_raw_columns_are_text_or_a_blob() -> laravel::Result<()> {
+    let row = connection()?
+        .query("SELECT 'a' AS name, X'00ff' AS payload, 1 AS id, NULL AS missing")
+        .select_one()
+        .await?
+        .unwrap();
+
+    let (name, payload) = (row.raw("name")?, row.raw("payload")?);
+    assert_eq!((name.type_name, name.bytes), ("text", &b"a"[..]));
+    assert_eq!((payload.type_name, payload.bytes), ("blob", &[0, 255][..]));
+    assert!(row.raw("id").is_err());
+    assert!(row.raw("missing").is_err());
+
     Ok(())
 }
 

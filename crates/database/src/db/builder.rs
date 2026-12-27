@@ -17,6 +17,7 @@ use super::Connection;
 pub use self::compile::Sql;
 pub(crate) use self::compile::{Fragment, Parameters, PendingVector, render, search_language, sql_name, vector_text};
 pub use self::execute::{IntoRows, IntoUpdates, MultipleRecordsFound, RecordNotFound};
+pub(crate) use self::expr::borrowed_exprs;
 pub use self::expr::{
     Condition, Direction, Expr, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoSelections,
     IntoVector, Operator, Order, OrderColumn, Raw, Search, Selection, Source, Values, Vector, all, any, any_present,
@@ -251,16 +252,20 @@ pub(crate) enum JoinKind {
     Cross,
 }
 
-/// A row lock: how strongly it locks, and what it does with rows another transaction has locked.
-#[derive(Clone, Copy, Debug)]
+/// A row lock: how strongly it locks, what it does with rows another transaction has locked, and
+/// the tables whose rows it locks.
+#[derive(Clone, Debug)]
 pub(crate) struct Lock {
     pub(crate) strength: Strength,
     pub(crate) wait: Wait,
+    /// Empty means every table of the query.
+    pub(crate) tables: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Strength {
     Update,
+    NoKeyUpdate,
     Share,
 }
 
@@ -272,6 +277,16 @@ pub(crate) enum Wait {
     Fail,
     /// Leave the locked rows out of the result.
     SkipLocked,
+}
+
+impl Lock {
+    const fn new(strength: Strength) -> Self {
+        Self {
+            strength,
+            wait: Wait::Block,
+            tables: Vec::new(),
+        }
+    }
 }
 
 impl Select {
@@ -345,11 +360,20 @@ impl Builder {
 impl<M> Builder<M> {
     #[doc(hidden)]
     pub fn new(on: On, from: Source) -> Self {
+        Self::from_select(on, Select::new(from), false, None)
+    }
+
+    fn from_select(
+        on: On,
+        select: Select,
+        use_write_connection: bool,
+        called_at: Option<&'static Location<'static>>,
+    ) -> Self {
         Self {
             on,
-            select: Select::new(from),
-            use_write_connection: false,
-            called_at: None,
+            select,
+            use_write_connection,
+            called_at,
             eager: Vec::new(),
             creates: Creates::default(),
             timestamps: Timestamps::default(),
@@ -361,48 +385,21 @@ impl<M> Builder<M> {
     /// This query with another model type, such as `Builder<()>` to map a model's rows. It loads no
     /// relations and creates no rows.
     pub(crate) fn retyped<N>(&self) -> Builder<N> {
-        Builder {
-            on: self.on.clone(),
-            select: self.select.clone(),
-            use_write_connection: self.use_write_connection,
-            called_at: self.called_at,
-            eager: Vec::new(),
-            creates: Creates::default(),
-            timestamps: Timestamps::default(),
-            model_table: None,
-            model: PhantomData,
-        }
+        Builder::from_select(
+            self.on.clone(),
+            self.select.clone(),
+            self.use_write_connection,
+            self.called_at,
+        )
     }
 
-    /// Consumes this query into an untyped `Builder<()>` without cloning `on` or `select`.
     pub(crate) fn into_untyped(self) -> Builder {
-        Builder {
-            on: self.on,
-            select: self.select,
-            use_write_connection: self.use_write_connection,
-            called_at: self.called_at,
-            eager: Vec::new(),
-            creates: Creates::default(),
-            timestamps: Timestamps::default(),
-            model_table: None,
-            model: PhantomData,
-        }
+        Builder::from_select(self.on, self.select, self.use_write_connection, self.called_at)
     }
 
-    /// Transforms this query's `Select` using an untyped `Builder` helper without cloning `on` or `Select`.
+    /// Apply an untyped query's connection and clauses while keeping this query's model settings.
     pub(crate) fn map_select(mut self, f: impl FnOnce(Builder) -> Builder) -> Self {
-        let placeholder = Select::new(Source::from(""));
-        let untyped = Builder {
-            on: std::mem::replace(&mut self.on, On::Default),
-            select: std::mem::replace(&mut self.select, placeholder),
-            use_write_connection: self.use_write_connection,
-            called_at: self.called_at,
-            eager: Vec::new(),
-            creates: Creates::default(),
-            timestamps: Timestamps::default(),
-            model_table: None,
-            model: PhantomData,
-        };
+        let untyped = Builder::from_select(self.on, self.select, self.use_write_connection, self.called_at);
         let result = f(untyped);
         self.on = result.on;
         self.select = result.select;
@@ -659,14 +656,53 @@ impl<M> Builder<M> {
 
     /// Lock the selected rows for update until the transaction ends. A locking query reads from
     /// the write connection. SQLite has no row locks, so the query leaves the clause out there.
-    pub const fn lock_for_update(self) -> Self {
-        self.lock(Strength::Update, Wait::Block)
+    pub fn lock_for_update(self) -> Self {
+        self.lock(Strength::Update)
+    }
+
+    /// Lock the selected rows for an update that doesn't change their keys, until the transaction
+    /// ends. Other transactions can't write or lock the rows, but they can still insert rows whose
+    /// foreign keys reference them, which [`lock_for_update`](Self::lock_for_update) blocks.
+    ///
+    /// Only PostgreSQL has this lock. MySQL and MariaDB lock the rows for update instead, and
+    /// SQLite leaves the clause out. A locking query reads from the write connection.
+    ///
+    /// ```
+    /// use laravel::db::{self, col};
+    ///
+    /// let customer = db::table("customers").filter(col("id").eq(1)).lock_for_no_key_update();
+    /// ```
+    pub fn lock_for_no_key_update(self) -> Self {
+        self.lock(Strength::NoKeyUpdate)
     }
 
     /// Lock the selected rows against writes by other transactions until the transaction ends. A
     /// locking query reads from the write connection. On SQLite, the query leaves the clause out.
-    pub const fn shared_lock(self) -> Self {
-        self.lock(Strength::Share, Wait::Block)
+    pub fn shared_lock(self) -> Self {
+        self.lock(Strength::Share)
+    }
+
+    /// Lock only the rows of `tables`, instead of the rows of every table the query joins.
+    ///
+    /// Name each table by its alias, or by its name without a schema when it has no alias. An empty
+    /// list locks the rows of every table.
+    ///
+    /// `lock_only` changes the query's existing lock. If the query has no lock, it locks the rows
+    /// for update. It needs MySQL 8.0 or later. MariaDB can't limit a lock to some tables, so it
+    /// locks the rows of every table.
+    ///
+    /// ```
+    /// use laravel::db::{self, col};
+    ///
+    /// let order = db::table("orders as o")
+    ///     .join("customers as c", col("c.id").eq(col("o.customer_id")))
+    ///     .filter(col("o.id").eq(1))
+    ///     .lock_for_update()
+    ///     .lock_only(["o"]);
+    /// ```
+    pub fn lock_only(self, tables: impl IntoIterator<Item: Into<String>>) -> Self {
+        let tables = tables.into_iter().map(Into::into).collect();
+        self.change_lock(|lock| lock.tables = tables)
     }
 
     /// Leave out the rows that another transaction has locked instead of waiting for them, so
@@ -684,9 +720,8 @@ impl<M> Builder<M> {
     ///     .limit(1)
     ///     .skip_locked();
     /// ```
-    pub const fn skip_locked(self) -> Self {
-        let strength = self.lock_strength();
-        self.lock(strength, Wait::SkipLocked)
+    pub fn skip_locked(self) -> Self {
+        self.change_lock(|lock| lock.wait = Wait::SkipLocked)
     }
 
     /// Fail at once when another transaction has locked a selected row, instead of waiting for the
@@ -694,20 +729,18 @@ impl<M> Builder<M> {
     ///
     /// `no_wait` changes the query's existing lock. If the query has no lock, it locks the rows
     /// for update. It needs MySQL 8.0 or later, or MariaDB 10.3 or later.
-    pub const fn no_wait(self) -> Self {
-        let strength = self.lock_strength();
-        self.lock(strength, Wait::Fail)
+    pub fn no_wait(self) -> Self {
+        self.change_lock(|lock| lock.wait = Wait::Fail)
     }
 
-    const fn lock_strength(&self) -> Strength {
-        match self.select.lock {
-            Some(lock) => lock.strength,
-            None => Strength::Update,
-        }
+    fn lock(mut self, strength: Strength) -> Self {
+        self.select.lock = Some(Lock::new(strength));
+        self
     }
 
-    const fn lock(mut self, strength: Strength, wait: Wait) -> Self {
-        self.select.lock = Some(Lock { strength, wait });
+    /// Change the query's lock, which locks the rows for update when the query had none.
+    fn change_lock(mut self, change: impl FnOnce(&mut Lock)) -> Self {
+        change(self.select.lock.get_or_insert_with(|| Lock::new(Strength::Update)));
         self
     }
 

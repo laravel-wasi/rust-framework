@@ -26,6 +26,8 @@ mod payload;
 mod queueable;
 #[cfg(feature = "redis")]
 mod redis;
+#[cfg(feature = "database")]
+mod retry;
 #[cfg(feature = "sqs")]
 mod sqs;
 mod worker;
@@ -54,8 +56,9 @@ pub use self::callback::{EncodedCallback, Point};
 pub use self::chain::{ChainDispatched, IntoJobs, PendingChain};
 #[doc(hidden)]
 pub use self::chain::{EncodedJob, Link};
+pub use self::delivery::Refused;
 #[doc(hidden)]
-pub use self::delivery::Placement;
+pub use self::delivery::{Placement, Retries};
 #[doc(hidden)]
 pub use self::dispatch::dispatch_borrowed;
 pub use self::dispatch::{PendingBulk, PendingDispatch};
@@ -79,6 +82,8 @@ pub use self::payload::{Outcome, Payload, Place, Ran};
 pub use self::queueable::{MissingModels, Queueable};
 #[doc(hidden)]
 pub use self::queueable::{restore_error, store as store_queueable};
+#[cfg(feature = "database")]
+pub use self::retry::retry;
 pub use self::worker::{
     DEFAULT_TICK_MAX_JOBS, DEFAULT_TICK_MAX_TIME_MS, DeliveryAction, DeliveryOutcome, TickOptions, TickReport,
 };

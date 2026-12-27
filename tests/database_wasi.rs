@@ -135,6 +135,34 @@ async fn wasi_schema_crud_query_builder_and_aggregates() -> laravel::Result<()> 
 }
 
 #[tokio::test]
+async fn wasi_rows_give_raw_columns_and_ip_addresses() -> laravel::Result<()> {
+    let app = app_with_wasi_memory();
+    app.scope(async || {
+        let (address, bytes, number) = ("127.0.0.1", vec![1_u8, 2], 7_i64);
+        let rows = db::query!("SELECT {address} AS address, {bytes} AS bytes, {number} AS number")
+            .select()
+            .await?;
+        let row = &rows[0];
+
+        assert_eq!(
+            row.try_get::<std::net::IpAddr>("address")?,
+            std::net::Ipv4Addr::LOCALHOST
+        );
+        assert!(row.try_get::<std::net::Ipv6Addr>("address").is_err());
+
+        let address = row.raw("address")?;
+        assert_eq!((address.type_name, address.bytes), ("text", b"127.0.0.1".as_slice()));
+        let bytes = row.raw("bytes")?;
+        assert_eq!((bytes.type_name, bytes.bytes), ("blob", [1, 2].as_slice()));
+        assert!(row.raw("number").is_err());
+        assert!(row.raw("missing").is_err());
+        assert!(row.raw(3).is_err());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn wasi_transactions_savepoints_and_json_types() -> laravel::Result<()> {
     let app = app_with_wasi_memory();
     app.scope(async || {

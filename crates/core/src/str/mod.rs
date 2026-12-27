@@ -3,7 +3,6 @@
 use std::ops::RangeBounds;
 
 mod case;
-mod inflect;
 mod random;
 mod text;
 mod ulid_type;
@@ -316,11 +315,11 @@ impl Str for str {
     }
 
     fn plural(&self) -> String {
-        inflect::plural(self)
+        laravel_inflector::plural(self)
     }
 
     fn singular(&self) -> String {
-        inflect::singular(self)
+        laravel_inflector::singular(self)
     }
 
     fn ascii(&self) -> String {

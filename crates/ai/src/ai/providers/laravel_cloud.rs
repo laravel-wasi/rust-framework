@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
-use super::{AnthropicProvider, OpenAiProvider, encode_evaluate_body, send_evaluate_request};
+use super::{AnthropicProvider, OpenAiProvider, classification_body, send_classification_request};
 use crate::ai::classification::{ClassificationProviderResponse, ClassificationRequest};
 use crate::ai::config::{Anthropic, LaravelCloud, OpenAi};
 use crate::ai::embeddings::{EmbeddingInput, EmbeddingProviderResponse, EmbeddingPurpose, EmbeddingRequest};
@@ -18,7 +18,7 @@ use crate::ai::error::UnsupportedAttachment;
 use crate::ai::message::{AttachmentSource, ContentPart, Message, Role};
 use crate::ai::provider::{ClassificationProvider, EmbeddingProvider, TextProvider};
 use crate::ai::step::{ProviderOptions, StepEvent, StepRequest, StepResponse, StepStream};
-use crate::ai::tool::ToolDefinition;
+use crate::ai::tool::{ToolDefinition, ToolOutput};
 use crate::{Error, Result};
 
 pub(crate) struct LaravelCloudProvider {
@@ -40,6 +40,7 @@ impl LaravelCloudProvider {
             api_key: config.api_key.clone(),
             base_url: format!("{root}/v1/anthropic/v1"),
             version: config.version.clone(),
+            headers: config.headers.clone(),
             default_model: config.default_model.clone(),
             cheapest_model: config.cheapest_model.clone(),
             smartest_model: config.smartest_model.clone(),
@@ -58,8 +59,7 @@ impl LaravelCloudProvider {
             ..OpenAi::default()
         };
 
-        let anthropic =
-            AnthropicProvider::for_laravel_cloud(name, anthropic_config, config.anthropic_beta, config.headers.clone());
+        let anthropic = AnthropicProvider::for_laravel_cloud(name, anthropic_config, config.anthropic_beta);
         let open_responses = OpenAiProvider::for_laravel_cloud(name, openai_config, config.headers);
 
         Self {
@@ -89,10 +89,9 @@ impl ClassificationProvider for LaravelCloudProvider {
                     self.name
                 ))
             })?;
-            validate_classification_input(&self.name, request)?;
-            let endpoint = self.classification_endpoint();
-            let body = encode_evaluate_body(&self.name, request)?;
-            send_evaluate_request(&self.name, &endpoint, api_key, &self.headers, request, body).await
+            let body = clef_body(&self.name, request)?;
+            let req = crate::http::client::post(self.classification_endpoint());
+            send_classification_request(&self.name, req, api_key, &self.headers, request, body).await
         })
     }
 }
@@ -263,16 +262,30 @@ fn catalog_anthropic_model(model: &str) -> String {
 fn validate_attachments(provider: &str, messages: &[Message]) -> Result<()> {
     for message in messages {
         for part in &message.content {
-            let ContentPart::Attachment(attachment) = part else {
-                continue;
-            };
-            if matches!(attachment.source, AttachmentSource::Url { .. }) {
-                return Err(UnsupportedAttachment::unprocessable(
-                    provider,
-                    "The Laravel Cloud AI gateway does not support remote file URLs. Attach the file contents instead.",
-                ));
+            match part {
+                ContentPart::Attachment(attachment) => reject_url_attachment(provider, &attachment.source)?,
+                ContentPart::ToolResult(result) => {
+                    if let ToolOutput::Content(parts) = &result.output {
+                        for nested in parts {
+                            if let ContentPart::Attachment(attachment) = nested {
+                                reject_url_attachment(provider, &attachment.source)?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+    }
+    Ok(())
+}
+
+fn reject_url_attachment(provider: &str, source: &AttachmentSource) -> Result<()> {
+    if matches!(source, AttachmentSource::Url { .. }) {
+        return Err(UnsupportedAttachment::unprocessable(
+            provider,
+            "The Laravel Cloud AI gateway does not support remote file URLs. Attach the file contents instead.",
+        ));
     }
     Ok(())
 }
@@ -288,24 +301,23 @@ fn validate_tools(tools: &[ToolDefinition]) -> Result<()> {
     Ok(())
 }
 
-fn validate_classification_input(provider: &str, request: &ClassificationRequest) -> Result<()> {
-    let has_state = request
-        .input
-        .state_value()
-        .is_some_and(|state| state.as_str() != Some(""));
-    if !has_state {
+fn clef_body(provider: &str, request: &ClassificationRequest) -> Result<Value> {
+    let mut body = classification_body(provider, request)?;
+    if body["state"] == "" {
         return Err(Error::msg(
             "Cloudflare Clef 2 needs text or structured data to classify, not attachments alone",
         ));
     }
 
-    for attachment in request.input.attachments() {
-        if !matches!(attachment.source, AttachmentSource::Base64 { .. }) {
+    let attachments = request.input.attachments();
+    let mut images = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let AttachmentSource::Base64 { data } = &attachment.source else {
             return Err(UnsupportedAttachment::unprocessable(
                 provider,
                 "The Laravel Cloud AI gateway does not support remote file URLs. Attach the file contents instead.",
             ));
-        }
+        };
         if !matches!(
             attachment.media_type.as_str(),
             "image/png" | "image/jpeg" | "image/webp"
@@ -315,8 +327,12 @@ fn validate_classification_input(provider: &str, request: &ClassificationRequest
                 attachment.media_type
             )));
         }
+        images.push(Value::String(format!("data:{};base64,{data}", attachment.media_type)));
     }
-    Ok(())
+    if !images.is_empty() {
+        body["images"] = Value::Array(images);
+    }
+    Ok(body)
 }
 
 /// Whether `block` is an Open Responses output item rather than an Anthropic content block.

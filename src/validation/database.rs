@@ -227,10 +227,6 @@ impl Unique {
         self
     }
 
-    async fn check(&self, field: &Field<'_>) -> crate::Result<Option<Message>> {
-        self.taken(field).await.map_err(|error| error.at(self.lookup.declared))
-    }
-
     async fn taken(&self, field: &Field<'_>) -> crate::Result<Option<Message>> {
         let value = match self.lookup.value(field) {
             Some(Ok(value)) => value,
@@ -296,10 +292,6 @@ impl Exists {
     pub fn __filter_route(mut self, condition: RouteCondition) -> Self {
         self.0.route_filters.push(condition);
         self
-    }
-
-    async fn check(&self, field: &Field<'_>) -> crate::Result<Option<Message>> {
-        self.missing(field).await.map_err(|error| error.at(self.0.declared))
     }
 
     async fn missing(&self, field: &Field<'_>) -> crate::Result<Option<Message>> {
@@ -643,13 +635,13 @@ where
 
 impl DatabaseRule for Unique {
     fn check<'a>(&'a self, field: &'a Field<'a>) -> BoxFuture<'a, crate::Result<Option<Message>>> {
-        Box::pin(self.check(field))
+        Box::pin(async move { self.taken(field).await.map_err(|error| error.at(self.lookup.declared)) })
     }
 }
 
 impl DatabaseRule for Exists {
     fn check<'a>(&'a self, field: &'a Field<'a>) -> BoxFuture<'a, crate::Result<Option<Message>>> {
-        Box::pin(self.check(field))
+        Box::pin(async move { self.missing(field).await.map_err(|error| error.at(self.0.declared)) })
     }
 }
 

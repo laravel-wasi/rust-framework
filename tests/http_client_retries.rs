@@ -5,12 +5,10 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{MethodRouter, get};
-use laravel::Application;
-use laravel::config::Env;
 use laravel::http::client::{self, Backoff};
 use laravel::time::{Timestamp, ToSpan};
 
-use crate::http_client::serve;
+use crate::http_client::{application, serve};
 
 async fn server() -> (String, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
@@ -46,10 +44,6 @@ fn fails_once(status: StatusCode, retry_after: &'static str) -> MethodRouter {
             }
         }
     })
-}
-
-fn application() -> Application {
-    Application::configure().replace_env(Env::default()).create()
 }
 
 #[tokio::test]

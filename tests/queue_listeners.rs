@@ -158,12 +158,14 @@ struct ShipmentSent {
     shipment_id: i64,
 }
 
-struct NotifyCarrier {
-    _private: (),
+mod listeners {
+    pub(super) struct NotifyCarrier {
+        _private: (),
+    }
 }
 
 #[listener(queued)]
-impl NotifyCarrier {
+impl listeners::NotifyCarrier {
     async fn handle(event: Event<ShipmentSent>, records: Inject<Records>) {
         records.push(format!("carrier notified of {}", event.shipment_id));
     }
@@ -171,6 +173,11 @@ impl NotifyCarrier {
 
 #[tokio::test]
 async fn queued_listener_structs_with_fields_are_discovered() {
+    assert_eq!(
+        Queued::<listeners::NotifyCarrier>::NAME,
+        "queue::queue_listeners::NotifyCarrier"
+    );
+
     let app = configure().create();
     app.scope(async || ShipmentSent { shipment_id: 3 }.dispatch().await)
         .await

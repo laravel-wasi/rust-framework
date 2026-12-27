@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Message;
 use crate::http::client::{self, Client};
-use crate::queue::delivery::Refused;
+use crate::queue::Refused;
 use crate::{Error, Result};
 
 pub(super) static CLIENT: LazyLock<Client> = LazyLock::new(Client::for_provider);
@@ -137,7 +137,10 @@ async fn post_message(channel: String, token: Option<String>, message: &Message)
         Some(error) if transient(&error) => {
             Err(crate::error::fail(format!("Slack couldn't post the message: {error}")))
         }
-        Some(error) => Err(Error::new(500, Refused(format!("Slack refused the message: {error}")))),
+        Some(error) => Err(Error::new(
+            500,
+            Refused::new(format!("Slack refused the message: {error}")),
+        )),
     }
 }
 
@@ -162,7 +165,7 @@ async fn post_webhook(url: &str, message: &Message) -> Result<()> {
         response.text()
     );
     Err(if crate::http::client::is_permanent_status(status) {
-        Error::new(500, Refused(reason))
+        Error::new(500, Refused::new(reason))
     } else {
         crate::error::fail(reason)
     })

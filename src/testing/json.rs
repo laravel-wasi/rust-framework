@@ -26,29 +26,31 @@ impl Match {
 }
 
 pub(super) fn difference(actual: &Value, expected: &Value, path: &str, matching: Match) -> Option<String> {
-    let at = |key: &dyn fmt::Display| join(path, &key.to_string());
     let exact = matching != Match::Contains;
 
     match (actual, expected) {
         (Value::Object(actual), Value::Object(expected)) => expected
             .iter()
             .find_map(|(key, expected)| match actual.get(key) {
-                Some(actual) => difference(actual, expected, &at(key), matching),
-                None => Some(format!("`{}` is missing", at(key))),
+                Some(actual) => difference(actual, expected, &join(path, key), matching),
+                None => Some(format!("`{}` is missing", join(path, key))),
             })
             .or_else(|| {
                 if !exact {
                     return None;
                 }
                 let extra = actual.keys().find(|key| !expected.contains_key(*key))?;
-                Some(format!("it has `{}` too", at(extra)))
+                Some(format!("it has `{}` too", join(path, extra)))
             }),
         (Value::Array(items), Value::Array(expected)) => expected
             .iter()
             .enumerate()
-            .find_map(|(index, expected)| match items.get(index) {
-                Some(actual) => difference(actual, expected, &at(&index), matching),
-                None => Some(format!("`{}` is missing", at(&index))),
+            .find_map(|(index, expected)| {
+                let path = join(path, &index.to_string());
+                match items.get(index) {
+                    Some(actual) => difference(actual, expected, &path, matching),
+                    None => Some(format!("`{path}` is missing")),
+                }
             })
             .or_else(|| {
                 (exact && items.len() > expected.len()).then(|| {
@@ -73,15 +75,14 @@ pub(super) fn find_fragment(actual: &Value, fragment: &Value, path: &str) -> Opt
         return Some(path.to_owned());
     }
 
-    let at = |key: &dyn fmt::Display| join(path, &key.to_string());
     match actual {
         Value::Object(object) => object
             .iter()
-            .find_map(|(key, value)| find_fragment(value, fragment, &at(key))),
+            .find_map(|(key, value)| find_fragment(value, fragment, &join(path, key))),
         Value::Array(items) => items
             .iter()
             .enumerate()
-            .find_map(|(index, item)| find_fragment(item, fragment, &at(&index))),
+            .find_map(|(index, item)| find_fragment(item, fragment, &join(path, &index.to_string()))),
         _ => None,
     }
 }
@@ -93,32 +94,31 @@ pub(super) fn find_fragment(actual: &Value, fragment: &Value, path: &str) -> Opt
 /// the structure of their values. `null` names nothing, and the key `*` applies its structure to
 /// every item.
 pub(super) fn structure_difference(actual: &Value, structure: &Value, path: &str, exact: bool) -> Option<String> {
-    let at = |key: &dyn fmt::Display| join(path, &key.to_string());
-
-    let mut named: Vec<(&str, Option<&Value>)> = Vec::new();
+    let mut named = Vec::new();
     match structure {
         Value::Null => return None,
         Value::Array(items) => {
             for item in items {
                 match item {
-                    Value::String(key) => named.push((key, None)),
-                    Value::Object(keys) => named.extend(keys.iter().map(|(key, nested)| (key.as_str(), Some(nested)))),
+                    Value::String(key) => named.push((key, &Value::Null)),
+                    Value::Object(keys) => named.extend(keys),
                     other => panic!("a JSON structure lists keys and objects of keys, not {other}"),
                 }
             }
         }
-        Value::Object(keys) => named.extend(keys.iter().map(|(key, nested)| (key.as_str(), Some(nested)))),
+        Value::Object(keys) => named.extend(keys),
         other => panic!("a JSON structure is a list or an object of keys, not {other}"),
     }
 
-    for (key, nested) in &named {
-        if *key == "*" {
+    for &(key, nested) in &named {
+        if key == "*" {
             let Some(items) = entries(actual) else {
                 return Some(format!("{} is {actual}, not a list or object", subject(path)));
             };
-            if let Some(difference) = items.into_iter().find_map(|(index, item)| {
-                structure_difference(item, nested.unwrap_or(&Value::Null), &at(&index), exact)
-            }) {
+            if let Some(difference) = items
+                .into_iter()
+                .find_map(|(index, item)| structure_difference(item, nested, &join(path, &index), exact))
+            {
                 return Some(difference);
             }
             continue;
@@ -127,10 +127,10 @@ pub(super) fn structure_difference(actual: &Value, structure: &Value, path: &str
         let Value::Object(object) = actual else {
             return Some(format!("{} is {actual}, not an object with `{key}`", subject(path)));
         };
-        let Some(value) = object.get(*key) else {
-            return Some(format!("`{}` is missing", at(key)));
+        let Some(value) = object.get(key) else {
+            return Some(format!("`{}` is missing", join(path, key)));
         };
-        if let Some(difference) = nested.and_then(|nested| structure_difference(value, nested, &at(key), exact)) {
+        if let Some(difference) = structure_difference(value, nested, &join(path, key), exact) {
             return Some(difference);
         }
     }
@@ -143,7 +143,7 @@ pub(super) fn structure_difference(actual: &Value, structure: &Value, path: &str
     };
     let extra = object.keys().find(|key| named.iter().all(|(named, _)| named != key))?;
 
-    Some(format!("it has `{}` too", at(extra)))
+    Some(format!("it has `{}` too", join(path, extra)))
 }
 
 /// Join `key` onto the dot-notation `path`, where an empty `path` is the root.
@@ -530,17 +530,13 @@ impl AssertableJson {
     /// Panics when the assertion fails.
     #[track_caller]
     pub fn each(&self, path: &str, mut assertions: impl for<'a> FnMut(&'a Self) -> &'a Self) -> &Self {
-        let items: Vec<String> = entries(self.expect_collection(path))
-            .expect("a list or object has entries")
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
+        let items = entries(self.expect_collection(path)).expect("a list or object has entries");
         if items.is_empty() {
             self.fail(format_args!("expected {} to have an item", self.subject(path)));
         }
 
-        for item in items {
-            self.assert_scoped(&join(path, &item), &mut assertions);
+        for (key, _) in items {
+            self.assert_scoped(&join(path, &key), &mut assertions);
         }
         self
     }
@@ -577,7 +573,7 @@ impl AssertableJson {
             .unwrap_or_default()
             .into_iter()
             .filter(|(key, _)| !interacted.contains(key))
-            .map(|(key, _)| format!("`{}`", join(&self.scope.path, &key)))
+            .map(|(key, _)| format!("`{}`", self.full_path(&key)))
             .collect();
 
         if !unexpected.is_empty() {

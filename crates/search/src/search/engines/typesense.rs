@@ -476,6 +476,11 @@ fn filter(index: &Index, filter: &Filter) -> Result<String> {
     let name = if field == index.key { "id" } else { field };
     // The key is each document's text `id`, which Typesense compares only for equality...
     let value = |value: &Json| {
+        if value.is_null() {
+            return Err(crate::error::fail(format!(
+                "Typesense can't filter `{field}` by null; filter by an indexed boolean field instead"
+            )));
+        }
         if field == index.key {
             quote(&key_text(value))
         } else {

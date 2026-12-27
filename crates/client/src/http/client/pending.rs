@@ -656,11 +656,11 @@ fn text_pairs(value: impl Serialize) -> Result<Vec<(String, String)>, String> {
 
     let mut texts = Vec::with_capacity(pairs.len());
     for (key, value) in pairs {
-        let key = scalar(&key).ok_or("every key must be text or a number")?;
+        let key = scalar(key).ok_or("every key must be text or a number")?;
         if value.is_null() {
             continue;
         }
-        let Some(value) = scalar(&value) else {
+        let Some(value) = scalar(value) else {
             return Err(format!("`{key}` holds a list or an object, which can't be encoded"));
         };
         texts.push((key, value));
@@ -679,9 +679,9 @@ fn pair(item: Value) -> Result<(Value, Value), String> {
     Err("expected pairs, such as `[(\"page\", 2)]`".to_owned())
 }
 
-fn scalar(value: &Value) -> Option<String> {
+fn scalar(value: Value) -> Option<String> {
     match value {
-        Value::String(text) => Some(text.clone()),
+        Value::String(text) => Some(text),
         Value::Number(number) => Some(number.to_string()),
         Value::Bool(boolean) => Some(boolean.to_string()),
         _ => None,

@@ -99,6 +99,18 @@ tuple_from_row!(
 #[derive(Debug)]
 pub struct Row(pub(crate) DriverRow);
 
+/// A column's bytes and the name of its database type, from [`Row::raw`].
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct RawColumn<'a> {
+    /// The type's name on PostgreSQL, such as `geometry`, or `_int4` for an array of `int4`. On MySQL
+    /// and MariaDB, the type the server reports, such as `geometry` or `varchar`. On SQLite, `text` or
+    /// `blob`.
+    pub type_name: &'a str,
+    /// The value in the format the database sends it. PostgreSQL sends each type's binary format.
+    pub bytes: &'a [u8],
+}
+
 /// A column's zero-based position or name.
 #[derive(Debug)]
 pub enum ColumnIndex<'a> {
@@ -174,6 +186,37 @@ impl Row {
         })
     }
 
+    /// Read a column's bytes without decoding them, to implement [`Decode`] for a database type that
+    /// Laravel has no Rust type for. Check [`RawColumn::type_name`] before you parse the bytes, because
+    /// each type has its own format.
+    ///
+    /// ```
+    /// use laravel::db::{Decode, Row};
+    ///
+    /// /// A PostgreSQL `macaddr`.
+    /// struct MacAddress([u8; 6]);
+    ///
+    /// impl Decode for MacAddress {
+    ///     fn decode(row: &Row, index: usize) -> laravel::Result<Self> {
+    ///         let column = row.raw(index)?;
+    ///         if column.type_name != "macaddr" {
+    ///             return Err(laravel::Error::msg(format!("can't read `{}` as a MAC address", column.type_name)));
+    ///         }
+    ///
+    ///         Ok(Self(column.bytes.try_into()?))
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the column is missing or NULL. MySQL, MariaDB, and SQLite also return one for
+    /// a number, and MySQL and MariaDB for a date or time, because those don't arrive as bytes.
+    pub fn raw<'a>(&self, index: impl Into<ColumnIndex<'a>>) -> Result<RawColumn<'_>> {
+        let index = self.resolve_index(&index.into())?;
+        dispatch_row!(self.0, row => row.raw_column(index))
+    }
+
     /// Return the number of columns.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -194,8 +237,10 @@ impl Row {
 
     fn resolve_index(&self, column: &ColumnIndex<'_>) -> Result<usize> {
         let index = match column {
-            ColumnIndex::Position(pos) => dispatch_row!(self.0, row => row.check_position(*pos)),
-            ColumnIndex::Name(name) => dispatch_row!(self.0, row => row.column_index(name)),
+            ColumnIndex::Position(index) if *index < self.len() => Ok(*index),
+            ColumnIndex::Position(index) => Err(DatabaseError::ColumnNotFound(index.to_string())),
+            ColumnIndex::Name(name) => dispatch_row!(self.0, row => row.column_index(name))
+                .ok_or_else(|| DatabaseError::ColumnNotFound(name.to_string())),
         };
         Ok(index?)
     }
@@ -215,7 +260,7 @@ impl Row {
 /// A type that [`Row::try_get`] can read a column as.
 ///
 /// Primitives, strings, bytes, dates and times, decimals, JSON, UUIDs, ULIDs, IP addresses, and
-/// `Option` of each implement it.
+/// `Option` of each implement it. To read another database type, implement it with [`Row::raw`].
 #[diagnostic::on_unimplemented(note = "mark a `FromRow` field `#[db(json)]` to decode it from a JSON column")]
 pub trait Decode: Sized {
     /// Whether SQL NULL decodes into this type, as it does into `Option<T>`.
@@ -300,17 +345,37 @@ macro_rules! unsigned {
 
 unsigned!(u8, u16, u32, usize);
 
-macro_rules! parse_string {
-    ($($type:ty),+) => { $(
+impl Decode for Ulid {
+    fn decode(row: &Row, index: usize) -> Result<Self> {
+        Ok(String::decode(row, index)?.parse()?)
+    }
+}
+
+impl Decode for IpAddr {
+    fn decode(row: &Row, index: usize) -> Result<Self> {
+        match &row.0 {
+            #[cfg(feature = "database-postgres")]
+            DriverRow::Postgres(row) => row.decode_ip(index),
+            #[cfg(any(feature = "database-mysql", feature = "database-sqlite", feature = "database-wasi"))]
+            _ => Ok(String::decode(row, index)?.parse()?),
+        }
+    }
+}
+
+macro_rules! ip_version {
+    ($($type:ty => $version:ident $name:literal),+ $(,)?) => { $(
         impl Decode for $type {
             fn decode(row: &Row, index: usize) -> Result<Self> {
-                Ok(String::decode(row, index)?.parse()?)
+                match IpAddr::decode(row, index)? {
+                    IpAddr::$version(address) => Ok(address),
+                    address => Err(crate::error::fail(format!("`{address}` isn't an {} address", $name))),
+                }
             }
         }
     )+ };
 }
 
-parse_string!(IpAddr, Ipv4Addr, Ipv6Addr, Ulid);
+ip_version!(Ipv4Addr => V4 "IPv4", Ipv6Addr => V6 "IPv6");
 
 impl<T: serde::de::DeserializeOwned> Decode for Json<T> {
     fn decode(row: &Row, index: usize) -> Result<Self> {

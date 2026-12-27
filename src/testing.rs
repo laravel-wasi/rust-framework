@@ -117,11 +117,9 @@ impl Application {
     /// Panics when the new time is before 1970 or after 2554.
     #[track_caller]
     pub fn travel(&self, amount: impl Into<jiff::ZonedDateTimeArithmetic>) -> &Self {
-        let Ok(time) = crate::clock::utc(self.clock().now()).checked_add(amount) else {
-            panic!("tests can only travel to times between 1970 and 2554");
-        };
+        self.clock().travel(amount);
 
-        self.travel_to(time)
+        self
     }
 
     /// Move the application's time to `time`, and stop it there.

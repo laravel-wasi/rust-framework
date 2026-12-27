@@ -93,3 +93,14 @@ pub fn policy(args: TokenStream, input: TokenStream) -> TokenStream {
         |NoArguments, implementation| policy::expand(implementation),
     )
 }
+
+fn argument_types<'a>(signature: &'a syn::Signature, receiver_error: &str) -> syn::Result<Vec<&'a syn::Type>> {
+    signature
+        .inputs
+        .iter()
+        .map(|input| match input {
+            syn::FnArg::Typed(argument) => Ok(argument.ty.as_ref()),
+            syn::FnArg::Receiver(_) => Err(syn::Error::new_spanned(input, receiver_error)),
+        })
+        .collect()
+}

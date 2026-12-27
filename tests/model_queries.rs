@@ -1,5 +1,7 @@
 //! Model queries in shapes that combine several queries, on each database.
 
+use std::sync::{Arc, Mutex};
+
 use crate::support::on_each_database;
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
@@ -350,6 +352,35 @@ async fn tables_read_rows_after_a_column_is_added() -> laravel::Result<()> {
 
             assert_eq!(titles().await?, ["One", "Two", "Four"]);
 
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn listeners_receive_the_line_that_ran_a_model_query() -> laravel::Result<()> {
+    app(ConnectionConfig::new("sqlite::memory:"))
+        .scope(async || {
+            create_songs().await?;
+            let locations = Arc::new(Mutex::new(Vec::new()));
+            db::listen({
+                let locations = Arc::clone(&locations);
+                move |query| {
+                    locations
+                        .lock()
+                        .unwrap()
+                        .push((query.location.file(), query.location.line()));
+                }
+            });
+
+            let first_line = line!() + 1;
+            Song::query().get().await?;
+            Song::query().first().await?;
+            Song::query().find(1).await?;
+            Song::query().filter(Song::title.eq("One")).sole().await?;
+
+            let expected: Vec<_> = (first_line..first_line + 4).map(|line| (file!(), line)).collect();
+            assert_eq!(*locations.lock().unwrap(), expected);
             Ok(())
         })
         .await

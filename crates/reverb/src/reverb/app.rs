@@ -122,7 +122,7 @@ impl App {
     /// member's last connection leaves, and forgets the channel once it's empty.
     fn leave(&self, socket: &SocketId, name: &str, channel: &SharedChannel) {
         let mut locked = lock(channel);
-        if let Some(Some(user_id)) = locked.unsubscribe(socket) {
+        if let Some(user_id) = locked.unsubscribe(socket) {
             locked.broadcast(&frame::member_removed(name, &user_id), None);
         }
         if !locked.is_empty() {
@@ -296,16 +296,13 @@ impl Session {
             return Ok(());
         }
 
-        // Public channels carry no authorization signature, so discard any untrusted `channel_data`
-        // instead of decoding and retaining it in memory per subscription...
-        let data = if kind == Kind::Public {
-            Map::new()
-        } else {
-            match channel_data.as_deref().map(serde_json::from_str) {
-                None => Map::new(),
-                Some(Ok(Value::Object(member))) => member,
-                Some(_) => return Err(PusherError::InvalidMessage),
-            }
+        // Public channels have no signature, so never parse or retain their untrusted `channel_data`...
+        let data = match (kind, channel_data.as_deref()) {
+            (Kind::Public, _) | (_, None) => Map::new(),
+            (_, Some(data)) => match serde_json::from_str(data) {
+                Ok(Value::Object(member)) => member,
+                _ => return Err(PusherError::InvalidMessage),
+            },
         };
 
         // Encode what the other members receive before taking the channel's lock...

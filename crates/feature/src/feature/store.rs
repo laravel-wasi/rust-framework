@@ -445,6 +445,12 @@ impl DatabaseStore {
     fn rows(&self) -> crate::db::Builder {
         crate::db::table(self.table.as_str()).when_some(self.connection.clone(), crate::db::Builder::connection)
     }
+
+    fn row(feature: &str, scope: &ScopeKey, value: &str) -> crate::db::Values {
+        let now = crate::now().timestamp();
+
+        values! { name: feature, scope: scope.as_str(), value: value, created_at: now, updated_at: now }
+    }
 }
 
 #[cfg(feature = "database")]
@@ -467,8 +473,7 @@ impl FeatureStore for DatabaseStore {
     async fn add(&self, feature: &str, scope: &ScopeKey, value: &str) -> Result<Option<String>> {
         // The row that won can be deleted before it's read, so try the insert again, a few times...
         for _ in 0..3 {
-            let now = crate::now().timestamp();
-            let row = values! { name: feature, scope: scope.as_str(), value: value, created_at: now, updated_at: now };
+            let row = Self::row(feature, scope, value);
             if self.rows().insert_or_ignore(row).await? > 0 {
                 return Ok(None);
             }
@@ -491,8 +496,7 @@ impl FeatureStore for DatabaseStore {
     }
 
     async fn set(&self, feature: &str, scope: &ScopeKey, value: &str) -> Result<()> {
-        let now = crate::now().timestamp();
-        let row = values! { name: feature, scope: scope.as_str(), value: value, created_at: now, updated_at: now };
+        let row = Self::row(feature, scope, value);
         self.rows()
             .upsert([row], ["name", "scope"], ["value", "updated_at"])
             .await?;

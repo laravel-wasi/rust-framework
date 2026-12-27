@@ -9,6 +9,7 @@ use tracing::Instrument;
 use super::attempt::{Effects, Requested};
 use super::batch::{self, BatchChanges, BatchId, Ended, Limits};
 use super::chain::{Chain, EncodedJob};
+use super::delivery::Retries;
 use super::fake::Dispatched;
 use super::job::__Registration;
 use super::queueable::{MissingModels, Undecodable};
@@ -60,6 +61,9 @@ pub struct Payload {
     pub(crate) deduplication_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debounce_id: Option<String>,
+    /// The retries this dispatch chose, which replace those of the job's options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retries: Option<Retries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) unique: Option<Box<Unique>>,
     #[serde(default, skip_serializing_if = "Chain::is_empty")]
@@ -120,6 +124,7 @@ impl Payload {
             group: None,
             deduplication_id: None,
             debounce_id: job.debounce_id,
+            retries: None,
             unique: job.unique,
             chain: Chain::default(),
             batch: None,

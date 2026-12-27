@@ -1,19 +1,22 @@
 //! Anthropic Messages API text provider (`/v1/messages`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
 
 use futures_util::StreamExt;
+use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use super::{map_http_error, map_laravel_cloud_http_error};
+use super::{TimeLimit, map_http_error, map_laravel_cloud_http_error, redact_api_key};
 use crate::ai::config::Anthropic;
 use crate::ai::error::{InsufficientCredits, Overloaded, ProviderError, RateLimited};
 use crate::ai::message::{
-    AttachmentSource, Citation, ContentPart, FinishReason, Message, ReasoningEffort, ReplayBlock, Role, Usage,
+    Attachment, AttachmentSource, Citation, ContentPart, FinishReason, Message, ReasoningEffort, ReplayBlock, Role,
+    Usage,
 };
 use crate::ai::provider::TextProvider;
 use crate::ai::step::{ResponseFormat, StepEvent, StepRequest, StepResponse, StepStream};
-use crate::ai::tool::{ProviderTool, ToolCall, ToolChoice, ToolDefinition};
+use crate::ai::tool::{ProviderTool, ToolCall, ToolChoice, ToolDefinition, ToolOutput};
 use crate::http::client;
 use crate::{Error, Result};
 
@@ -22,7 +25,6 @@ pub(crate) struct AnthropicProvider {
     config: Anthropic,
     use_bearer_auth: bool,
     anthropic_beta: Option<String>,
-    extra_headers: BTreeMap<String, String>,
     laravel_cloud_errors: bool,
 }
 
@@ -33,23 +35,16 @@ impl AnthropicProvider {
             config,
             use_bearer_auth: false,
             anthropic_beta: None,
-            extra_headers: BTreeMap::new(),
             laravel_cloud_errors: false,
         }
     }
 
-    pub(crate) fn for_laravel_cloud(
-        name: &str,
-        config: Anthropic,
-        anthropic_beta: Option<String>,
-        extra_headers: BTreeMap<String, String>,
-    ) -> Self {
+    pub(crate) fn for_laravel_cloud(name: &str, config: Anthropic, anthropic_beta: Option<String>) -> Self {
         Self {
             name: name.to_owned(),
             config,
             use_bearer_auth: true,
             anthropic_beta,
-            extra_headers,
             laravel_cloud_errors: true,
         }
     }
@@ -69,9 +64,9 @@ impl AnthropicProvider {
 
     fn map_error(&self, response: &client::Response) -> Error {
         if self.laravel_cloud_errors {
-            map_laravel_cloud_http_error(&self.name, response)
+            map_laravel_cloud_http_error(&self.name, self.config.api_key.as_deref(), response)
         } else {
-            map_http_error(&self.name, response)
+            map_http_error(&self.name, self.config.api_key.as_deref(), response)
         }
     }
 
@@ -85,9 +80,7 @@ impl AnthropicProvider {
         body.insert("max_tokens".into(), json!(request.max_tokens.unwrap_or(4096)));
         body.insert("stream".into(), json!(stream));
 
-        if let Some(instructions) = &request.instructions
-            && !instructions.is_empty()
-        {
+        if let Some(instructions) = super::system_instructions(request) {
             if request.cache_instructions {
                 body.insert(
                     "system".into(),
@@ -107,11 +100,10 @@ impl AnthropicProvider {
             Value::Array(encode_messages(&self.name, &request.messages)),
         );
 
+        let version = claude_version(&request.model);
         let mut output_config = Map::new();
-        let mut thinking_enabled = false;
 
-        if let Some((thinking, effort)) = encode_reasoning(&request.model, request.reasoning) {
-            thinking_enabled = true;
+        if let Some((thinking, effort)) = encode_reasoning(version, request.reasoning) {
             if request.max_tokens.is_none()
                 && let Some(budget) = thinking.get("budget_tokens").and_then(Value::as_u64)
             {
@@ -127,7 +119,12 @@ impl AnthropicProvider {
             }
         }
 
-        if supports_sampling_params(&request.model, thinking_enabled) {
+        if version < (4, 7)
+            && matches!(
+                request.reasoning,
+                ReasoningEffort::ProviderDefault | ReasoningEffort::None
+            )
+        {
             if let Some(temp) = request.temperature {
                 body.insert("temperature".into(), json!(temp));
             }
@@ -197,12 +194,12 @@ impl AnthropicProvider {
         if let Some(beta) = &self.anthropic_beta {
             req = req.header("anthropic-beta", beta);
         }
-        for (name, value) in &self.extra_headers {
+        for (name, value) in &self.config.headers {
             req = req.header(name, value);
         }
         req = req.json(body);
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
         Ok(req)
     }
@@ -224,7 +221,7 @@ impl TextProvider for AnthropicProvider {
         let out = futures_util::stream::unfold(
             (
                 sse,
-                AnthropicStreamState::new(self.name.clone(), request.model.clone()),
+                AnthropicStreamState::new(self.name.clone(), self.config.api_key.clone(), request.model.clone()),
                 Vec::<Result<StepEvent>>::new(),
                 false,
             ),
@@ -234,7 +231,7 @@ impl TextProvider for AnthropicProvider {
                         let next = pending_events.remove(0);
                         return Some((next, (sse, state, pending_events, done)));
                     }
-                    if done {
+                    if done || state.finished {
                         return None;
                     }
                     match sse.next().await {
@@ -266,16 +263,7 @@ impl TextProvider for AnthropicProvider {
                         Some(Err(error)) => {
                             return Some((Err(error.into()), (sse, state, pending_events, true)));
                         }
-                        None => {
-                            if !state.finished {
-                                state.emit_finish(&mut pending_events);
-                                if !pending_events.is_empty() {
-                                    let next = pending_events.remove(0);
-                                    return Some((next, (sse, state, pending_events, true)));
-                                }
-                            }
-                            return None;
-                        }
+                        None => return None,
                     }
                 }
             },
@@ -298,6 +286,7 @@ impl TextProvider for AnthropicProvider {
 
 struct AnthropicStreamState {
     provider: String,
+    api_key: Option<String>,
     model: String,
     response_id: Option<String>,
     text: String,
@@ -306,34 +295,58 @@ struct AnthropicStreamState {
     citations: Vec<Citation>,
     seen_citation_urls: HashSet<String>,
     replay_blocks: Vec<ReplayBlock>,
-    raw_usage: Map<String, Value>,
+    raw_usage: Value,
     finish_reason: FinishReason,
     raw_finish_reason: Option<String>,
-    blocks: BTreeMap<usize, BlockTracker>,
+    blocks: BTreeMap<usize, StreamedBlock>,
     finished: bool,
 }
 
-enum BlockTracker {
-    Text {
-        id: String,
-    },
-    Thinking {
-        id: String,
-        text: String,
-        signature: String,
-    },
-    ToolUse {
-        id: String,
-        name: String,
-        json_buf: String,
-    },
-    Other,
+struct StreamedBlock {
+    content: Value,
+    input_json: String,
+}
+
+impl StreamedBlock {
+    fn new(content: Value) -> Self {
+        Self {
+            content,
+            input_json: String::new(),
+        }
+    }
+
+    fn append(&mut self, field: &str, piece: &str) {
+        if let Value::String(existing) = &mut self.content[field] {
+            existing.push_str(piece);
+        } else {
+            self.content[field] = json!(piece);
+        }
+    }
+
+    fn append_citation(&mut self, citation: &Value) {
+        if let Value::Array(existing) = &mut self.content["citations"] {
+            existing.push(citation.clone());
+        } else {
+            self.content["citations"] = json!([citation]);
+        }
+    }
+
+    fn finish(mut self) -> Value {
+        if !self.input_json.trim().is_empty() {
+            self.content["input"] =
+                serde_json::from_str(&self.input_json).unwrap_or_else(|_| Value::String(self.input_json));
+        } else if block_type(&self.content).ends_with("tool_use") && self.content["input"].is_null() {
+            self.content["input"] = json!({});
+        }
+        self.content
+    }
 }
 
 impl AnthropicStreamState {
-    fn new(provider: String, model: String) -> Self {
+    fn new(provider: String, api_key: Option<String>, model: String) -> Self {
         Self {
             provider,
+            api_key,
             model,
             response_id: None,
             text: String::new(),
@@ -342,7 +355,7 @@ impl AnthropicStreamState {
             citations: Vec::new(),
             seen_citation_urls: HashSet::new(),
             replay_blocks: Vec::new(),
-            raw_usage: Map::new(),
+            raw_usage: Value::Null,
             finish_reason: FinishReason::Stop,
             raw_finish_reason: None,
             blocks: BTreeMap::new(),
@@ -363,7 +376,7 @@ impl AnthropicStreamState {
                     }
                     if let Some(usage) = message.get("usage") {
                         merge_anthropic_usage(&mut self.raw_usage, usage);
-                        if !self.raw_usage.is_empty() {
+                        if !self.raw_usage.is_null() {
                             out.push(Ok(StepEvent::Usage(parse_anthropic_usage(&self.raw_usage))));
                         }
                     }
@@ -372,86 +385,71 @@ impl AnthropicStreamState {
             "content_block_start" => {
                 let index = payload.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let block = payload.get("content_block").unwrap_or(&Value::Null);
-                let block_type = block.get("type").and_then(Value::as_str).unwrap_or_default();
-                match block_type {
-                    "text" => {
-                        let id = format!("text_{index}");
-                        out.push(Ok(StepEvent::TextStart { id: id.clone() }));
-                        self.blocks.insert(index, BlockTracker::Text { id });
+                match block_type(block) {
+                    "text" => out.push(Ok(StepEvent::TextStart {
+                        id: format!("text_{index}"),
+                    })),
+                    "thinking" => out.push(Ok(StepEvent::ReasoningStart {
+                        id: format!("thinking_{index}"),
+                    })),
+                    "tool_use" => out.push(Ok(StepEvent::ToolInputStart {
+                        id: string_field(block, "id"),
+                        tool_name: string_field(block, "name"),
+                    })),
+                    "fallback" => {
+                        hand_off_to_fallback(&mut self.replay_blocks, &mut self.tool_calls);
+                        if let Some(model) = block.pointer("/to/model").and_then(Value::as_str) {
+                            self.model = model.to_owned();
+                        }
                     }
-                    "thinking" => {
-                        let id = format!("thinking_{index}");
-                        out.push(Ok(StepEvent::ReasoningStart { id: id.clone() }));
-                        self.blocks.insert(
-                            index,
-                            BlockTracker::Thinking {
-                                id,
-                                text: String::new(),
-                                signature: String::new(),
-                            },
-                        );
-                    }
-                    "tool_use" => {
-                        let id = block.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
-                        let name = block.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
-                        out.push(Ok(StepEvent::ToolInputStart {
-                            id: id.clone(),
-                            tool_name: name.clone(),
-                        }));
-                        self.blocks.insert(
-                            index,
-                            BlockTracker::ToolUse {
-                                id,
-                                name,
-                                json_buf: String::new(),
-                            },
-                        );
-                    }
-                    "redacted_thinking" => {
-                        self.replay_blocks.push(ReplayBlock::new(block.clone()));
-                        self.blocks.insert(index, BlockTracker::Other);
-                    }
-                    _ => {
-                        self.blocks.insert(index, BlockTracker::Other);
-                    }
+                    _ => {}
+                }
+                if block.is_object() {
+                    self.blocks.insert(index, StreamedBlock::new(block.clone()));
                 }
             }
             "content_block_delta" => {
                 let index = payload.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let delta = payload.get("delta").unwrap_or(&Value::Null);
-                let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or_default();
-                match (self.blocks.get_mut(&index), delta_type) {
-                    (Some(BlockTracker::Text { id }), "text_delta") => {
-                        let piece = delta.get("text").and_then(Value::as_str).unwrap_or_default();
-                        self.text.push_str(piece);
+                let Some(block) = self.blocks.get_mut(&index) else {
+                    return Ok(());
+                };
+                match block_type(delta) {
+                    "text_delta" => {
+                        let piece = string_field(delta, "text");
+                        block.append("text", &piece);
+                        self.text.push_str(&piece);
                         out.push(Ok(StepEvent::TextDelta {
-                            id: id.clone(),
-                            delta: piece.to_owned(),
+                            id: format!("text_{index}"),
+                            delta: piece,
                         }));
                     }
-                    (Some(BlockTracker::Thinking { id, text, .. }), "thinking_delta") => {
-                        let piece = delta.get("thinking").and_then(Value::as_str).unwrap_or_default();
-                        text.push_str(piece);
-                        self.reasoning.push_str(piece);
+                    "thinking_delta" => {
+                        let piece = string_field(delta, "thinking");
+                        block.append("thinking", &piece);
+                        self.reasoning.push_str(&piece);
                         out.push(Ok(StepEvent::ReasoningDelta {
-                            id: id.clone(),
-                            delta: piece.to_owned(),
+                            id: format!("thinking_{index}"),
+                            delta: piece,
                         }));
                     }
-                    (Some(BlockTracker::Thinking { signature, .. }), "signature_delta") => {
-                        let sig = delta.get("signature").and_then(Value::as_str).unwrap_or_default();
-                        signature.push_str(sig);
+                    "signature_delta" => block.append("signature", &string_field(delta, "signature")),
+                    "input_json_delta" => {
+                        let piece = string_field(delta, "partial_json");
+                        block.input_json.push_str(&piece);
+                        if block_type(&block.content) == "tool_use" {
+                            out.push(Ok(StepEvent::ToolInputDelta {
+                                id: string_field(&block.content, "id"),
+                                delta: piece,
+                            }));
+                        }
                     }
-                    (Some(BlockTracker::ToolUse { id, json_buf, .. }), "input_json_delta") => {
-                        let piece = delta.get("partial_json").and_then(Value::as_str).unwrap_or_default();
-                        json_buf.push_str(piece);
-                        out.push(Ok(StepEvent::ToolInputDelta {
-                            id: id.clone(),
-                            delta: piece.to_owned(),
-                        }));
-                    }
-                    (_, "citations_delta") => {
-                        if let Some(citation) = parse_citation(delta.get("citation"))
+                    "citations_delta" => {
+                        let Some(raw) = delta.get("citation") else {
+                            return Ok(());
+                        };
+                        block.append_citation(raw);
+                        if let Some(citation) = parse_citation(Some(raw))
                             && !citation.url.is_empty()
                             && self.seen_citation_urls.insert(citation.url.clone())
                         {
@@ -465,34 +463,19 @@ impl AnthropicStreamState {
             "content_block_stop" => {
                 let index = payload.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(block) = self.blocks.remove(&index) {
-                    match block {
-                        BlockTracker::Text { id } => out.push(Ok(StepEvent::TextEnd { id })),
-                        BlockTracker::Thinking { id, text, signature } => {
-                            if !signature.is_empty() {
-                                self.replay_blocks.push(ReplayBlock::new(json!({
-                                    "type": "thinking",
-                                    "thinking": text,
-                                    "signature": signature,
-                                })));
-                            }
-                            out.push(Ok(StepEvent::ReasoningEnd { id }));
-                        }
-                        BlockTracker::ToolUse { id, name, json_buf } => {
-                            let arguments: Value = if json_buf.trim().is_empty() {
-                                json!({})
-                            } else {
-                                serde_json::from_str(&json_buf).unwrap_or_else(|_| Value::String(json_buf))
-                            };
-                            let call = ToolCall {
-                                id,
-                                name,
-                                arguments,
-                                result_id: None,
-                            };
-                            self.tool_calls.push(call.clone());
-                            out.push(Ok(StepEvent::ToolCall(call)));
-                        }
-                        BlockTracker::Other => {}
+                    let block = block.finish();
+                    match block_type(&block) {
+                        "text" => out.push(Ok(StepEvent::TextEnd {
+                            id: format!("text_{index}"),
+                        })),
+                        "thinking" => out.push(Ok(StepEvent::ReasoningEnd {
+                            id: format!("thinking_{index}"),
+                        })),
+                        "tool_use" => self.tool_calls.push(parse_tool_call(&block)),
+                        _ => {}
+                    }
+                    if can_send_back(&block) {
+                        self.replay_blocks.push(ReplayBlock::new(block));
                     }
                 }
             }
@@ -503,7 +486,7 @@ impl AnthropicStreamState {
                 }
                 if let Some(usage) = payload.get("usage") {
                     merge_anthropic_usage(&mut self.raw_usage, usage);
-                    if !self.raw_usage.is_empty() {
+                    if !self.raw_usage.is_null() {
                         out.push(Ok(StepEvent::Usage(parse_anthropic_usage(&self.raw_usage))));
                     }
                 }
@@ -520,7 +503,8 @@ impl AnthropicStreamState {
                     .pointer("/error/type")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                return Err(map_anthropic_stream_error(&self.provider, error_type, message));
+                let message = redact_api_key(message, self.api_key.as_deref());
+                return Err(map_anthropic_stream_error(&self.provider, error_type, &message));
             }
             _ => {}
         }
@@ -528,10 +512,14 @@ impl AnthropicStreamState {
     }
 
     fn emit_finish(&mut self, out: &mut Vec<Result<StepEvent>>) {
-        if self.finished {
-            return;
-        }
         self.finished = true;
+        // A later `fallback` block discards the calls before it, so they aren't final until now...
+        out.extend(
+            self.tool_calls
+                .iter()
+                .cloned()
+                .map(|call| Ok(StepEvent::ToolCall(call))),
+        );
         out.push(Ok(StepEvent::Finish(StepResponse {
             text: std::mem::take(&mut self.text),
             reasoning: std::mem::take(&mut self.reasoning),
@@ -539,6 +527,7 @@ impl AnthropicStreamState {
             finish_reason: self.finish_reason,
             raw_finish_reason: self.raw_finish_reason.take(),
             usage: parse_anthropic_usage(&self.raw_usage),
+            raw_usage: self.raw_usage.take(),
             provider: self.provider.clone(),
             model: self.model.clone(),
             response_id: self.response_id.take(),
@@ -559,7 +548,13 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
 
     if let Some(blocks) = payload.get("content").and_then(Value::as_array) {
         for block in blocks {
-            match block.get("type").and_then(Value::as_str).unwrap_or_default() {
+            if block_type(block) == "fallback" {
+                hand_off_to_fallback(&mut replay_blocks, &mut tool_calls);
+            }
+            if can_send_back(block) {
+                replay_blocks.push(ReplayBlock::new(block.clone()));
+            }
+            match block_type(block) {
                 "text" => {
                     if let Some(t) = block.get("text").and_then(Value::as_str) {
                         text.push_str(t);
@@ -579,34 +574,12 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
                     if let Some(t) = block.get("thinking").and_then(Value::as_str) {
                         reasoning.push_str(t);
                     }
-                    if block.get("signature").and_then(Value::as_str).is_some() {
-                        replay_blocks.push(ReplayBlock::new(block.clone()));
-                    }
                 }
-                "redacted_thinking" => {
-                    replay_blocks.push(ReplayBlock::new(block.clone()));
-                }
-                "tool_use" => {
-                    let id = block.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
-                    let name = block.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
-                    let arguments = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                    tool_calls.push(ToolCall {
-                        id,
-                        name,
-                        arguments,
-                        result_id: None,
-                    });
-                }
+                "tool_use" => tool_calls.push(parse_tool_call(block)),
                 _ => {}
             }
         }
     }
-
-    let usage = payload
-        .get("usage")
-        .and_then(Value::as_object)
-        .map(parse_anthropic_usage)
-        .unwrap_or_default();
 
     let raw_finish_reason = payload.get("stop_reason").and_then(Value::as_str).map(str::to_owned);
     let finish_reason = raw_finish_reason
@@ -620,7 +593,8 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
         tool_calls,
         finish_reason,
         raw_finish_reason,
-        usage,
+        usage: parse_anthropic_usage(&payload["usage"]),
+        raw_usage: payload["usage"].clone(),
         provider: provider.to_owned(),
         model: payload
             .get("model")
@@ -634,9 +608,132 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
     }
 }
 
+/// Discard the declining model's thinking and tool calls before a `fallback` block.
+///
+/// Anthropic wants the `fallback` block sent back between the text of both models, without
+/// the declining model's thinking or tool calls.
+fn hand_off_to_fallback(replay_blocks: &mut Vec<ReplayBlock>, tool_calls: &mut Vec<ToolCall>) {
+    tool_calls.clear();
+    replay_blocks.retain(|replay| matches!(block_type(&replay.data), "text" | "fallback"));
+}
+
+fn block_type(block: &Value) -> &str {
+    block.get("type").and_then(Value::as_str).unwrap_or_default()
+}
+
+fn string_field(value: &Value, field: &str) -> String {
+    value.get(field).and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+fn parse_tool_call(block: &Value) -> ToolCall {
+    ToolCall {
+        id: string_field(block, "id"),
+        name: string_field(block, "name"),
+        arguments: block.get("input").cloned().unwrap_or_else(|| json!({})),
+        result_id: None,
+    }
+}
+
+/// Anthropic rejects empty text and unsigned thinking when a turn is sent back.
+fn can_send_back(block: &Value) -> bool {
+    match block_type(block) {
+        "text" => !string_field(block, "text").is_empty(),
+        "thinking" => !string_field(block, "signature").is_empty(),
+        _ => true,
+    }
+}
+
+fn replayed_blocks<'a>(provider: &str, message: &'a Message) -> impl Iterator<Item = &'a Value> {
+    let same_provider = message.replay_provider.as_deref().is_none_or(|p| p == provider);
+    message
+        .replay_blocks
+        .iter()
+        .filter(move |_| same_provider)
+        .map(|replay| &replay.data)
+}
+
+/// The calls Anthropic runs itself, such as web searches, and the results found in the history.
+struct ServerTools<'a> {
+    calls: HashSet<&'a str>,
+    results: HashSet<&'a str>,
+}
+
+impl<'a> ServerTools<'a> {
+    fn in_history(provider: &str, messages: &'a [Message]) -> Self {
+        let mut calls = HashSet::new();
+        let mut results = HashSet::new();
+        for block in messages.iter().flat_map(|message| replayed_blocks(provider, message)) {
+            calls.extend(server_tool_call_id(block));
+            results.extend(server_tool_result_id(block));
+        }
+        Self { calls, results }
+    }
+
+    /// Anthropic rejects a result without its call, and a call without its result once the turn is over.
+    fn accepts(&self, block: &Value, turn_is_open: bool) -> bool {
+        if let Some(id) = server_tool_result_id(block) {
+            return self.calls.contains(id);
+        }
+        server_tool_call_id(block).is_none_or(|id| turn_is_open || self.results.contains(id))
+    }
+}
+
+fn server_tool_call_id(block: &Value) -> Option<&str> {
+    block_type(block)
+        .ends_with("_tool_use")
+        .then(|| block.get("id").and_then(Value::as_str))
+        .flatten()
+}
+
+fn server_tool_result_id(block: &Value) -> Option<&str> {
+    block.get("tool_use_id").and_then(Value::as_str)
+}
+
+fn encode_assistant_content(message: &Message, replayed: &[&Value]) -> Vec<Value> {
+    let replayed_text: String = replayed
+        .iter()
+        .filter(|block| block_type(block) == "text")
+        .map(|block| string_field(block, "text"))
+        .collect();
+    let text = message.text();
+    let mut changed_text = (text != replayed_text && !text.is_empty()).then(|| json!({ "type": "text", "text": text }));
+    let mut replayed_calls = HashSet::new();
+    let mut blocks = Vec::new();
+
+    // The message's own text and tool calls win, since they may have been edited, repaired, or pruned...
+    for &block in replayed {
+        match block_type(block) {
+            "text" if text != replayed_text => blocks.extend(changed_text.take()),
+            "tool_use" => {
+                if let Some(call) = message.tool_calls().find(|call| block["id"] == call.id) {
+                    let mut block = block.clone();
+                    block["name"] = json!(call.name);
+                    block["input"] = call.arguments.clone();
+                    blocks.push(block);
+                    replayed_calls.insert(&call.id);
+                }
+            }
+            _ => blocks.push(block.clone()),
+        }
+    }
+    blocks.extend(changed_text);
+
+    for call in message.tool_calls().filter(|call| !replayed_calls.contains(&call.id)) {
+        blocks.push(json!({
+            "type": "tool_use",
+            "id": call.id,
+            "name": call.name,
+            "input": call.arguments,
+        }));
+    }
+    blocks
+}
+
 fn encode_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
+    let server_tools = ServerTools::in_history(provider, messages);
+    let last_user_message = messages.iter().rposition(|message| message.role == Role::User);
     let mut encoded = Vec::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         match message.role {
             Role::System => {}
             Role::User => {
@@ -647,24 +744,7 @@ fn encode_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
                             blocks.push(json!({ "type": "text", "text": text }));
                         }
                         ContentPart::Attachment(attachment) => {
-                            let block_type = if attachment.is_image() { "image" } else { "document" };
-                            let source = match &attachment.source {
-                                AttachmentSource::Base64 { data } => json!({
-                                    "type": "base64",
-                                    "media_type": attachment.media_type,
-                                    "data": data,
-                                }),
-                                AttachmentSource::Url { url } => json!({
-                                    "type": "url",
-                                    "url": url,
-                                }),
-                                AttachmentSource::Path { .. }
-                                | AttachmentSource::Storage { .. }
-                                | AttachmentSource::Upload { .. } => {
-                                    unreachable!("attachments are resolved before provider dispatch")
-                                }
-                            };
-                            blocks.push(json!({ "type": block_type, "source": source }));
+                            blocks.push(encode_attachment_block(attachment));
                         }
                         _ => {}
                     }
@@ -674,28 +754,11 @@ fn encode_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
                 }
             }
             Role::Assistant => {
-                let mut blocks = Vec::new();
-                if message.replay_provider.as_deref().is_none_or(|p| p == provider) {
-                    for replay in &message.replay_blocks {
-                        blocks.push(replay.data.clone());
-                    }
-                }
-                for part in &message.content {
-                    match part {
-                        ContentPart::Text { text } if !text.is_empty() => {
-                            blocks.push(json!({ "type": "text", "text": text }));
-                        }
-                        ContentPart::ToolCall(call) => {
-                            blocks.push(json!({
-                                "type": "tool_use",
-                                "id": call.id,
-                                "name": call.name,
-                                "input": call.arguments,
-                            }));
-                        }
-                        _ => {}
-                    }
-                }
+                let turn_is_open = last_user_message.is_none_or(|last| index > last);
+                let replayed: Vec<&Value> = replayed_blocks(provider, message)
+                    .filter(|block| server_tools.accepts(block, turn_is_open))
+                    .collect();
+                let blocks = encode_assistant_content(message, &replayed);
                 if !blocks.is_empty() {
                     encoded.push(json!({ "role": "assistant", "content": blocks }));
                 }
@@ -707,7 +770,7 @@ fn encode_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
                         let mut block = Map::new();
                         block.insert("type".into(), json!("tool_result"));
                         block.insert("tool_use_id".into(), json!(result.id));
-                        block.insert("content".into(), json!(result.output.as_text()));
+                        block.insert("content".into(), encode_tool_output(&result.output));
                         if result.failed || result.denied {
                             block.insert("is_error".into(), json!(true));
                         }
@@ -721,6 +784,47 @@ fn encode_messages(provider: &str, messages: &[Message]) -> Vec<Value> {
         }
     }
     encoded
+}
+
+fn encode_attachment_block(attachment: &Attachment) -> Value {
+    let block_type = if attachment.is_image() { "image" } else { "document" };
+    let source = match &attachment.source {
+        AttachmentSource::Base64 { data } => json!({
+            "type": "base64",
+            "media_type": attachment.media_type,
+            "data": data,
+        }),
+        AttachmentSource::Url { url } => json!({
+            "type": "url",
+            "url": url,
+        }),
+        AttachmentSource::Path { .. } | AttachmentSource::Storage { .. } | AttachmentSource::Upload { .. } => {
+            unreachable!("attachments are resolved before provider dispatch")
+        }
+    };
+    json!({ "type": block_type, "source": source })
+}
+
+fn encode_tool_output(output: &ToolOutput) -> Value {
+    if !output.has_attachments() {
+        return json!(output.as_text());
+    }
+    let ToolOutput::Content(parts) = output else {
+        unreachable!("only ToolOutput::Content has attachments");
+    };
+    let mut blocks = Vec::new();
+    for part in parts {
+        match part {
+            ContentPart::Text { text } if !text.is_empty() => {
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
+            ContentPart::Attachment(attachment) => {
+                blocks.push(encode_attachment_block(attachment));
+            }
+            _ => {}
+        }
+    }
+    Value::Array(blocks)
 }
 
 fn encode_tools(tools: &[ToolDefinition]) -> Vec<Value> {
@@ -789,20 +893,6 @@ fn encode_tool_choice(choice: &ToolChoice) -> Value {
         ToolChoice::Required => json!({ "type": "any" }),
         ToolChoice::Tool(name) => json!({ "type": "tool", "name": name }),
     }
-}
-
-fn supports_sampling_params(model: &str, thinking_enabled: bool) -> bool {
-    if thinking_enabled {
-        return false;
-    }
-    let lower = model.trim().to_ascii_lowercase();
-    let lower = lower.strip_prefix("anthropic/").unwrap_or(&lower);
-    !(lower.starts_with("claude-5")
-        || lower.starts_with("claude-opus-5")
-        || lower.starts_with("claude-sonnet-5")
-        || lower.starts_with("claude-haiku-5")
-        || lower.starts_with("claude-fable-5")
-        || lower.starts_with("claude-mythos-5"))
 }
 
 fn history_has_tool_blocks(messages: &[Message]) -> bool {
@@ -887,18 +977,24 @@ fn normalize_anthropic_schema(schema: &Value) -> Value {
     Value::Object(out)
 }
 
-fn uses_adaptive_thinking(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    // Claude 3.x and 4.0–4.5 use explicit `budget_tokens`; Claude 4.6+ and 5.x use adaptive thinking.
-    !(lower.contains("-3-")
-        || lower.contains("-3.")
-        || lower.contains("-4-0")
-        || lower.contains("-4-1")
-        || lower.contains("-4-5")
-        || lower.ends_with("-4"))
+fn claude_version(model: &str) -> (u8, u8) {
+    // Limit each part to two digits so a release date can't become the minor version...
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i-u)\bclaude-(?:[a-z]+-)?(\d{1,2})(?:[-.](\d{1,2}))?\b").expect("valid Claude version pattern")
+    });
+
+    let Some(parts) = VERSION.captures(model) else {
+        return (u8::MAX, 0);
+    };
+
+    let major = parts[1].parse().expect("one or two digits");
+    let minor = parts
+        .get(2)
+        .map_or(0, |part| part.as_str().parse().expect("one or two digits"));
+    (major, minor)
 }
 
-fn encode_reasoning(model: &str, effort: ReasoningEffort) -> Option<(Value, Option<&'static str>)> {
+fn encode_reasoning(version: (u8, u8), effort: ReasoningEffort) -> Option<(Value, Option<&'static str>)> {
     if matches!(effort, ReasoningEffort::ProviderDefault) {
         return None;
     }
@@ -906,7 +1002,7 @@ fn encode_reasoning(model: &str, effort: ReasoningEffort) -> Option<(Value, Opti
         return Some((json!({ "type": "disabled" }), None));
     }
 
-    if uses_adaptive_thinking(model) {
+    if version >= (4, 6) {
         let level = match effort {
             ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
@@ -928,7 +1024,7 @@ fn encode_reasoning(model: &str, effort: ReasoningEffort) -> Option<(Value, Opti
     Some((json!({ "type": "enabled", "budget_tokens": budget }), None))
 }
 
-fn merge_anthropic_usage(acc: &mut Map<String, Value>, raw: &Value) {
+fn merge_anthropic_usage(acc: &mut Value, raw: &Value) {
     let Some(obj) = raw.as_object() else {
         return;
     };
@@ -946,11 +1042,11 @@ fn merge_anthropic_usage(acc: &mut Map<String, Value>, raw: &Value) {
             }
             continue;
         }
-        acc.insert(key.clone(), value.clone());
+        acc[key] = value.clone();
     }
 }
 
-fn parse_anthropic_usage(raw: &Map<String, Value>) -> Usage {
+fn parse_anthropic_usage(raw: &Value) -> Usage {
     let input = raw.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
     let cache_read = raw.get("cache_read_input_tokens").and_then(Value::as_u64);
     let cache_write = raw.get("cache_creation_input_tokens").and_then(Value::as_u64);
@@ -1006,7 +1102,7 @@ fn map_anthropic_stop_reason(reason: &str) -> FinishReason {
     match reason {
         "end_turn" | "stop_sequence" => FinishReason::Stop,
         "tool_use" => FinishReason::ToolCalls,
-        "max_tokens" => FinishReason::Length,
+        "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
         "pause_turn" => FinishReason::Continue,
         "refusal" => FinishReason::ContentFilter,
         _ => FinishReason::Unknown,

@@ -2,8 +2,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::TryStreamExt as _;
+use futures_util::future::BoxFuture;
 use laravel::Application;
-use laravel::storage::{self, Disk, InvalidPath, MemoryBlobBackend, NotFound, TooLarge};
+use laravel::storage::{
+    self, BlobBackend, BlobEntry, DeleteFailed, Disk, InvalidPath, MemoryBlobBackend, Metadata, NotFound, TooLarge,
+};
 
 fn boot() -> Application {
     Application::configure().create()
@@ -40,6 +43,67 @@ async fn put_get_metadata_limits_json_and_delete() {
         assert!(disk.missing("notes/hello.txt").await.unwrap());
         // Deleting a missing file succeeds.
         disk.delete("notes/hello.txt").await.unwrap();
+    })
+    .await;
+}
+
+/// A backend that can't delete `locked.txt`.
+#[derive(Debug, Default)]
+struct Locked(MemoryBlobBackend);
+
+impl BlobBackend for Locked {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, laravel::Result<Option<BlobEntry>>> {
+        self.0.get(key)
+    }
+
+    fn head<'a>(&'a self, key: &'a str) -> BoxFuture<'a, laravel::Result<Option<Metadata>>> {
+        self.0.head(key)
+    }
+
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Bytes,
+        content_type: Option<String>,
+    ) -> BoxFuture<'a, laravel::Result<()>> {
+        self.0.put(key, bytes, content_type)
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, laravel::Result<()>> {
+        if key == "locked.txt" {
+            return Box::pin(async { Err(laravel::Error::msg("the file is locked")) });
+        }
+        self.0.delete(key)
+    }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
+        self.0.list(prefix)
+    }
+}
+
+#[tokio::test]
+async fn delete_many_deletes_what_it_can_and_names_the_rest() {
+    let app = boot();
+    app.scope(async || {
+        let disk = Disk::from_backend("locked", Arc::new(Locked::default()));
+        for path in ["a.txt", "locked.txt", "b.txt"] {
+            disk.put(path, "kept").await.unwrap();
+        }
+
+        let invalid = disk.delete_many(["a.txt", "../escape.txt"]).await.unwrap_err();
+        assert!(invalid.is::<InvalidPath>(), "expected InvalidPath, got {invalid}");
+        assert!(disk.exists("a.txt").await.unwrap());
+
+        let error = disk
+            .delete_many(["a.txt", "locked.txt", "absent.txt", "b.txt"])
+            .await
+            .unwrap_err();
+        let failures = error.downcast_ref::<DeleteFailed>().unwrap().failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, "locked.txt");
+
+        let left: Vec<String> = disk.all_files("").try_collect().await.unwrap();
+        assert_eq!(left, ["locked.txt"]);
     })
     .await;
 }

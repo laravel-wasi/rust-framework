@@ -101,7 +101,10 @@ impl QueryOp {
                 .query_all(sql, params, precision, true, in_tx)
                 .await
                 .map(|rows| QueryOutput::Rows(rows.into_iter().map(Row).collect())),
-            Self::ColumnNames => conn.column_names(sql).await.map(QueryOutput::ColumnNames),
+            Self::ColumnNames => conn
+                .column_names(sql, params, precision, in_tx)
+                .await
+                .map(QueryOutput::ColumnNames),
             Self::SelectOne => conn
                 .query_one(sql, params, precision, true, in_tx)
                 .await
@@ -920,26 +923,27 @@ impl<'c> Query<'c> {
                     if let Some(clean) = clean {
                         clean.store(false, std::sync::atomic::Ordering::Release);
                     }
-                    match rows.try_next().await {
-                        Ok(row) => {
-                            if !observed {
-                                if let Some(state) = state.as_deref_mut() {
-                                    // Dropping the stream can hide a later error or interrupt a write...
-                                    *state = State::NeedsVerification;
-                                }
-                                info.elapsed = started.elapsed().into();
-                                entry.record_query(&info);
-                                observed = true;
-                            }
-                            if let Some(clean) = clean {
-                                clean.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                            match row {
-                                Some(row) => yield Row(row),
-                                None => break None,
-                            }
-                        }
+                    let row = match rows.try_next().await {
+                        Ok(row) => row,
                         Err(error) => break Some(error),
+                    };
+
+                    if !observed {
+                        if let Some(state) = state.as_deref_mut() {
+                            // Dropping the stream can hide a later error or interrupt a write...
+                            *state = State::NeedsVerification;
+                        }
+                        info.elapsed = started.elapsed().into();
+                        entry.record_query(&info);
+                        observed = true;
+                    }
+                    if let Some(clean) = clean {
+                        clean.store(true, std::sync::atomic::Ordering::Release);
+                    }
+
+                    match row {
+                        Some(row) => yield Row(row),
+                        None => break None,
                     }
                 },
             };
@@ -1329,23 +1333,19 @@ fn statement_target(query: &str) -> Option<(String, Option<String>)> {
     while matches!(token, SqlToken::LParen) {
         token = scanner.next();
     }
-    let SqlToken::Word(word) = token else {
-        return None;
-    };
-    if !is_ascii_alpha(word) {
-        return None;
+
+    let mut operation = token.operation()?;
+    if operation == "WITH"
+        && let Some(main) = operation_after_ctes(&mut scanner)
+    {
+        operation = main;
     }
 
-    let op = word.to_ascii_uppercase();
-    if op == "WITH" {
-        return Some(parse_cte(&mut scanner).unwrap_or((op, None)));
-    }
-
-    let collection = parse_table_for_op(&op, &mut scanner);
-    Some((op, collection))
+    let table = parse_table_for_op(&operation, &mut scanner);
+    Some((operation, table))
 }
 
-fn parse_cte(scanner: &mut SqlScanner<'_>) -> Option<(String, Option<String>)> {
+fn operation_after_ctes(scanner: &mut SqlScanner<'_>) -> Option<String> {
     let mut token = scanner.next();
     if token.is_keyword("RECURSIVE") {
         token = scanner.next();
@@ -1375,22 +1375,11 @@ fn parse_cte(scanner: &mut SqlScanner<'_>) -> Option<(String, Option<String>)> {
             return None;
         }
         token = scanner.next();
-        if matches!(token, SqlToken::Comma) {
-            token = scanner.next();
-            continue;
+        if !matches!(token, SqlToken::Comma) {
+            return token.operation();
         }
-        break;
+        token = scanner.next();
     }
-    let SqlToken::Word(word) = token else {
-        return None;
-    };
-    if !is_ascii_alpha(word) {
-        return None;
-    }
-
-    let op = word.to_ascii_uppercase();
-    let collection = parse_table_for_op(&op, scanner);
-    Some((op, collection))
 }
 
 fn parse_table_for_op(op: &str, scanner: &mut SqlScanner<'_>) -> Option<String> {
@@ -1456,6 +1445,13 @@ enum SqlToken<'a> {
 }
 
 impl SqlToken<'_> {
+    fn operation(&self) -> Option<String> {
+        match self {
+            Self::Word(word) if word.bytes().all(|byte| byte.is_ascii_alphabetic()) => Some(word.to_ascii_uppercase()),
+            _ => None,
+        }
+    }
+
     fn is_keyword(&self, kw: &str) -> bool {
         matches!(self, Self::Word(word) if word.eq_ignore_ascii_case(kw))
     }
@@ -1684,10 +1680,6 @@ impl<'a> SqlScanner<'a> {
         }
         None
     }
-}
-
-fn is_ascii_alpha(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 fn is_word_start(c: u8) -> bool {

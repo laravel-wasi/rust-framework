@@ -660,6 +660,11 @@ async fn meilisearch_quotes_text_and_returns_the_raw_response() {
             http.sent()[2].json::<Value>()?["filter"],
             json!("rank IS NULL AND published IS NOT NULL")
         );
+
+        for condition in [col("rank").is_in([Some(1), None]), col("rank").lt(None::<i64>)] {
+            let error = Article::search("rust").filter(condition).raw().await.unwrap_err();
+            assert!(error.to_string().contains("null"), "{error}");
+        }
         Ok::<_, laravel::Error>(())
     })
     .await
@@ -840,6 +845,13 @@ async fn typesense_creates_the_collection_on_the_first_write_and_reads_text_keys
             "Typesense can't compare the text of `author` with `lt`, `le`, `gt`, or `ge`; filter `author` with \
              `eq` or `is_in`, or search with another engine"
         );
+        for condition in [col("author").is_not_null(), col("author").is_not_in([Some("Ada"), None])] {
+            let error = Note::search("release").filter(condition).raw().await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Typesense can't filter `author` by null; filter by an indexed boolean field instead"
+            );
+        }
         let error = Article::search("rust").order_by(Article::id.desc()).get().await.unwrap_err();
         assert_eq!(
             error.to_string(),

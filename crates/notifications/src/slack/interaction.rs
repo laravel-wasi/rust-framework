@@ -230,10 +230,8 @@ pub async fn interactions(headers: HeaderMap, body: Bytes) -> Result<StatusCode>
     }
     let form: Form = serde_urlencoded::from_bytes(&body).map_err(|_| malformed())?;
     let payload: Payload = serde_json::from_str(&form.payload).map_err(|_| malformed())?;
-    let dispatch = payload
-        .into_action()?
-        .and_then(|(registration, value, interaction)| (registration.dispatch)(&value, interaction));
-    if let Some(dispatch) = dispatch {
+
+    if let Some(dispatch) = payload.into_dispatch()? {
         dispatch.await?;
     }
 
@@ -311,13 +309,14 @@ struct Picked {
     value: String,
 }
 
+type Dispatch = BoxFuture<'static, Result<()>>;
+
 impl Payload {
-    /// The registered action behind the element that was used, with its encoded value, or an
-    /// error when the payload doesn't say which message holds the element.
-    fn into_action(self) -> Result<Option<(&'static __Registration, String, Interaction)>> {
+    fn into_dispatch(self) -> Result<Option<Dispatch>> {
         if self.kind != "block_actions" {
             return Ok(None);
         }
+
         let Some(used) = self.actions.into_iter().next() else {
             return Ok(None);
         };
@@ -331,14 +330,16 @@ impl Payload {
             );
             return Ok(None);
         };
+
         let value = match used.kind.as_str() {
-            "users_select" | "conversations_select" => Some(rest.to_owned()),
-            "static_select" | "overflow" => used.selected_option.map(|option| option.value),
-            _ => used.value,
+            "users_select" | "conversations_select" => Some(rest),
+            "static_select" | "overflow" => used.selected_option.as_ref().map(|option| option.value.as_str()),
+            _ => used.value.as_deref(),
         };
         let Some(value) = value else {
             return Ok(None);
         };
+
         let container = self.container.ok_or_else(malformed)?;
         let interaction = Interaction {
             team_id: self.team.map(|team| team.id).or(self.user.team_id),
@@ -350,7 +351,7 @@ impl Payload {
             selected_conversation: used.selected_conversation,
         };
 
-        Ok(Some((registration, value, interaction)))
+        Ok((registration.dispatch)(value, interaction))
     }
 }
 
@@ -426,7 +427,7 @@ impl<A: Action> Job for __Handle<A> {
 #[derive(Debug)]
 pub struct __Registration {
     name: &'static str,
-    dispatch: fn(&str, Interaction) -> Option<BoxFuture<'static, Result<()>>>,
+    dispatch: fn(&str, Interaction) -> Option<Dispatch>,
 }
 
 impl __Registration {
@@ -441,7 +442,7 @@ impl __Registration {
 
 inventory::collect!(__Registration);
 
-fn dispatch<A: Action>(value: &str, interaction: Interaction) -> Option<BoxFuture<'static, Result<()>>> {
+fn dispatch<A: Action>(value: &str, interaction: Interaction) -> Option<Dispatch> {
     let action: A = match serde_json::from_str(value) {
         Ok(action) => action,
         Err(error) => {

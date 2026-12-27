@@ -1885,6 +1885,41 @@ impl TestResponse {
         self
     }
 
+    /// The six-digit code for the pending two-factor setup in this response's session.
+    /// The code follows the application's clock, including [`Application::travel`].
+    ///
+    /// ```no_run
+    /// # use laravel::testing::prelude::*;
+    /// # async fn test<U: laravel::auth::Authenticatable>(app: Application, user: U) {
+    /// let setup = app.post("/settings/two-factor").acting_as(&user).password_confirmed().await;
+    ///
+    /// app.post("/settings/two-factor/confirm")
+    ///     .acting_as(&user)
+    ///     .with_cookies_from(&setup)
+    ///     .form([("code", setup.two_factor_code())])
+    ///     .await
+    ///     .assert_valid(&["code"]);
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session has no pending setup or the application can't decrypt it.
+    #[must_use]
+    #[track_caller]
+    pub fn two_factor_code(&self) -> String {
+        let session = self.session.as_ref().expect("two-factor setup requires a web session");
+        let encrypter = self
+            .application
+            .encrypter()
+            .expect("two-factor setup requires an application key");
+        let now = crate::clock::utc(self.application.clock().now()).timestamp();
+
+        crate::auth::pending_two_factor_code(session, encrypter, now)
+            .expect("could not decrypt the pending two-factor setup")
+            .expect("no pending two-factor setup: call two_factor_code on the response that started setup")
+    }
+
     fn logged_in_id(&self) -> Option<&Value> {
         self.session(crate::auth::USER_ID_KEY).filter(|id| !id.is_null())
     }

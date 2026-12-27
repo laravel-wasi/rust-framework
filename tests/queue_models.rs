@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use laravel::Application;
+use laravel::auth::events::RecoveryCodeUsed;
 use laravel::config::Env;
 use laravel::config::database::ConnectionConfig;
 use laravel::container::Inject;
@@ -159,6 +160,11 @@ async fn welcome(event: Event<Created<User>>, records: Inject<Records>) {
     records.push(format!("welcome {} <{}>", event.model.name, event.model.email));
 }
 
+#[listener(queued, name = "models.recovery")]
+async fn recovery(event: Event<RecoveryCodeUsed<User>>, records: Inject<Records>) {
+    records.push(format!("{} has {} codes left", event.user.name, event.remaining));
+}
+
 #[listener(queued, name = "models.reverify")]
 async fn reverify(event: Event<Updated<User>>, records: Inject<Records>) {
     let columns: Vec<&str> = event.changes.columns().collect();
@@ -226,6 +232,7 @@ async fn application(name: &str) -> (TempDir, Application) {
         })
         .with_events(|events, _| {
             events.listen(welcome);
+            events.listen(recovery);
             events.listen(reverify);
             events.listen(audit);
             events.listen(|event: Event<JobProcessed>, processed: Inject<Processed>| async move {
@@ -518,6 +525,21 @@ async fn the_failed_hook_reads_the_models_again_and_is_skipped_when_a_row_is_gon
         errors.iter().all(|error| error.contains("the rename broke")),
         "{errors:?}"
     );
+}
+
+#[tokio::test]
+async fn queued_auth_events_store_only_the_user_key_and_the_facts_of_the_login() {
+    let (_directory, app) = application("queue-auth-events").await;
+    let (user, _, _) = seed(&app).await;
+
+    app.scope(async || laravel::event::dispatch(RecoveryCodeUsed { user, remaining: 3 }).await)
+        .await
+        .unwrap();
+
+    assert_eq!(queued(&app).await, [json!({ "user": 1, "remaining": 3 })]);
+    statement(&app, "UPDATE users SET name = 'Taylor Otwell' WHERE id = 1").await;
+    work(&app).await.assert_successful();
+    assert_eq!(records(&app).await, ["Taylor Otwell has 3 codes left"]);
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 //! The parts of error handling that the core needs: panics as errors, and reporting.
 
+pub mod cloud;
 pub mod panic;
 pub mod report;
 

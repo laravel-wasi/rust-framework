@@ -58,9 +58,10 @@ impl<'a> IntoFuture for PendingMediaStore<'a> {
     fn into_future(self) -> Self::IntoFuture {
         let caller = self.caller;
         let bytes = self.bytes.to_vec();
-        let filename = self
-            .name
-            .unwrap_or_else(|| format!("{}.{}", crate::str::random(40), extension_for_mime(self.mime_type)));
+        let filename = self.name.unwrap_or_else(|| {
+            let mime = mime_essence(self.mime_type);
+            format!("{}.{}", crate::str::random(40), extension_for_mime(&mime))
+        });
         let directory = self.directory.trim_matches('/');
         let path = if directory.is_empty() {
             filename
@@ -82,25 +83,34 @@ impl<'a> IntoFuture for PendingMediaStore<'a> {
     }
 }
 
-/// Infer a file extension (without leading dot) from a media MIME type.
-pub(crate) fn extension_for_mime(mime_type: &str) -> &'static str {
-    let base = mime_type.split(';').next().unwrap_or(mime_type).trim();
-    match base {
+pub(crate) fn mime_essence(mime_type: &str) -> String {
+    mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn extension_for_mime(essence: &str) -> &'static str {
+    match essence {
         "image/jpeg" | "image/jpg" => "jpg",
         "image/png" => "png",
         "image/webp" => "webp",
         "image/gif" => "gif",
         "audio/wav" | "audio/x-wav" => "wav",
         "audio/opus" => "opus",
-        "audio/pcm" | "audio/L16" => "pcm",
+        "audio/pcm" | "audio/l16" => "pcm",
         "audio/ogg" => "ogg",
         "audio/flac" => "flac",
+        "audio/aac" => "aac",
         "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
+        "audio/webm" | "video/webm" => "webm",
+        "video/mp4" => "mp4",
         "audio/ulaw" => "ulaw",
         "audio/alaw" => "alaw",
         "audio/mpeg" | "audio/mp3" => "mp3",
-        _ if base.starts_with("audio/") => "mp3",
-        _ => "png",
+        _ => "bin",
     }
 }
 

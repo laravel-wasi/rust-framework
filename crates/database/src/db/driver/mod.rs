@@ -411,6 +411,28 @@ impl DriverConn {
         })
     }
 
+    /// Close a SQLite connection before returning, without awaiting. A connection to a server
+    /// can't close that way, so it's returned for the caller to close with [`Self::close`].
+    #[cfg_attr(
+        not(feature = "database-sqlite"),
+        expect(clippy::unnecessary_wraps, reason = "only a SQLite connection closes here")
+    )]
+    pub(crate) fn close_blocking(self) -> Option<Self> {
+        match self {
+            #[cfg(feature = "database-postgres")]
+            Self::Postgres(conn) => Some(Self::Postgres(conn)),
+            #[cfg(feature = "database-mysql")]
+            Self::MySql(conn) => Some(Self::MySql(conn)),
+            #[cfg(feature = "database-sqlite")]
+            Self::Sqlite(conn) => {
+                conn.close_blocking();
+                None
+            }
+            #[cfg(feature = "database-wasi")]
+            Self::Wasi(conn) => Some(Self::Wasi(conn)),
+        }
+    }
+
     pub(crate) fn execute_simple<'a>(&'a mut self, sql: &'a str) -> BoxFuture<'a, Result<DriverResult, DatabaseError>> {
         Box::pin(async move {
             match self {
@@ -588,10 +610,17 @@ impl DriverConn {
         }
     }
 
-    pub(crate) async fn column_names(&mut self, sql: &str) -> Result<Vec<String>, DatabaseError> {
+    pub(crate) async fn column_names(
+        &mut self,
+        sql: &str,
+        params: &[Value<'static>],
+        time_precision: u8,
+        in_transaction: bool,
+    ) -> Result<Vec<String>, DatabaseError> {
+        let _ = (params, time_precision, in_transaction);
         match self {
             #[cfg(feature = "database-postgres")]
-            Self::Postgres(conn) => conn.column_names(sql).await,
+            Self::Postgres(conn) => conn.column_names(sql, params, time_precision, in_transaction).await,
             #[cfg(feature = "database-mysql")]
             Self::MySql(conn) => conn.column_names(sql).await,
             #[cfg(feature = "database-sqlite")]

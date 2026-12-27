@@ -93,86 +93,39 @@ pub fn prune_messages(messages: &[Message], config: &Prune) -> Vec<Message> {
     let mut out = messages.to_vec();
     let total = out.len();
 
-    // Step 1: prune reasoning parts from assistant messages outside the retained tail...
-    if config.reasoning != Keep::All {
-        let keep_from = keep_start_index(total, config.reasoning);
-        for (index, message) in out.iter_mut().enumerate() {
-            if message.role == Role::Assistant && index < keep_from {
-                message
-                    .content
-                    .retain(|part| !matches!(part, ContentPart::Reasoning { .. }));
-                message.replay_blocks.clear();
-            }
+    let keep_reasoning_from = keep_start_index(total, config.reasoning);
+    for message in &mut out[..keep_reasoning_from] {
+        if message.role == Role::Assistant {
+            message
+                .content
+                .retain(|part| !matches!(part, ContentPart::Reasoning { .. }));
+            message.replay_blocks.clear();
         }
     }
 
-    // Step 2: prune tool calls, tool results, and approvals while keeping retained pairs intact...
-    if config.tool_calls != Keep::All {
-        let keep_from = keep_start_index(total, config.tool_calls);
+    let keep_tools_from = keep_start_index(total, config.tool_calls);
+    if keep_tools_from > 0 {
+        let kept_ids: HashSet<_> = messages[keep_tools_from..]
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(tool_call_id)
+            .collect();
+        let filter = config.only_tools.as_ref().map(|only| (only, tool_names(messages)));
 
-        // Map tool_call_id -> tool_name globally so approval responses can be matched by tool name...
-        let mut call_to_tool: HashMap<String, String> = HashMap::new();
-        for message in &out {
-            for part in &message.content {
-                match part {
-                    ContentPart::ToolCall(call) => {
-                        call_to_tool.insert(call.id.clone(), call.name.clone());
-                    }
-                    ContentPart::ToolResult(result) => {
-                        call_to_tool.insert(result.id.clone(), result.name.clone());
-                    }
-                    ContentPart::ToolApprovalRequest {
-                        tool_call_id,
-                        tool_name,
-                        ..
-                    } => {
-                        call_to_tool.insert(tool_call_id.clone(), tool_name.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Any tool call referenced inside the kept tail must keep its matching call/result/approval...
-        let mut kept_ids: HashSet<String> = HashSet::new();
-        for message in out.iter().skip(keep_from) {
-            for part in &message.content {
-                match part {
-                    ContentPart::ToolCall(call) => {
-                        kept_ids.insert(call.id.clone());
-                    }
-                    ContentPart::ToolResult(result) => {
-                        kept_ids.insert(result.id.clone());
-                    }
-                    ContentPart::ToolApprovalRequest { tool_call_id, .. }
-                    | ContentPart::ToolApprovalResponse { tool_call_id, .. } => {
-                        kept_ids.insert(tool_call_id.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        for (index, message) in out.iter_mut().enumerate() {
-            if index >= keep_from || !matches!(message.role, Role::Assistant | Role::Tool) {
+        for message in &mut out[..keep_tools_from] {
+            if !matches!(message.role, Role::Assistant | Role::Tool) {
                 continue;
             }
+
             message.content.retain(|part| {
-                let id = match part {
-                    ContentPart::ToolCall(call) => Some(call.id.as_str()),
-                    ContentPart::ToolResult(result) => Some(result.id.as_str()),
-                    ContentPart::ToolApprovalRequest { tool_call_id, .. }
-                    | ContentPart::ToolApprovalResponse { tool_call_id, .. } => Some(tool_call_id.as_str()),
-                    _ => None,
-                };
-                let Some(id) = id else {
+                let Some(id) = tool_call_id(part) else {
                     return true;
                 };
                 if kept_ids.contains(id) {
                     return true;
                 }
-                if let Some(only) = &config.only_tools {
-                    return call_to_tool.get(id).is_none_or(|name| !only.contains(name));
+                if let Some((only, names)) = &filter {
+                    return names.get(id).is_none_or(|name| !only.contains(*name));
                 }
                 false
             });
@@ -180,10 +133,44 @@ pub fn prune_messages(messages: &[Message], config: &Prune) -> Vec<Message> {
     }
 
     if config.remove_empty_messages {
-        out.retain(|message| !message.content.is_empty());
+        let mut originals = messages.iter();
+        out.retain(|message| {
+            let pruned = originals.next().is_some_and(|original| !original.content.is_empty());
+            // A turn paused before any text has no content, only replay blocks...
+            !message.content.is_empty() || (!pruned && !message.replay_blocks.is_empty())
+        });
     }
 
     out
+}
+
+fn tool_call_id(part: &ContentPart) -> Option<&str> {
+    match part {
+        ContentPart::ToolCall(call) => Some(&call.id),
+        ContentPart::ToolResult(result) => Some(&result.id),
+        ContentPart::ToolApprovalRequest { tool_call_id, .. }
+        | ContentPart::ToolApprovalResponse { tool_call_id, .. } => Some(tool_call_id),
+        _ => None,
+    }
+}
+
+fn tool_names(messages: &[Message]) -> HashMap<&str, &str> {
+    // Approval responses carry only the call ID, so look up the name across the whole history...
+    let mut names = HashMap::new();
+    for part in messages.iter().flat_map(|message| &message.content) {
+        let (id, name) = match part {
+            ContentPart::ToolCall(call) => (&call.id, &call.name),
+            ContentPart::ToolResult(result) => (&result.id, &result.name),
+            ContentPart::ToolApprovalRequest {
+                tool_call_id,
+                tool_name,
+                ..
+            } => (tool_call_id, tool_name),
+            _ => continue,
+        };
+        names.insert(id.as_str(), name.as_str());
+    }
+    names
 }
 
 fn keep_start_index(total: usize, keep: Keep) -> usize {

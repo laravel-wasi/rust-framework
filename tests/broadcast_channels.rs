@@ -673,8 +673,7 @@ mod models {
             .assert_forbidden();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // `Note` has no relationship to `Team`, so scoped channel binding fails with a 500 rather
-        // than authorizing an unrelated record...
+        // `Note` has no relationship to `Team`, so scoped binding is misconfigured...
         app.post("/broadcasting/auth")
             .json(json!({"socket_id": "3.97", "channel_name": "private-teams.laravel.notes.1"}))
             .await
@@ -768,7 +767,6 @@ async fn channels_with_authenticated_user_deny_guests_with_403_even_with_a_login
         .await
         .assert_forbidden();
 
-    // Authenticated member succeeds on their own channel and is denied on another...
     app.post("/broadcasting/auth")
         .acting_as(&member)
         .form([("socket_id", "3.97"), ("channel_name", "private-orders.42")])

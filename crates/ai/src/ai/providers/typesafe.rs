@@ -1,18 +1,17 @@
-//! TypeSafe Jev classification provider (`/v1/evaluate`) and shared System One
-//! evaluate-format encoder/decoder used by Laravel Cloud (Cloudflare Clef 2) and TypeSafe Jev.
+//! TypeSafe Jev classification and the System One questions and answers shared with other providers.
 
 use std::collections::BTreeMap;
 
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
-use super::map_http_error;
+use super::{TimeLimit, map_http_error};
 use crate::ai::classification::{
     BooleanAnswer, ChoiceAnswer, ClassificationAnswer, ClassificationAnswers, ClassificationProviderResponse,
     ClassificationRequest, Question, ScoreAnswer,
 };
 use crate::ai::config::TypeSafe;
-use crate::ai::error::ProviderError;
+use crate::ai::error::{ProviderError, UnsupportedAttachment};
 use crate::ai::message::{AttachmentSource, Usage};
 use crate::ai::provider::ClassificationProvider;
 use crate::http::client;
@@ -39,11 +38,6 @@ impl TypeSafeProvider {
             ))
         })
     }
-
-    fn evaluate_endpoint(&self) -> String {
-        let base = self.config.base_url.trim_end_matches('/');
-        format!("{base}/evaluate")
-    }
 }
 
 impl ClassificationProvider for TypeSafeProvider {
@@ -53,32 +47,55 @@ impl ClassificationProvider for TypeSafeProvider {
     ) -> BoxFuture<'a, Result<ClassificationProviderResponse>> {
         Box::pin(async move {
             let api_key = self.api_key()?;
-            let body = encode_evaluate_body(&self.name, request)?;
-            send_evaluate_request(
-                &self.name,
-                &self.evaluate_endpoint(),
-                api_key,
-                &self.config.headers,
-                request,
-                body,
-            )
-            .await
+            let base = self.config.base_url.trim_end_matches('/');
+            let mut req = client::post(format!("{base}/systemone"));
+            let mut body = classification_body(&self.name, request)?;
+            if request.input.is_multimodal() {
+                let mut assets = Map::new();
+                let mut references = Vec::new();
+                for attachment in request.input.attachments() {
+                    let AttachmentSource::Base64 { data } = &attachment.source else {
+                        return Err(UnsupportedAttachment::unprocessable(
+                            &self.name,
+                            "TypeSafe does not support remote image URLs. Attach the file contents instead.",
+                        ));
+                    };
+                    let format = match attachment.media_type.as_str() {
+                        "image/png" => "png",
+                        "image/jpeg" | "image/jpg" => "jpg",
+                        _ => {
+                            return Err(UnsupportedAttachment::unprocessable(
+                                &self.name,
+                                "TypeSafe requires a PNG or JPEG image.",
+                            ));
+                        }
+                    };
+                    let reference = crate::str::uuid().to_string();
+                    assets.insert(
+                        reference.clone(),
+                        json!({"type": "image", "format": format, "data_base64": data}),
+                    );
+                    references.push(reference);
+                }
+                let input = body["state"].take();
+                body["state"] = json!({"input": input, "images": references});
+                body["assets"] = Value::Object(assets);
+                req = req.header("TypeSafe-Danger-Zone-Images", "true");
+            }
+            send_classification_request(&self.name, req, api_key, &self.config.headers, request, body).await
         })
     }
 }
 
-/// Send an `/evaluate` JSON payload with bearer auth and parse the classification response.
-pub(crate) async fn send_evaluate_request(
+pub(crate) async fn send_classification_request(
     provider: &str,
-    endpoint: &str,
+    req: client::PendingRequest,
     api_key: &str,
     provider_headers: &BTreeMap<String, String>,
     request: &ClassificationRequest,
     body: Value,
 ) -> Result<ClassificationProviderResponse> {
-    let mut req = client::post(endpoint)
-        .header("authorization", format!("Bearer {api_key}"))
-        .json(body);
+    let mut req = req.header("authorization", format!("Bearer {api_key}")).json(body);
     for (name, value) in provider_headers {
         req = req.header(name, value);
     }
@@ -86,12 +103,12 @@ pub(crate) async fn send_evaluate_request(
         req = req.header(name, value);
     }
     if let Some(timeout) = request.timeout {
-        req = req.total_timeout(timeout);
+        req = req.time_limit(timeout);
     }
 
     let response = req.await?;
     if !response.successful() {
-        return Err(map_http_error(provider, &response));
+        return Err(map_http_error(provider, Some(api_key), &response));
     }
 
     let payload: Value = response.json().map_err(|error| {
@@ -106,8 +123,17 @@ pub(crate) async fn send_evaluate_request(
     parse_classification_response(provider, &request.model, &request.questions, &payload)
 }
 
-/// Build a Jev / Cloudflare Clef-2 `/v1/evaluate` JSON request body.
-pub(crate) fn encode_evaluate_body(provider: &str, request: &ClassificationRequest) -> Result<Value> {
+pub(crate) fn classification_body(provider: &str, request: &ClassificationRequest) -> Result<Value> {
+    let count = request.input.attachments().len();
+    if count > 32 {
+        return Err(ProviderError::new(
+            provider,
+            None,
+            format!("AI provider `{provider}` accepts at most 32 images per classification request (got {count})"),
+            false,
+        )
+        .into());
+    }
     let mut body = request.provider_options.clone();
     body.insert("model".into(), json!(request.model));
 
@@ -116,47 +142,6 @@ pub(crate) fn encode_evaluate_body(provider: &str, request: &ClassificationReque
         .state_value()
         .unwrap_or_else(|| Value::String(String::new()));
     body.insert("state".into(), state);
-
-    let attachments = request.input.attachments();
-    if !attachments.is_empty() {
-        if attachments.len() > 32 {
-            return Err(Error::from(ProviderError::new(
-                provider,
-                None,
-                format!(
-                    "AI provider `{provider}` accepts at most 32 images per classification request (got {})",
-                    attachments.len()
-                ),
-                false,
-            )));
-        }
-        let mut images = Vec::with_capacity(attachments.len());
-        for attachment in attachments {
-            if !attachment.media_type.starts_with("image/") {
-                return Err(Error::from(ProviderError::new(
-                    provider,
-                    None,
-                    format!(
-                        "AI provider `{provider}` only supports image attachments for classification (got `{}`)",
-                        attachment.media_type
-                    ),
-                    false,
-                )));
-            }
-            match &attachment.source {
-                AttachmentSource::Base64 { data } => {
-                    images.push(Value::String(format!("data:{};base64,{data}", attachment.media_type)));
-                }
-                AttachmentSource::Url { url } => {
-                    images.push(Value::String(url.clone()));
-                }
-                AttachmentSource::Path { .. } | AttachmentSource::Storage { .. } | AttachmentSource::Upload { .. } => {
-                    return Err(Error::msg("classification attachment was not resolved before encoding"));
-                }
-            }
-        }
-        body.insert("images".into(), Value::Array(images));
-    }
 
     body.insert("questions".into(), encode_questions(&request.questions));
     Ok(Value::Object(body))
@@ -222,49 +207,12 @@ pub(crate) fn parse_classification_response(
     questions: &[(String, Question)],
     payload: &Value,
 ) -> Result<ClassificationProviderResponse> {
-    let answers_obj = payload.get("answers").and_then(Value::as_object).ok_or_else(|| {
-        Error::from(ProviderError::new(
-            provider,
-            None,
-            "classification response missing `answers` object",
-            false,
-        ))
+    let usage = payload.get("usage").and_then(classification_usage);
+    let answers = parse_answers(questions, payload).map_err(|message| {
+        let mut error = ProviderError::new(provider, None, message, false);
+        error.usage = usage.clone();
+        error
     })?;
-
-    let mut parsed = ClassificationAnswers::new();
-
-    for (key, question) in questions {
-        let raw = answers_obj.get(key).ok_or_else(|| {
-            Error::from(ProviderError::new(
-                provider,
-                None,
-                format!("classification response missing answer for question `{key}`"),
-                false,
-            ))
-        })?;
-
-        let answer = match question {
-            Question::Boolean { .. } => parse_boolean_answer(provider, key, raw)?,
-            Question::Choice { .. } => parse_choice_answer(provider, key, raw)?,
-            Question::Score { levels, .. } => parse_score_answer(provider, key, levels, raw)?,
-        };
-        parsed.insert(key.clone(), answer);
-    }
-
-    let usage_obj = payload.get("usage");
-    let input_tokens = usage_obj
-        .and_then(|u| {
-            u.get("input_tokens")
-                .or_else(|| u.get("total_input_tokens"))
-                .or_else(|| u.get("prompt_tokens"))
-                .or_else(|| u.get("total_tokens"))
-        })
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = usage_obj
-        .and_then(|u| u.get("output_tokens").or_else(|| u.get("total_output_tokens")))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
 
     let model = payload
         .get("model")
@@ -274,30 +222,58 @@ pub(crate) fn parse_classification_response(
         .to_owned();
 
     Ok(ClassificationProviderResponse {
-        answers: parsed,
-        usage: Usage {
-            input_tokens,
-            output_tokens,
-            ..Usage::default()
-        },
+        answers,
+        usage: usage.unwrap_or_default(),
         model,
     })
 }
 
-fn parse_boolean_answer(provider: &str, key: &str, raw: &Value) -> Result<ClassificationAnswer> {
+fn classification_usage(usage: &Value) -> Option<Usage> {
+    let input = usage
+        .get("input_tokens")
+        .or_else(|| usage.get("total_input_tokens"))
+        .or_else(|| usage.get("prompt_tokens"))
+        .or_else(|| usage.get("total_tokens"))
+        .and_then(Value::as_u64);
+    let output = usage
+        .get("output_tokens")
+        .or_else(|| usage.get("total_output_tokens"))
+        .and_then(Value::as_u64);
+    input.or(output)?;
+    Some(Usage {
+        input_tokens: input.unwrap_or_default(),
+        output_tokens: output.unwrap_or_default(),
+        ..Usage::default()
+    })
+}
+
+fn parse_answers(questions: &[(String, Question)], payload: &Value) -> Result<ClassificationAnswers, String> {
+    let answers = payload
+        .get("answers")
+        .and_then(Value::as_object)
+        .ok_or("classification response missing `answers` object")?;
+    let mut parsed = ClassificationAnswers::new();
+    for (key, question) in questions {
+        let raw = answers
+            .get(key)
+            .ok_or_else(|| format!("classification response missing answer for question `{key}`"))?;
+        let answer = match question {
+            Question::Boolean { .. } => parse_boolean_answer(key, raw)?,
+            Question::Choice { .. } => parse_choice_answer(key, raw)?,
+            Question::Score { levels, .. } => parse_score_answer(key, levels, raw)?,
+        };
+        parsed.insert(key.clone(), answer);
+    }
+    Ok(parsed)
+}
+
+fn parse_boolean_answer(key: &str, raw: &Value) -> Result<ClassificationAnswer, String> {
     let probability = raw
         .get("noul")
         .or_else(|| raw.get("probability"))
         .or_else(|| raw.get("value"))
         .and_then(Value::as_f64)
-        .ok_or_else(|| {
-            Error::from(ProviderError::new(
-                provider,
-                None,
-                format!("boolean answer `{key}` missing numeric `noul` / `probability` field"),
-                false,
-            ))
-        })?;
+        .ok_or_else(|| format!("boolean answer `{key}` missing numeric `noul` / `probability` field"))?;
     let confidence = raw.get("confidence").and_then(Value::as_f64);
     Ok(ClassificationAnswer::Boolean(BooleanAnswer::new(
         probability,
@@ -305,19 +281,12 @@ fn parse_boolean_answer(provider: &str, key: &str, raw: &Value) -> Result<Classi
     )))
 }
 
-fn parse_choice_answer(provider: &str, key: &str, raw: &Value) -> Result<ClassificationAnswer> {
+fn parse_choice_answer(key: &str, raw: &Value) -> Result<ClassificationAnswer, String> {
     let choice = raw
         .get("choice")
         .or_else(|| raw.get("value"))
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            Error::from(ProviderError::new(
-                provider,
-                None,
-                format!("choice answer `{key}` missing string `choice` field"),
-                false,
-            ))
-        })?
+        .ok_or_else(|| format!("choice answer `{key}` missing string `choice` field"))?
         .to_owned();
 
     let mut probabilities = BTreeMap::new();
@@ -344,24 +313,12 @@ fn parse_choice_answer(provider: &str, key: &str, raw: &Value) -> Result<Classif
     }))
 }
 
-fn parse_score_answer(
-    provider: &str,
-    key: &str,
-    requested_levels: &[String],
-    raw: &Value,
-) -> Result<ClassificationAnswer> {
+fn parse_score_answer(key: &str, requested_levels: &[String], raw: &Value) -> Result<ClassificationAnswer, String> {
     let score = raw
         .get("score")
         .or_else(|| raw.get("value"))
         .and_then(Value::as_f64)
-        .ok_or_else(|| {
-            Error::from(ProviderError::new(
-                provider,
-                None,
-                format!("score answer `{key}` missing numeric `score` field"),
-                false,
-            ))
-        })?;
+        .ok_or_else(|| format!("score answer `{key}` missing numeric `score` field"))?;
 
     let probabilities = parse_indexed_f64_list(raw.get("probabilities"), requested_levels);
     let legend = parse_indexed_string_list(raw.get("legend"), requested_levels);

@@ -29,7 +29,7 @@ use futures_util::future::BoxFuture;
 use futures_util::{Stream, StreamExt as _};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
-pub use self::error::{InvalidPath, NotFound, TooLarge};
+pub use self::error::{DeleteFailed, InvalidPath, NotFound, TooLarge};
 use self::keys::{entries, normalize};
 use crate::Result;
 use crate::config::filesystems::Filesystems;
@@ -652,6 +652,34 @@ impl Disk {
         })
     }
 
+    /// Deletes several files, one at a time. Deleting a missing file succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`] for an invalid path, before deleting any file, or with [`DeleteFailed`] when some
+    /// files can't be deleted. The others still are.
+    #[track_caller]
+    pub fn delete_many(&self, paths: impl IntoIterator<Item: AsRef<str>>) -> impl Future<Output = Result<()>> + Send {
+        let paths = paths
+            .into_iter()
+            .map(|path| normalize(path.as_ref(), false))
+            .collect::<Result<Vec<_>>>();
+
+        crate::error::returned_here(async move {
+            let mut failures = Vec::new();
+            for path in paths? {
+                if let Err(error) = self.0.store.delete(&path).await {
+                    failures.push((path, error));
+                }
+            }
+            if failures.is_empty() {
+                return Ok(());
+            }
+
+            Err(error::delete_failed(failures))
+        })
+    }
+
     /// Copies a file to `destination` on this disk, replacing any file there.
     ///
     /// # Errors
@@ -1100,6 +1128,8 @@ default_disk_operation! {
     fn missing(path: &str) -> Result<bool>;
     /// Deletes a file from the default disk. See [`Disk::delete`].
     fn delete(path: &str) -> Result<()>;
+    /// Deletes several files from the default disk. See [`Disk::delete_many`].
+    fn delete_many(paths: impl IntoIterator<Item: AsRef<str>>) -> Result<()>;
     /// A file's size, MIME type, and modification time on the default disk. See [`Disk::metadata`].
     fn metadata(path: &str) -> Result<Metadata>;
     /// A file's size in bytes on the default disk. See [`Disk::size`].

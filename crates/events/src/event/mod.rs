@@ -243,7 +243,7 @@ struct Registered {
 pub struct Dispatcher {
     listeners: HashMap<TypeId, Vec<Registered>>,
     discovered: HashSet<String>,
-    fakes: Arc<fake::Fakes>,
+    fakes: fake::Fakes,
 }
 
 impl Dispatcher {
@@ -346,15 +346,18 @@ impl Dispatcher {
     /// });
     /// ```
     pub fn discover(&mut self, crate_name: &str) -> &mut Self {
-        if self.discovered.insert(crate_name.to_owned()) {
-            let mut listeners: Vec<_> = inventory::iter::<__Registration>
-                .into_iter()
-                .filter(|listener| listener.crate_name == crate_name)
-                .collect();
-            listeners.sort_unstable_by_key(|listener| (listener.name)());
-            for listener in listeners {
-                (listener.register)(self);
-            }
+        if !self.discovered.insert(crate_name.to_owned()) {
+            return self;
+        }
+
+        let mut listeners: Vec<_> = inventory::iter::<__Registration>
+            .into_iter()
+            .filter(|listener| listener.crate_name == crate_name)
+            .collect();
+        listeners.sort_unstable_by_key(|listener| (listener.name)());
+
+        for listener in listeners {
+            (listener.register)(self);
         }
 
         self
@@ -369,9 +372,9 @@ impl Dispatcher {
     }
 
     async fn run(&self, kind: Kind, event: Payload, options: crate::broadcast::Options) -> Result<()> {
-        let Err(event) = self.fakes.intercept(kind, event) else {
+        if self.record_if_faked(kind, &event) {
             return Ok(());
-        };
+        }
 
         self.deliver(kind, event, options, |_| true).await
     }
@@ -488,14 +491,14 @@ pub fn dispatch_erased_event(
 fn dispatch_with<E: Send + Sync + 'static>(
     event: E,
     options: crate::broadcast::Options,
-) -> impl Future<Output = Result<()>> + Send {
-    dispatch_erased(
+) -> BoxFuture<'static, Result<()>> {
+    Box::pin(dispatch_erased(
         Kind::of::<E>(),
         Arc::new(event),
         options,
         Failure::Propagate,
         Location::caller(),
-    )
+    ))
 }
 
 // Resolves on first poll so `event::dispatch(...)` created outside a scope works when awaited in one...
@@ -528,7 +531,7 @@ async fn hold(
     failure: Failure,
 ) -> Result<()> {
     // A fake records the event at the commit, so a rolled-back event isn't recorded...
-    if dispatcher.fakes.records(kind.id) {
+    if dispatcher.is_faked(kind.id) {
         return failure
             .after_commit(async move { dispatcher.run(kind, event, options).await })
             .await;
@@ -603,9 +606,10 @@ fn spawn<E: Send + Sync + 'static>(
 ) -> Result<()> {
     let (runtime, work) = crate::task::admit(&context, admission, "background event dispatch")?;
     let kind = Kind::of::<E>();
-    let Err(event) = dispatcher.fakes.intercept(kind, Arc::new(event)) else {
+    let event: Payload = Arc::new(event);
+    if dispatcher.record_if_faked(kind, &event) {
         return Ok(());
-    };
+    }
 
     crate::task::run_background(context, &runtime, work, async move {
         dispatcher
@@ -712,7 +716,7 @@ impl DispatcherInternals for Dispatcher {
                 })
             })
             .collect();
-        // A stable sort keeps each event's listeners in registration order.
+        // A stable sort keeps each event's listeners in registration order...
         listed.sort_by_key(|listed| listed.event);
         listed
     }

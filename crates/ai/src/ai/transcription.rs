@@ -19,7 +19,6 @@ use super::provider::{IntoProvider, ProviderTarget, Registry};
 use super::step::ProviderOptions;
 use super::transcription_fake::RecordedTranscription;
 use crate::clock::exact_duration;
-use crate::context::Context;
 use crate::{Error, Result};
 
 /// Default HTTP timeout applied to transcription requests when `.timeout(..)` is omitted.
@@ -263,7 +262,7 @@ async fn execute_transcription(mut pending: PendingTranscription) -> Result<Tran
     let primary = &targets[0];
     let timeout = pending.timeout.unwrap_or(DEFAULT_TRANSCRIPTION_TIMEOUT);
 
-    dispatch_event(events::GeneratingTranscription {
+    events::dispatch(events::GeneratingTranscription {
         invocation_id: invocation_id.clone(),
         provider: primary.provider_name.clone(),
         model: primary.model.clone(),
@@ -345,7 +344,7 @@ async fn execute_transcription(mut pending: PendingTranscription) -> Result<Tran
 
     match result {
         Ok(response) => {
-            dispatch_event(events::TranscriptionGenerated {
+            events::dispatch(events::TranscriptionGenerated {
                 invocation_id,
                 provider: response.provider.clone(),
                 model: response.model.clone(),
@@ -356,7 +355,7 @@ async fn execute_transcription(mut pending: PendingTranscription) -> Result<Tran
             Ok(response)
         }
         Err(error) => {
-            dispatch_event(events::TranscriptionFailed {
+            events::dispatch(events::TranscriptionFailed {
                 invocation_id,
                 provider: primary.provider_name.clone(),
                 model: primary.model.clone(),
@@ -365,11 +364,5 @@ async fn execute_transcription(mut pending: PendingTranscription) -> Result<Tran
             .await;
             Err(error)
         }
-    }
-}
-
-async fn dispatch_event<E: Send + Sync + 'static>(event: E) {
-    if Context::current().is_some() {
-        let _ = crate::event::dispatch(event).await;
     }
 }

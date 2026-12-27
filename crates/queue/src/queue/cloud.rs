@@ -95,17 +95,13 @@ impl CloudDriver {
 
     async fn start(&self, source: Source) -> CloudJob {
         let job = CloudJob {
-            queue: match &source {
-                Source::Sqs(job) => job.queue().to_owned(),
-                Source::Agent(job) => job.queue.clone(),
-            },
             source,
             events: Arc::clone(&self.events),
             started: Instant::now(),
             started_at: timestamp(),
         };
         self.events
-            .queue("started", &job.queue, job.started_at.clone(), None)
+            .queue("started", job.queue(), job.started_at.clone(), None)
             .await;
 
         job
@@ -156,7 +152,6 @@ impl CloudDriver {
 
 pub(crate) struct CloudJob {
     source: Source,
-    queue: String,
     events: Arc<Events>,
     started: Instant,
     started_at: String,
@@ -188,13 +183,16 @@ impl CloudJob {
     async fn finished(&self, kind: &str, timestamp: String) {
         let duration = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        self.events.queue(kind, &self.queue, timestamp, Some(duration)).await;
+        self.events.queue(kind, self.queue(), timestamp, Some(duration)).await;
     }
 }
 
 impl ReservedJob for CloudJob {
     fn queue(&self) -> &str {
-        &self.queue
+        match &self.source {
+            Source::Sqs(job) => job.queue(),
+            Source::Agent(job) => &job.queue,
+        }
     }
 
     fn payload(&self) -> &str {
@@ -272,7 +270,7 @@ impl ReservedJob for CloudJob {
             .emit(json!({
                 "_cloud_event": "failed_job",
                 "id": crate::str::uuid7().to_string(),
-                "queue": self.queue,
+                "queue": self.queue(),
                 "started_at": self.started_at,
                 "attempts": self.attempts(),
                 "payload": payload,

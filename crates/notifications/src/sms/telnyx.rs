@@ -18,21 +18,20 @@ pub(super) async fn send(settings: &Telnyx, sms: &Sms) -> Result<SentSms> {
             "the Telnyx sender has no API key; set `TELNYX_KEY` or `TELNYX_API_KEY`",
         ));
     }
-    let mut body = json!({ "to": sms.to().as_str(), "text": sms.text() });
-    let fields = body.as_object_mut().expect("the payload is an object");
-    if let Some(from) = sms.from() {
-        fields.insert("from".into(), from.into());
+    if sms.from().is_none() && settings.messaging_profile_id.is_none() {
+        return Err(crate::error::fail(
+            "the Telnyx sender needs a `from` number or a messaging profile; set `SMS_FROM` or \
+             `TELNYX_MESSAGING_PROFILE_ID`",
+        ));
     }
-    match &settings.messaging_profile_id {
-        Some(profile) => fields.insert("messaging_profile_id".into(), profile.as_str().into()),
-        None if sms.from().is_none() => {
-            return Err(crate::error::fail(
-                "the Telnyx sender needs a `from` number or a messaging profile; set `SMS_FROM` or \
-                 `TELNYX_MESSAGING_PROFILE_ID`",
-            ));
-        }
-        None => None,
-    };
+
+    let mut body = json!({ "to": sms.to().as_str(), "text": sms.text() });
+    if let Some(from) = sms.from() {
+        body["from"] = from.into();
+    }
+    if let Some(profile) = &settings.messaging_profile_id {
+        body["messaging_profile_id"] = profile.as_str().into();
+    }
 
     let response = CLIENT
         .post(format!("{}/v2/messages", settings.endpoint.trim_end_matches('/')))

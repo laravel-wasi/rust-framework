@@ -1364,6 +1364,74 @@ mod sqlite {
         app.command("queue:flush").await.assert_successful();
     }
 
+    async fn failed_flaky_job(app: &Application) -> JobId {
+        let id = dispatch(app, Flaky { id: 1, failures: 3 }).await.unwrap();
+        statement(app, "UPDATE jobs SET attempts = 2").await;
+        work(app, "").await.assert_successful();
+        assert_eq!(failed(app).await[0].job_id, id.to_string());
+
+        id
+    }
+
+    #[tokio::test]
+    async fn application_code_can_retry_a_failed_job() {
+        let (_directory, url) = sqlite("queue-retry");
+        let app = application(url).await;
+        let id = failed_flaky_job(&app).await;
+
+        assert!(app.scope(async || laravel::queue::retry(id).await).await.unwrap());
+        assert!(failed(&app).await.is_empty());
+        assert_eq!(rows(&app).await, [row("default", 0, 0)]);
+        assert!(!app.scope(async || laravel::queue::retry(id).await).await.unwrap());
+
+        work(&app, "").await.assert_successful();
+        assert_eq!(records(&app).await.last().unwrap(), "flaky 1 ran as attempt 1");
+    }
+
+    #[tokio::test]
+    async fn retrying_a_failed_job_waits_for_the_transaction_to_commit() {
+        let (_directory, url) = sqlite("queue-retry-transaction");
+        let app = application(url).await;
+        let id = failed_flaky_job(&app).await;
+
+        let rolled_back = app
+            .scope(async || {
+                db::transaction(async |_tx| {
+                    assert!(laravel::queue::retry(id).await?);
+                    Err::<(), _>(laravel::abort_with(500, "roll back"))
+                })
+                .await
+            })
+            .await;
+        assert!(rolled_back.is_err());
+        assert_eq!((rows(&app).await.len(), failed(&app).await.len()), (0, 1));
+
+        app.scope(async || {
+            db::transaction(async |_tx| {
+                assert!(laravel::queue::retry(id).await?);
+                assert_eq!(db::table("jobs").count().await?, 0);
+                Ok(())
+            })
+            .await
+        })
+        .await
+        .unwrap();
+        assert_eq!((rows(&app).await.len(), failed(&app).await.len()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_queue_fake_records_a_retried_job() {
+        let (_directory, url) = sqlite("queue-retry-fake");
+        let app = application(url).await;
+        let id = failed_flaky_job(&app).await;
+
+        let fake = app.scope(async || laravel::queue::fake()).await;
+        assert!(app.scope(async || laravel::queue::retry(id).await).await.unwrap());
+
+        fake.assert_pushed_times::<Flaky>(1);
+        assert!(rows(&app).await.is_empty());
+    }
+
     #[tokio::test]
     async fn clearing_in_production_asks_first_unless_forced() {
         let (_directory, url) = sqlite("queue-clear-production");

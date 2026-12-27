@@ -504,6 +504,10 @@ pub(crate) fn parse_sqlite_url(raw: &str) -> Result<SqliteOptions> {
                         )));
                     }
                 },
+                "vfs" if value.is_empty() => {
+                    return Err(crate::error::fail("SQLite `vfs` must not be empty"));
+                }
+                "vfs" => options.vfs = Some(value.into_owned()),
                 "journal_mode" => options.journal_mode = Some(value.parse()?),
                 "synchronous" => options.synchronous = Some(value.parse()?),
                 "busy_timeout" => {

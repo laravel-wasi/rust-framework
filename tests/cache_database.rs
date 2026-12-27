@@ -167,8 +167,38 @@ async fn store_contract(app: &Application) -> laravel::Result<()> {
     );
     cache.lock("shared", MINUTE).force_release().await?;
 
+    long_key_contract(&cache).await?;
     prune_contract(app, &cache).await?;
     app.travel_back();
+    Ok(())
+}
+
+async fn long_key_contract(cache: &Repository) -> laravel::Result<()> {
+    let prefix = "k".repeat(260);
+    let first = format!("{prefix}:one");
+    let second = format!("{prefix}:two");
+
+    let first_lock = cache.lock(&first, MINUTE);
+    let second_lock = cache.lock(&second, MINUTE);
+    assert!(first_lock.acquire().await?);
+    assert!(first_lock.is_owned().await?);
+    assert!(
+        second_lock.acquire().await?,
+        "long locks sharing a 255-character prefix must not collide"
+    );
+    assert!(first_lock.release().await?);
+    assert!(second_lock.release().await?);
+    assert!(first_lock.acquire().await?);
+    assert!(first_lock.release().await?);
+
+    assert!(cache.add(&first, 1_i64, MINUTE).await?);
+    assert!(cache.add(&second, 2_i64, MINUTE).await?);
+    assert_eq!(cache.get::<i64>(&first).await?, Some(1));
+    assert_eq!(cache.get::<i64>(&second).await?, Some(2));
+    assert_eq!(cache.many::<i64>([&first, &second]).await?, vec![Some(1), Some(2)]);
+    assert_eq!(cache.increment(&first, 4).await?, Some(5));
+    assert!(cache.forget(&first).await?);
+    assert!(cache.forget(&second).await?);
     Ok(())
 }
 
@@ -255,6 +285,30 @@ async fn transaction_lock_contract(app: &Application) -> laravel::Result<()> {
     assert_eq!(error.status().as_u16(), 409, "{error:?}");
     assert_eq!(locks().await?, Some(1), "the rollback doesn't release the lock");
     assert!(!cache.lock("invoice", MINUTE).acquire().await?);
+    Ok(())
+}
+
+/// Requests waiting for a lock deadlock on its row in InnoDB, and keep waiting until each has held it.
+#[cfg(feature = "database-mysql")]
+async fn mysql_contended_lock_contract() -> laravel::Result<()> {
+    let waiters: Vec<_> = (0..30)
+        .map(|_| {
+            laravel::task::spawn(async {
+                for _ in 0..20 {
+                    cache::lock("report", MINUTE)?
+                        .between_attempts(Duration::from_millis(1))
+                        .block(MINUTE)
+                        .get(|| async { Ok(()) })
+                        .await?;
+                }
+                Ok::<_, laravel::Error>(())
+            })
+        })
+        .collect();
+    for waiter in waiters {
+        waiter.await.expect("the waiter doesn't panic")?;
+    }
+
     Ok(())
 }
 
@@ -479,6 +533,7 @@ async fn mysql_stores_values_in_their_tables() -> laravel::Result<()> {
     app.scope(crate::cache::concurrency_contract).await?;
     recreate_tables(&db_connection(&app).await?, &["laravel_cache_locks"]).await?;
     app.scope(async || transaction_lock_contract(&app).await).await?;
+    app.scope(mysql_contended_lock_contract).await?;
     app.scope(transaction_increment_contract).await
 }
 

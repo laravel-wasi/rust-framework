@@ -223,6 +223,18 @@ pub struct S3Disk {
     /// includes sending a file's contents, but not reading a downloaded file's contents. The AWS
     /// SDK retries an attempt that times out, as it retries other failed attempts.
     pub timeout: Option<ExactDuration>,
+    /// The server-side encryption to request for the files that the disk writes, such as `AES256`
+    /// or `aws:kms`, or `None` for the bucket's default.
+    pub server_side_encryption: Option<String>,
+    /// The ID, ARN, or alias of the KMS key to encrypt files with, or `None` for the AWS managed
+    /// key. S3 accepts a key only with a KMS encryption, such as `aws:kms`.
+    pub kms_key_id: Option<String>,
+    /// Whether to encrypt files with an S3 Bucket Key, which makes fewer requests to KMS. When
+    /// `false`, the bucket's own setting applies.
+    pub bucket_key_enabled: bool,
+    /// The storage class of the files that the disk writes, such as `STANDARD_IA`, or `None` for
+    /// S3's default, `STANDARD`.
+    pub storage_class: Option<String>,
 }
 
 impl S3Disk {
@@ -265,6 +277,10 @@ impl S3Disk {
             public_url: None,
             connect_timeout: None,
             timeout: None,
+            server_side_encryption: None,
+            kms_key_id: None,
+            bucket_key_enabled: false,
+            storage_class: None,
         }
     }
 
@@ -324,6 +340,43 @@ impl S3Disk {
     /// ```
     pub fn timeout(mut self, timeout: impl Into<ZonedDateTimeArithmetic>) -> Self {
         self.timeout = Some(crate::clock::exact_duration(timeout).into());
+        self
+    }
+
+    /// Requests server-side encryption, such as `AES256` or `aws:kms`, for every file that the
+    /// disk writes or copies, and for uploads through its temporary URLs.
+    ///
+    /// ```
+    /// use laravel::config::filesystems::S3Disk;
+    ///
+    /// let uploads = S3Disk::new("acme-uploads", "eu-west-1")
+    ///     .server_side_encryption("aws:kms")
+    ///     .kms_key_id("alias/uploads")
+    ///     .bucket_key_enabled();
+    /// ```
+    pub fn server_side_encryption(mut self, algorithm: impl Into<String>) -> Self {
+        self.server_side_encryption = Some(algorithm.into());
+        self
+    }
+
+    /// Encrypts files with this KMS key, given by its ID, ARN, or alias. Also set
+    /// [`server_side_encryption`](Self::server_side_encryption) to a KMS encryption, such as
+    /// `aws:kms`, because S3 rejects a key without one.
+    pub fn kms_key_id(mut self, key: impl Into<String>) -> Self {
+        self.kms_key_id = Some(key.into());
+        self
+    }
+
+    /// Encrypts files with an S3 Bucket Key, which makes fewer requests to KMS.
+    pub fn bucket_key_enabled(mut self) -> Self {
+        self.bucket_key_enabled = true;
+        self
+    }
+
+    /// Sets the storage class, such as `STANDARD_IA`, of every file that the disk writes or
+    /// copies, and of uploads through its temporary URLs.
+    pub fn storage_class(mut self, class: impl Into<String>) -> Self {
+        self.storage_class = Some(class.into());
         self
     }
 }

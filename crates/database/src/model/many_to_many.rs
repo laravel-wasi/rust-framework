@@ -12,7 +12,7 @@ use super::join_row::{JoinItem, JoinRow, JoinValues, Joined, JoinedQuery};
 use super::relation::{AnyRelation, JoinMorph, JoinTable};
 use super::{__create_many, CreateBuilder, CreateMany, IntoCreate, Model, Timestamps};
 use crate::Result;
-use crate::db::{Builder, Condition, Source, Values, col};
+use crate::db::{Builder, Condition, Source, Values, col, exists};
 use crate::error::ErrorInternals as _;
 use crate::str::Str;
 
@@ -505,10 +505,20 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
         query
     }
 
-    /// Returns a query of the parent's join rows for `keys`.
+    /// Returns a query of the parent's join rows for `keys`, keeping only rows that satisfy the
+    /// relation's `filter` when it has one.
     fn rows_of(&self, keys: &[N::Key], location: &'static Location<'static>) -> Builder {
         let column = col(format!("{}.{}", self.table.table, self.table.related_column));
-        self.table(location).filter(column.is_in(keys.iter().cloned()))
+        let query = self.table(location).filter(column.clone().is_in(keys.iter().cloned()));
+        match &self.filter {
+            Some(filter) => {
+                let related: Builder = Builder::new(self.query.on.clone(), Source::from(N::META.table))
+                    .filter(N::META.key.expr().eq(column))
+                    .filter(filter.clone());
+                query.filter(exists(related))
+            }
+            None => query,
+        }
     }
 
     /// Returns a new join row for `key`, with `values`.

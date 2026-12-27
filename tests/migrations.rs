@@ -760,6 +760,24 @@ async fn mysql_sessions_user_id_can_reference_an_id_column() -> laravel::Result<
     constrained
 }
 
+#[cfg(all(feature = "ai", feature = "database-mysql"))]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable MySQL or MariaDB database"]
+async fn mysql_creates_the_agent_conversation_tables() -> laravel::Result<()> {
+    mod conversations {
+        laravel::ai::tables!();
+    }
+
+    let url = crate::support::mysql_or_mariadb_url().await?;
+    let config = crate::support::fresh_database(&url, "laravel_agent_conversations").await?;
+    let connection = DatabaseManager::new(&Default::default(), "/tmp").connect(config)?;
+
+    let migrated = connection.transaction(conversations::migrate).await;
+
+    connection.close().await;
+    migrated
+}
+
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
 async fn migrate_fails_fast_when_the_database_server_is_not_running() -> laravel::Result<()> {

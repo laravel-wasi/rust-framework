@@ -471,7 +471,7 @@ fn write_request_span(writer: &mut Writer<'_>, request: &RequestState, ansi: boo
         request.id().map(|id| ("id", id)),
         Some(("method", request.method().as_str())),
         Some(("path", request.path())),
-        request.route().map(|route| ("route", route)),
+        request.route().map(|route| ("route", route.uri.as_str())),
     ];
     for (index, (key, value)) in fields.into_iter().flatten().enumerate() {
         if index > 0 {
@@ -775,7 +775,7 @@ where
             work.insert("method".into(), request.method().as_str().into());
             work.insert("path".into(), request.path().into());
             if let Some(route) = request.route() {
-                work.insert("route".into(), route.into());
+                work.insert("route".into(), route.uri.as_str().into());
             }
             line.insert("request".into(), work.into());
         }
@@ -1470,7 +1470,13 @@ mod tests {
         request_context
             .request()
             .unwrap()
-            .set_route(Arc::from("/orders/{order}"));
+            .set_route(Arc::new(crate::context::RouteDetails {
+                methods: vec!["GET".to_owned()],
+                domain: None,
+                uri: "/orders/{order}".to_owned(),
+                handler: "orders::show".to_owned(),
+                location: std::panic::Location::caller(),
+            }));
 
         let output = write(
             &LogChannel::stderr().level("warn").format(LogFormat::Text),

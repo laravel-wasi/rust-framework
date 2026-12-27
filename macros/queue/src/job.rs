@@ -171,27 +171,28 @@ pub(crate) fn expand(options: Options, implementation: ItemImpl) -> syn::Result<
         owner.clone(),
         "`handle` takes `Inject<T>` services, `Section<T>` config sections and an `&Attempt`: a job's data belongs in its fields",
     )?;
-    let failed = syntax::consuming_method(&implementation, "failed")?
-        .map(|failed| {
-            let call = queue::call(
-                quote!(<#ty>::failed),
-                quote!(self),
-                &failed.sig,
-                &[Provided::Attempt, Provided::Error],
-                owner,
-                "`failed` takes an `&laravel::Error`, `Inject<T>` services, `Section<T>` config sections and an `&Attempt`",
-            )?;
-            Ok::<_, syn::Error>(quote! {
-                async fn failed(
-                    self,
-                    __laravel_error: &::laravel::Error,
-                    __laravel_attempt: &::laravel::queue::Attempt,
-                ) -> ::laravel::Result<()> {
-                    #call
-                }
-            })
-        })
-        .transpose()?;
+    let failed = if let Some(method) = syntax::consuming_method(&implementation, "failed")? {
+        let call = queue::call(
+            quote!(<#ty>::failed),
+            quote!(self),
+            &method.sig,
+            &[Provided::Attempt, Provided::Error],
+            owner,
+            "`failed` takes an `&laravel::Error`, `Inject<T>` services, `Section<T>` config sections and an `&Attempt`",
+        )?;
+        quote! {
+            async fn failed(
+                self,
+                __laravel_error: &::laravel::Error,
+                __laravel_attempt: &::laravel::queue::Attempt,
+            ) -> ::laravel::Result<()> {
+                #call
+            }
+        }
+    } else {
+        TokenStream::new()
+    };
+
     let middleware = middleware(ty, &implementation)?;
     let debounce_id = dispatch_id(
         ty,

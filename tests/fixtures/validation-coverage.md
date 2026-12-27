@@ -78,8 +78,10 @@ JSON/forms, typed list scopes and default messages. Macro tests reject invalid f
   the request decoder's conversions. Invalid values never use decoder recovery
   placeholders. References are relative to their declaring object.
 - `distinct` compares raw JSON values strictly and reports on the collection.
-  Object key order is ignored; duplicate nulls count. PHP's loose comparison,
-  `ignore_case`, wildcard grouping and per-property uniqueness are not provided.
+  Object key order is ignored; duplicate nulls count. `distinct(email)` compares
+  one field of each item in a single list and reports on each duplicate's path,
+  skipping missing, null and blank values. PHP's loose comparison, `ignore_case`
+  and grouping across nested wildcards are not provided.
 - `contains` and `doesnt_contain` preserve configured JSON types and compare collection values strictly, ignoring object key order. Classic's `contains` compares loosely and its builders stringify parameters. Neither Rust rule traverses nested collections to find individual values.
 - `allowed_keys` and `required_keys` use literal string keys for JSON objects and decimal indices for arrays. Dots and asterisks require no escaping. `list` checks original key order and canonical consecutive indices before decoding; empty arrays and objects pass.
 - UUID rules consistently require canonical hyphenated text, including versioned checks, unlike Classic's more permissive versioned parser. Versions 1 through 8 require the RFC variant; 0 requires nil. Regex patterns use Rust syntax without PCRE delimiters or look-around/backreferences. Rust's default `$` rejects a terminal newline; `\A` and `\z` provide explicit whole-value anchors.

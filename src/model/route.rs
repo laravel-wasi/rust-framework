@@ -105,33 +105,22 @@ pub async fn __find_in_route<M: Model>(
     parents: &[__Parameter],
 ) -> Result<Option<M>> {
     let condition = condition?;
-    let query = match parents.split_last() {
-        Some((parent, grandparents)) => match scope(TypeId::of::<M>(), param, parent)? {
-            Some(scope) => *(scope.query)(parent, grandparents)
-                .await?
-                .downcast::<Builder<M>>()
-                .expect("a route scope queries its child"),
-            None => match bound_model(&parent.name, &param.extractors) {
-                Some(model) => {
-                    return Err(crate::error::fail(format!(
-                        "can't scope `{{{}}}` to `{{{}}}`: no relationship connects `{}` to `{model}`. Add one, or \
-                         call `without_scoped_bindings()` on the route",
-                        param.name,
-                        parent.name,
-                        M::META.name,
-                    )));
-                }
-                None => __query::<M>(),
-            },
-        },
-        None => __query::<M>(),
+    let query = if let Some((parent, grandparents)) = parents.split_last()
+        && let Some(scope) = scope(TypeId::of::<M>(), M::META.name, param, parent)?
+    {
+        *(scope.query)(parent, grandparents)
+            .await?
+            .downcast::<Builder<M>>()
+            .expect("a route scope queries its child")
+    } else {
+        __query::<M>()
     };
 
     query.filter(condition).first().await
 }
 
 /// Returns the relationship that scopes the child model, bound by `param`, to the model that
-/// `parent` names, or `None` when no relationship connects them.
+/// `parent` names, or `None` when no relationship matches and the handler doesn't bind the parent.
 ///
 /// The `parent` parameter names a model either by its own name, such as `{user}` for `User`, or
 /// by a child's `#[belongs_to]` relationship with the same name, such as `Post::author` for
@@ -150,9 +139,13 @@ pub async fn __find_in_route<M: Model>(
 ///
 /// # Errors
 ///
-/// Returns a `500` error when several relationships connect the two models and none of them is
-/// named after the parameters.
-fn scope(child: TypeId, param: &__Parameter, parent: &__Parameter) -> Result<Option<&'static __RouteScope>> {
+/// Returns a `500` error when the handler binds an unrelated parent or the relationship is ambiguous.
+fn scope(
+    child: TypeId,
+    child_name: &str,
+    param: &__Parameter,
+    parent: &__Parameter,
+) -> Result<Option<&'static __RouteScope>> {
     let scopes: Vec<&__RouteScope> = inventory::iter::<__RouteScope>
         .into_iter()
         .filter(|scope| (scope.child)() == child)
@@ -166,6 +159,17 @@ fn scope(child: TypeId, param: &__Parameter, parent: &__Parameter) -> Result<Opt
         .into_iter()
         .filter(|scope| scope.parent_parameter == parent.name || named.contains(&(scope.parent)()))
         .collect();
+    if between.is_empty() {
+        let Some(model) = bound_model(&parent.name, &param.extractors) else {
+            return Ok(None);
+        };
+        return Err(crate::error::fail(format!(
+            "can't scope `{{{}}}` to `{{{}}}`: no relationship connects `{child_name}` to `{model}`. Add one, or \
+             call `without_scoped_bindings()` on the route",
+            param.name, parent.name,
+        )));
+    }
+
     let plural = param.name.plural();
     let find = |side: __Side, field: &str| {
         between
@@ -187,7 +191,7 @@ fn scope(child: TypeId, param: &__Parameter, parent: &__Parameter) -> Result<Opt
         .or_else(|| find(__Side::Child, &parent.name))
         .or_else(|| only(__Side::Parent))
         .or_else(|| only(__Side::Child));
-    if chosen.is_none() && !between.is_empty() {
+    if chosen.is_none() {
         let mut names: Vec<String> = between.iter().map(|scope| format!("`{}`", scope.name)).collect();
         names.sort();
         return Err(crate::error::fail(format!(

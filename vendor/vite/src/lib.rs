@@ -80,6 +80,7 @@ static EMBEDDED: LazyLock<RwLock<HashMap<String, Loaded>>> = LazyLock::new(RwLoc
 pub struct Vite {
     public_dir: PathBuf,
     build_dir: String,
+    asset_url: String,
     hot_file: PathBuf,
     watch: bool,
     nonce: Option<String>,
@@ -105,6 +106,7 @@ impl Vite {
             hot_file: public_dir.join("hot"),
             public_dir,
             build_dir: "build".to_owned(),
+            asset_url: String::new(),
             watch: true,
             nonce: None,
         }
@@ -141,11 +143,19 @@ impl Vite {
     /// Set the build directory, relative to the public directory.
     ///
     /// Leading and trailing slashes are ignored, since the directory is both
-    /// a path under the public directory and a URL path from the site's
-    /// root. An empty one is the public directory itself.
+    /// a path under the public directory and a URL path relative to the
+    /// [asset URL](Self::asset_url). An empty one is the public directory itself.
     #[must_use]
     pub fn build_dir(mut self, build_dir: impl Into<String>) -> Self {
         self.build_dir = build_dir.into().trim_matches('/').to_owned();
+        self
+    }
+
+    /// Set the base URL before the build directory, such as `https://cdn.example.com`.
+    /// An empty URL keeps paths root-relative. The development server ignores this setting.
+    #[must_use]
+    pub fn asset_url(mut self, url: impl AsRef<str>) -> Self {
+        self.asset_url = url.as_ref().trim_end_matches('/').to_owned();
         self
     }
 
@@ -301,7 +311,13 @@ window.__vite_plugin_react_preamble_installed__ = true
             .iter()
             .map(|file| {
                 let href = attribute(&self.asset(file));
-                let extra = extra_attributes(loaded.integrity.get(file).map(String::as_str), nonce);
+                let integrity = loaded.integrity.get(file).map(String::as_str);
+                let mut extra = extra_attributes(integrity, nonce);
+                // Unlike modules, stylesheets need an explicit CORS request for cross-origin integrity checks...
+                if !self.asset_url.is_empty() && integrity.is_some() {
+                    extra.push_str(r#" crossorigin="anonymous""#);
+                }
+
                 format!(r#"<link rel="stylesheet" href="{href}"{extra}>"#)
             })
             .chain(preloads.iter().filter(|file| !scripts.contains(file)).map(|file| {
@@ -321,9 +337,9 @@ window.__vite_plugin_react_preamble_installed__ = true
     fn asset(&self, file: &str) -> String {
         // Avoid `//file` for an empty build directory: browsers treat it as a URL on another host...
         if self.build_dir.is_empty() {
-            format!("/{file}")
+            format!("{}/{file}", self.asset_url)
         } else {
-            format!("/{}/{file}", self.build_dir)
+            format!("{}/{}/{file}", self.asset_url, self.build_dir)
         }
     }
 
@@ -697,6 +713,11 @@ mod tests {
             .join("\n"),
         );
 
+        let cdn = tags(&without_nonce.asset_url("https://cdn.example.com/shop/"));
+        assert!(cdn.contains(r#"href="https://cdn.example.com/shop/build/assets/app.css" integrity="sha384-appcss" crossorigin="anonymous""#));
+        assert!(cdn.contains(r#"href="https://cdn.example.com/shop/build/assets/vendor.js""#));
+        assert!(cdn.contains(r#"src="https://cdn.example.com/shop/build/assets/app.js""#));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -712,7 +733,9 @@ mod tests {
         token.push_str(&pid.to_string());
         let escaped = format!("{pid}&quot;{pid}");
 
-        let vite = Vite::with_public_dir(&dir).csp_nonce(&token);
+        let vite = Vite::with_public_dir(&dir)
+            .asset_url("https://cdn.example.com")
+            .csp_nonce(&token);
         let tags = vite.tags(["resources/css/app.css", "resources/js/app.tsx"]);
         let refresh = vite.react_refresh();
 

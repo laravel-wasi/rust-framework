@@ -110,11 +110,7 @@ impl Connection {
     ///
     /// Fails when a command fails, or the results don't decode as `T`.
     pub async fn transaction<T: FromRedisValue>(&self, commands: impl FnOnce(&mut Pipeline)) -> Result<T> {
-        let mut transaction = ::redis::pipe();
-        transaction.atomic();
-        commands(&mut transaction);
-
-        Ok(transaction.query_async(&mut self.clone()).await?)
+        self.pipeline(|pipeline| commands(pipeline.atomic())).await
     }
 
     /// Send commands in one round trip, and return their results. Redis runs them in order, but may run other
@@ -308,7 +304,7 @@ impl ConnectionLike for Connection {
             }
         };
 
-        self.traced(Some(cmd), 1, send, error_of)
+        self.traced(Some(cmd), 1, send, server_error)
     }
 
     fn req_packed_commands<'a>(
@@ -319,9 +315,8 @@ impl ConnectionLike for Connection {
     ) -> RedisFuture<'a, Vec<Value>> {
         let send = self.0.target.send_pipeline(pipeline, offset, count);
 
-        self.traced(None, pipeline.len(), send, |replies| match replies {
-            Ok(replies) => replies.iter().find_map(server_error),
-            Err(error) => Some(failure(error)),
+        self.traced(None, pipeline.len(), send, |replies| {
+            replies.iter().find_map(server_error)
         })
     }
 
@@ -342,21 +337,23 @@ impl std::fmt::Debug for Connection {
 }
 
 impl Connection {
-    /// Run `send` in a span for the command, or for a pipeline when there's no command, then fail the span and
-    /// log the command with the error `error_of` finds in the reply.
+    /// Keep error messages in logs only. Redis can quote command arguments in them, so spans get just the summary.
     fn traced<'a, T: Send + 'a>(
         &'a self,
         cmd: Option<&'a Cmd>,
         commands: usize,
         send: impl Future<Output = RedisResult<T>> + Send + 'a,
-        error_of: impl FnOnce(&RedisResult<T>) -> Option<(Summary, String)> + Send + 'a,
+        reply_error: impl FnOnce(&T) -> Option<(Summary, String)> + Send + 'a,
     ) -> RedisFuture<'a, T> {
         let span = self.span(cmd);
         let recorded = span.clone();
         let traced = async move {
             let started = Instant::now();
             let reply = send.await;
-            let error = error_of(&reply);
+            let error = match &reply {
+                Ok(value) => reply_error(value),
+                Err(error) => Some((summary(error.code()), error.to_string())),
+            };
             if let Some((summary, _)) = &error {
                 crate::foundation::telemetry::fail(&recorded, summary);
             }
@@ -383,7 +380,7 @@ impl Connection {
             db.operation.name = tracing::field::Empty,
         );
         if !span.is_disabled() {
-            let command = cmd.map_or_else(|| "PIPELINE".to_owned(), command_name);
+            let command = command_name(cmd);
             span.record("otel.name", command.as_str());
             span.record("sentry.name", command.as_str());
             span.record("db.operation.name", command.as_str());
@@ -392,14 +389,12 @@ impl Connection {
         span
     }
 
-    /// Log a command, or a pipeline when there's no command, at `debug`. Arguments are left out, since they may
-    /// hold secrets.
     fn log(&self, cmd: Option<&Cmd>, commands: usize, error: Option<(Summary, String)>, started: Instant) {
         if !tracing::enabled!(target: crate::foundation::telemetry::REDIS_TARGET, tracing::Level::DEBUG) {
             return;
         }
 
-        let command = cmd.map_or_else(|| "PIPELINE".to_owned(), command_name);
+        let command = command_name(cmd);
         let duration_ms = crate::foundation::telemetry::duration_ms(started.elapsed());
         match error {
             None => tracing::debug!(
@@ -427,19 +422,14 @@ impl Connection {
     }
 }
 
-fn command_name(cmd: &Cmd) -> String {
+fn command_name(cmd: Option<&Cmd>) -> String {
+    let Some(cmd) = cmd else {
+        return "PIPELINE".to_owned();
+    };
+
     match cmd.args_iter().next() {
         Some(Arg::Simple(name)) if !name.is_empty() => String::from_utf8_lossy(name).to_ascii_uppercase(),
         _ => "REDIS".to_owned(),
-    }
-}
-
-/// A failed reply's summary for its span, which never holds the error's message, since Redis can
-/// quote a command's arguments in it, and the message for the log.
-fn error_of(reply: &RedisResult<Value>) -> Option<(Summary, String)> {
-    match reply {
-        Ok(value) => server_error(value),
-        Err(error) => Some(failure(error)),
     }
 }
 
@@ -448,10 +438,6 @@ fn server_error(value: &Value) -> Option<(Summary, String)> {
         Value::ServerError(error) => Some((summary(Some(error.code())), error.to_string())),
         _ => None,
     }
-}
-
-fn failure(error: &RedisError) -> (Summary, String) {
-    (summary(error.code()), error.to_string())
 }
 
 inventory::submit! {

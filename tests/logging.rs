@@ -8,9 +8,7 @@ use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
 use serde_json::Value;
 
-use crate::support::{self, TempDir};
-
-pub(crate) use support::Lines;
+use crate::support::{Lines, TempDir};
 
 fn app(env: Env) -> Application {
     Application::configure()

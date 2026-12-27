@@ -532,11 +532,9 @@ impl<M: Searchable> Query<M> {
             Mode::Semantic | Mode::Hybrid => {
                 // The `discard` engine finds nothing, so it doesn't embed the terms...
                 let vector = match index.dimensions {
-                    Some(_) if !engine::discards() => {
-                        semantic::embed(&index, model, what, vec![self.terms.clone()], true)
-                            .await?
-                            .pop()
-                    }
+                    Some(_) if !engine::discards() => semantic::embed(&index, what, vec![self.terms.clone()], true)
+                        .await?
+                        .pop(),
                     _ => None,
                 };
                 let (text_weight, semantic_weight) = self.weights.unwrap_or((1.0, 1.0));
@@ -720,14 +718,17 @@ fn decode<M: Model>(keys: &[Json]) -> Result<Vec<M::Key>> {
 }
 
 fn decode_key<M: Model>(key: &Json) -> Result<M::Key> {
-    match serde_json::from_value(key.clone()) {
-        Ok(key) => Ok(key),
-        Err(error) => match key {
-            Json::String(text) => match serde_json::from_str::<Json>(text) {
-                Ok(number @ Json::Number(_)) => Ok(serde_json::from_value(number)?),
-                _ => Err(error.into()),
-            },
-            _ => Err(error.into()),
-        },
+    let error = match serde_json::from_value(key.clone()) {
+        Ok(key) => return Ok(key),
+        Err(error) => error,
+    };
+
+    // Some engines return numeric keys as strings...
+    if let Json::String(text) = key
+        && let Ok(number @ Json::Number(_)) = serde_json::from_str(text)
+    {
+        return Ok(serde_json::from_value(number)?);
     }
+
+    Err(error.into())
 }

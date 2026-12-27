@@ -40,6 +40,13 @@ impl Entry {
     fn is_live(&self, now: SystemTime) -> bool {
         self.expires_at.is_none_or(|expires_at| expires_at > now)
     }
+
+    fn increment(&mut self, key: &str, by: i64) -> Result<i64> {
+        let value = add_to_integer(key, &self.value, by)?;
+        self.value = value.to_string();
+
+        Ok(value)
+    }
 }
 
 impl Entries {
@@ -101,15 +108,11 @@ impl Store for MemoryStore {
 
     async fn increment(&self, key: &str, by: i64) -> Result<Option<i64>> {
         let now = crate::clock::system_now();
-        let mut entries = self.entries();
-        let Some(entry) = entries.live(key, now) else {
-            return Ok(None);
-        };
 
-        let value = add_to_integer(key, &entry.value, by)?;
-        entry.value = value.to_string();
-
-        Ok(Some(value))
+        self.entries()
+            .live(key, now)
+            .map(|entry| entry.increment(key, by))
+            .transpose()
     }
 
     async fn forget(&self, key: &str) -> Result<bool> {
@@ -132,9 +135,7 @@ impl Store for MemoryStore {
         let now = crate::clock::system_now();
         let mut entries = self.entries();
         if let Some(entry) = entries.live(key, now) {
-            let value = add_to_integer(key, &entry.value, by)?;
-            entry.value = value.to_string();
-            return Ok(value);
+            return entry.increment(key, by);
         }
 
         entries.insert(key, by.to_string(), ttl, now);

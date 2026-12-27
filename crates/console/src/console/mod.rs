@@ -11,6 +11,7 @@ use tracing::Instrument;
 
 use crate::context::{Context, Internals};
 use crate::error::Result;
+use crate::errors::cloud::{self, Execution};
 use crate::errors::panic::catch_quietly;
 use crate::time::{Span, ToSpan};
 
@@ -118,9 +119,10 @@ pub use clap;
 ///
 /// `isolatable` adds `--isolated[=<CODE>]` to skip a run when another instance holds the
 /// command's cache lock. Use `isolated` to take the lock even without the flag. A skipped run
-/// exits with `CODE`, or `isolated_exit_code` (default `0`). A command struct can define
-/// [`isolatable_id`](Command::isolatable_id) and [`isolation_lock_expires_at`](Command::isolation_lock_expires_at)
-/// alongside `handle` to customize the lock.
+/// exits with `CODE`, or `isolated_exit_code` (default `0`). Set `isolated_for = 10.minutes()`
+/// to change how long the lock survives if the command stops without releasing it (default one
+/// hour). A command struct can define [`isolatable_id`](Command::isolatable_id) and
+/// [`isolated_for`](Command::isolated_for) alongside `handle` to choose the lock from its arguments.
 ///
 /// ```
 /// use laravel::console::command;
@@ -204,7 +206,7 @@ pub trait Command: clap::Parser + Send + 'static {
     }
 
     /// How long the lock survives if the command stops without releasing it.
-    fn isolation_lock_expires_at(&self) -> Span {
+    fn isolated_for(&self) -> Span {
         1.hour()
     }
 
@@ -266,6 +268,17 @@ pub fn command_span(context: &Context) -> tracing::Span {
         .get()
         .cloned()
         .unwrap_or_else(tracing::Span::none)
+}
+
+fn record(context: &Context, root: &clap::Command, matches: &clap::ArgMatches) {
+    let config = context.config();
+    if let Some(monitoring) = &config.cloud.error_monitoring
+        && let Some(name) = matches.subcommand_name()
+    {
+        let line = arguments::command_line(root, matches, &monitoring.redact_command_input_fields);
+        let execution = Execution::command(config, name.to_owned(), line);
+        let _ = context.local::<cloud::Running>().0.set(Arc::new(execution));
+    }
 }
 
 /// What a command function or a command struct's `handle` method may return.
@@ -339,7 +352,7 @@ async fn run_command<C: Command>(name: &str, matches: clap::ArgMatches, console:
         key.push(':');
         key.push_str(&id);
     }
-    let lock = crate::cache::lock(&key, command.isolation_lock_expires_at())?;
+    let lock = crate::cache::lock(&key, command.isolated_for())?;
     if let Some(code) = lock.get(|| handle(name, command, console)).await? {
         return Ok(code);
     }
@@ -532,6 +545,10 @@ pub trait CommandsInternals {
     /// Returns an error describing the first conflict or invalid command definition.
     fn validate(&self) -> Result<(), String>;
 
+    /// Records the command for error reports when the application fails to boot, so
+    /// [`run`](Self::run) never records it.
+    fn record(&self, program: OsString, arguments: Vec<OsString>);
+
     /// Parse `arguments` and execute the matched command.
     ///
     /// # Errors
@@ -602,6 +619,13 @@ impl CommandsInternals for Commands {
         catch_quietly(|| self.definition().debug_assert())
     }
 
+    fn record(&self, program: OsString, arguments: Vec<OsString>) {
+        let mut root = arguments::with_local_verbosity(self.definition());
+        if let Ok(matches) = root.try_get_matches_from_mut(std::iter::once(program).chain(arguments)) {
+            record(&Context::expect("console command execution"), &root, &matches);
+        }
+    }
+
     async fn run(&self, program: OsString, arguments: Vec<OsString>, console: &mut Console) -> Result<u8> {
         let definition = self.definition();
         let mut root = arguments::with_local_verbosity(definition.clone());
@@ -633,12 +657,14 @@ impl CommandsInternals for Commands {
             console.disable_interaction();
         }
 
+        let context = Context::expect("console command execution");
+        record(&context, &root, &matches);
+
         let (name, matches) = matches.remove_subcommand().expect("a subcommand is required");
         let registered = &self.registered[&name];
         let mut definition = definition.bin_name(bin_name);
         definition.build();
 
-        let context = Context::expect("console command execution");
         let running = context.local::<Running>();
         let _ = running.definition.set(definition);
 

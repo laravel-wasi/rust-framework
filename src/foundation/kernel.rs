@@ -20,7 +20,7 @@ use super::telemetry::REQUEST_TARGET;
 use crate::context::{App, Context, CutOff, InContext, Internals, LazyOrigin, RequestState};
 use crate::errors::{Handled, ResponseBoundary};
 use crate::http::middleware::TrustProxies;
-use crate::http::request::lazy_origin;
+use crate::http::request::{client_ip, lazy_origin};
 use crate::http::request_id::{self, RequestIdInternals};
 use crate::http::{ChainLayer, RequestId, call_next};
 use crate::session::Flash;
@@ -474,7 +474,11 @@ impl Kernel {
 
         Context::new(
             Arc::clone(&self.app),
-            Some(RequestState::new(request, origin).with_id(id.as_header_value())),
+            Some(
+                RequestState::new(request, origin)
+                    .with_id(id.as_header_value())
+                    .with_client_ip(client_ip(request.extensions())),
+            ),
         )
     }
 }

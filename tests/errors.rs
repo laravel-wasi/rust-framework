@@ -5,16 +5,17 @@ use anyhow::Context;
 
 use laravel::Application;
 use laravel::config::{Config, Env};
+use laravel::console::clap;
 use laravel::errors::Errors;
-use laravel::foundation::ServiceProvider;
+use laravel::foundation::{ApplicationBuilder, ServiceProvider};
 use laravel::http::{File, Request, StatusCode, header};
 use laravel::routing::{Params, Router};
-use laravel::testing::MakesHttpRequests;
+use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel::validation::InvalidInput;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::support::{TempDir, WithDir};
+use crate::support::{Lines, TempDir, WithDir};
 
 use self::refunds::Refund;
 
@@ -449,7 +450,7 @@ async fn failures_can_be_reported_without_failing_the_request() {
 
 #[test]
 fn reporting_outside_the_application_logs_the_error() {
-    let (lines, _guard) = crate::support::Lines::capture();
+    let (lines, _guard) = Lines::capture();
 
     laravel::report(std::io::Error::other("no application here"));
 
@@ -671,6 +672,25 @@ fn fallback_injection_routes(route: &mut Router) {
     route.fallback(injected_handler);
 }
 
+async fn assert_error_location(app: &Application, path: &str, message: &str, line: u32) {
+    let (logs, _guard) = Lines::capture();
+    app.get(path)
+        .await
+        .assert_internal_server_error()
+        .assert_see(message)
+        .assert_see_html(&format!(
+            r#"aria-current="true"><span class="line-number">{line}</span>"#
+        ));
+
+    let log = logs.report();
+    let location = log["fields"]["location"].as_str().unwrap();
+    assert!(location.starts_with(&format!("tests/errors.rs:{line}:")), "{log}");
+
+    let json = app.get(path).header("accept", "application/json").await.json();
+    assert_eq!(json["file"], "tests/errors.rs", "{path}");
+    assert_eq!(json["line"], line, "{path}");
+}
+
 #[tokio::test]
 async fn missing_services_point_to_the_application_call() {
     let factory_line = line!() + 1;
@@ -700,22 +720,7 @@ async fn missing_services_point_to_the_application_call() {
         ("/injected-resource", RESOURCE_INJECTION_LINE),
         ("/fallback", FALLBACK_INJECTION_LINE),
     ] {
-        let (logs, _guard) = crate::logging::Lines::capture();
-        app.get(path)
-            .await
-            .assert_internal_server_error()
-            .assert_see("MissingGateway")
-            .assert_see_html(&format!(
-                r#"aria-current="true"><span class="line-number">{line}</span>"#
-            ));
-
-        let log = logs.report();
-        let location = log["fields"]["location"].as_str().unwrap();
-        assert!(location.starts_with(&format!("tests/errors.rs:{line}:")), "{log}");
-
-        let json = app.get(path).header("accept", "application/json").await.json();
-        assert_eq!(json["file"], "tests/errors.rs");
-        assert_eq!(json["line"], line);
+        assert_error_location(&app, path, "MissingGateway", line).await;
     }
 
     for path in ["/factory", "/factory-explicit"] {
@@ -755,17 +760,7 @@ async fn missing_views_point_to_where_the_view_was_created() {
         ("/missing-view", MISSING_VIEW_LINE),
         ("/view-shortcut", MISSING_VIEW_ROUTE_LINE),
     ] {
-        app.get(path)
-            .await
-            .assert_internal_server_error()
-            .assert_see("missing-diagnostic-page")
-            .assert_see_html(&format!(
-                r#"aria-current="true"><span class="line-number">{line}</span>"#
-            ));
-
-        let json = app.get(path).header("accept", "application/json").await.json();
-        assert_eq!(json["file"], "tests/errors.rs");
-        assert_eq!(json["line"], line);
+        assert_error_location(&app, path, "missing-diagnostic-page", line).await;
     }
 }
 
@@ -803,22 +798,8 @@ async fn undefined_database_connections_point_to_the_application_call() {
         ("/named", named_line, "missing-analytics"),
         ("/default", default_line, "missing-default"),
     ] {
-        let (logs, _guard) = crate::logging::Lines::capture();
-        app.get(path)
-            .await
-            .assert_internal_server_error()
-            .assert_see(&format!("database connection `{name}` isn't defined"))
-            .assert_see_html(&format!(
-                r#"aria-current="true"><span class="line-number">{line}</span>"#
-            ));
-
-        let log = logs.report();
-        let location = log["fields"]["location"].as_str().unwrap();
-        assert!(location.starts_with(&format!("tests/errors.rs:{line}:")), "{log}");
-
-        let json = app.get(path).header("accept", "application/json").await.json();
-        assert_eq!(json["file"], "tests/errors.rs");
-        assert_eq!(json["line"], line);
+        let message = format!("database connection `{name}` isn't defined");
+        assert_error_location(&app, path, &message, line).await;
     }
 }
 
@@ -1546,6 +1527,352 @@ async fn a_reporter_that_panics_doesnt_stop_the_response() {
         .assert_see("no recommendations today");
 }
 
+const CHARGE_ORDER_LINE: u32 = line!() + 3;
+async fn charge_order() -> laravel::Result<&'static str> {
+    laravel::context::add("tenant", "acme");
+    Err(laravel::Error::from(std::io::Error::other("gateway timed out")).context("charge failed"))
+}
+
+async fn recover() -> &'static str {
+    laravel::report(std::io::Error::other("cache offline"));
+    "recovered"
+}
+
+/// An application that Laravel Cloud monitors with `settings`, and the lines its socket receives.
+fn monitored(settings: &str) -> (ApplicationBuilder, Arc<Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = format!("tcp://{}", listener.local_addr().unwrap());
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&lines);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let received = Arc::clone(&received);
+            std::thread::spawn(move || {
+                for line in BufReader::new(stream.unwrap()).lines() {
+                    received.lock().unwrap().push(line.unwrap());
+                }
+            });
+        }
+    });
+
+    let app = Application::configure().replace_env(Env::from_iter([
+        ("APP_DEBUG", "false"),
+        ("LARAVEL_CLOUD_LOG_SOCKET", socket.as_str()),
+        ("LARAVEL_CLOUD_ERROR_MONITORING", settings),
+        (
+            "LARAVEL_CLOUD_COMMAND_UUID",
+            "comm-0197d1b0-7e5c-7a1f-9c43-2b6f0e8d4a11",
+        ),
+        ("APP_KEY", "base64:a2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2s="),
+    ]));
+
+    (app, lines)
+}
+
+fn monitored_app(settings: &str) -> (Application, Arc<Mutex<Vec<String>>>) {
+    let (app, lines) = monitored(settings);
+    let app = app
+        .with_routing(|routing, _| {
+            routing
+                .routes(|route: &mut Router| {
+                    route.post("/orders/{order}", charge_order);
+                    route.get("/recover", recover);
+                })
+                .web(|route: &mut Router| {
+                    route.get("/oversized-session", |session: laravel::session::Session| async move {
+                        session.put("notes", "x".repeat(5000));
+                        "saved"
+                    });
+                });
+        })
+        .create();
+
+    (app, lines)
+}
+
+/// The first `count` lines a socket received, once it has.
+fn received(lines: &Mutex<Vec<String>>, count: usize) -> Vec<serde_json::Value> {
+    for _ in 0..500 {
+        let lines = lines.lock().unwrap();
+        if lines.len() >= count {
+            assert!(
+                lines.iter().all(|line| line.starts_with(r#"{"_cloud_event":"error","#)),
+                "{lines:#?}"
+            );
+            return lines.iter().map(|line| serde_json::from_str(line).unwrap()).collect();
+        }
+        drop(lines);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the socket received {:#?}", lines.lock().unwrap());
+}
+
+#[tokio::test]
+async fn laravel_cloud_receives_reported_errors_with_their_request() {
+    let (app, lines) = monitored_app(r#"{"stop":false,"redact_headers":["Authorization"]}"#);
+    let (logs, _guard) = Lines::capture();
+
+    app.post("/orders/7?coupon=spring")
+        .with_ip([203, 0, 113, 7])
+        .header("authorization", "Bearer secret-token")
+        .header("cloud-request-id", "0197d1b0-7e5c-7a1f-9c43-2b6f0e8d4a11")
+        .await
+        .assert_internal_server_error();
+    app.get("/recover").await.assert_ok();
+
+    let events = received(&lines, 2);
+    let failed = &events[0];
+    assert_eq!(
+        failed.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [
+            "_cloud_event",
+            "id",
+            "timestamp",
+            "laravel_context",
+            "trace_id",
+            "execution_type",
+            "execution_context",
+            "user_id",
+            "handled",
+            "type",
+            "message",
+            "trace"
+        ]
+    );
+    assert_eq!(failed["type"], type_name::<std::io::Error>());
+    assert_eq!(failed["message"], "charge failed");
+    assert_eq!(failed["trace"][0]["file"], "tests/errors.rs", "{failed:#}");
+    assert_eq!(failed["trace"][0]["in_app"], true);
+    assert_eq!(failed["trace"][0]["line"], CHARGE_ORDER_LINE);
+    assert!(
+        failed["trace"][0]["function"]
+            .as_str()
+            .unwrap()
+            .contains("charge_order"),
+        "{failed:#}"
+    );
+    assert_eq!(failed["handled"], false);
+    assert_eq!(failed["laravel_context"], json!({ "tenant": "acme" }));
+    assert_eq!(failed["trace_id"], "0197d1b0-7e5c-7a1f-9c43-2b6f0e8d4a11");
+    assert_eq!(failed["execution_type"], "request");
+    let request = &failed["execution_context"];
+    assert_eq!(request["method"], "POST");
+    assert_eq!(request["url"], "http://localhost/orders/7?coupon=spring");
+    assert_eq!(request["ip"], "203.0.113.7");
+    assert_eq!(
+        request["route"],
+        json!({
+            "path": "/orders/{order}",
+            "methods": ["POST"],
+            "domain": null,
+            "action": format!("{}::charge_order", module_path!()),
+        }),
+        "{request:#}"
+    );
+    assert_eq!(
+        request["headers"]["authorization"],
+        json!(["Bearer [12 bytes redacted]"])
+    );
+    assert_eq!(
+        request["headers"]["cloud-request-id"],
+        json!(["0197d1b0-7e5c-7a1f-9c43-2b6f0e8d4a11"])
+    );
+
+    let recovered = &events[1];
+    assert_eq!(recovered["message"], "cache offline");
+    assert_eq!(recovered["handled"], true);
+
+    assert_eq!(logs.report()["fields"]["message"], "charge failed: gateway timed out");
+}
+
+#[tokio::test]
+async fn errors_laravel_reports_by_itself_reach_laravel_cloud_as_unhandled() {
+    let (app, lines) = monitored_app("{}");
+
+    // Browsers ignore a session cookie this large, so Laravel reports it and still responds...
+    app.get("/oversized-session").await.assert_ok();
+
+    let event = &received(&lines, 1)[0];
+    assert!(
+        event["message"].as_str().unwrap().contains("session cookie"),
+        "{event:#}"
+    );
+    assert_eq!(event["handled"], false, "{event:#}");
+}
+
+#[derive(clap::Parser)]
+#[command(name = "orders:import")]
+struct ImportOrders {
+    file: String,
+    #[arg(long)]
+    api_token: Option<String>,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    interrupt: bool,
+}
+
+#[laravel::console::command]
+impl ImportOrders {
+    async fn handle(self) -> laravel::Result<()> {
+        laravel::report(std::io::Error::other("one order skipped"));
+        assert!(!self.interrupt, "the import was interrupted");
+
+        Err(std::io::Error::other("the file is empty").into())
+    }
+}
+
+#[tokio::test]
+async fn laravel_cloud_receives_command_errors_and_panics_with_their_redacted_command_line() {
+    let (app, lines) = monitored(r#"{"redact_command_input_fields":["api_token"]}"#);
+    let app = app
+        .with_commands(|commands, _| {
+            commands.add::<ImportOrders>();
+        })
+        .create();
+
+    app.command("orders:import 'may orders.csv' --api-token=s3cr3t --dry-run")
+        .await
+        .assert_failed();
+    app.command("orders:import june.csv --interrupt").await.assert_failed();
+
+    let events = received(&lines, 4);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| (
+                // A panic's message starts with where it panicked...
+                event["message"].as_str().unwrap().rsplit(": ").next().unwrap(),
+                event["handled"].as_bool().unwrap(),
+                event["execution_context"]["command"].as_str().unwrap(),
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "one order skipped",
+                true,
+                "app orders:import 'may orders.csv' --api-token=[6 bytes redacted] --dry-run"
+            ),
+            (
+                "the file is empty",
+                false,
+                "app orders:import 'may orders.csv' --api-token=[6 bytes redacted] --dry-run"
+            ),
+            ("one order skipped", true, "app orders:import june.csv --interrupt"),
+            (
+                "the import was interrupted",
+                false,
+                "app orders:import june.csv --interrupt"
+            ),
+        ]
+    );
+    for event in &events {
+        assert_eq!(event["execution_type"], "command", "{event:#}");
+        assert_eq!(event["execution_context"]["name"], "orders:import");
+        assert_eq!(event["trace_id"], "0197d1b0-7e5c-7a1f-9c43-2b6f0e8d4a11");
+        let started = event["execution_context"]["timestamp"].as_str().unwrap();
+        let failed = event["timestamp"].as_str().unwrap();
+        assert!(started.len() == failed.len() && started <= failed, "{event:#}");
+    }
+}
+
+#[tokio::test]
+async fn a_command_whose_application_fails_to_boot_reaches_laravel_cloud_with_its_command_line() {
+    let (app, lines) = monitored("{}");
+    let app = app
+        .with_commands(|commands, _| {
+            commands.add::<ImportOrders>();
+        })
+        .booted(|_| async { Err::<(), _>(laravel::Error::from(std::io::Error::other("no license"))) })
+        .create();
+
+    app.command("orders:import may.csv").await.assert_failed();
+
+    let event = &received(&lines, 1)[0];
+    assert_eq!(event["execution_type"], "command", "{event:#}");
+    assert_eq!(event["execution_context"]["command"], "app orders:import may.csv");
+}
+
+#[tokio::test]
+async fn work_that_a_command_runs_in_a_context_of_its_own_doesnt_report_as_the_command() {
+    let (app, lines) = monitored("{}");
+    let app = app
+        .with_schedule(|schedule, _| {
+            schedule
+                .call(|| async { Err::<(), _>(laravel::Error::from(std::io::Error::other("no backup disk"))) })
+                .every_minute();
+        })
+        .create();
+
+    app.command("schedule:run").await.assert_failed();
+
+    let event = &received(&lines, 1)[0];
+    assert_eq!(event["message"], "no backup disk");
+    assert_eq!(event["execution_type"], json!(null), "{event:#}");
+}
+
+#[tokio::test]
+async fn laravel_cloud_stops_errors_it_receives_from_being_logged() {
+    let (app, lines) = monitored_app("{}");
+    let (logs, _guard) = Lines::capture();
+
+    app.post("/orders/7").await.assert_internal_server_error();
+
+    assert_eq!(received(&lines, 1)[0]["message"], "charge failed");
+    assert!(
+        logs.json().iter().all(|line| line["target"] != "laravel::errors"),
+        "{:#?}",
+        logs.json()
+    );
+}
+
+#[test]
+fn laravel_cloud_receives_an_error_reported_just_before_the_process_exits() {
+    use std::io::Read;
+
+    if let Ok(socket) = std::env::var("LARAVEL_TEST_CLOUD_ERRORS_SOCKET") {
+        let app = Application::configure()
+            .replace_env(Env::from_iter([
+                ("LARAVEL_CLOUD_LOG_SOCKET", socket.as_str()),
+                ("LARAVEL_CLOUD_ERROR_MONITORING", "{}"),
+            ]))
+            .create();
+        tokio::runtime::Runtime::new().unwrap().block_on(app.scope(async || {
+            // Larger than the socket's buffers, so the write waits for the other side to read...
+            laravel::report(laravel::Error::msg("x".repeat(32 << 20)));
+        }));
+        drop(app);
+        std::process::exit(0);
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut process = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "errors::laravel_cloud_receives_an_error_reported_just_before_the_process_exits",
+        ])
+        .env(
+            "LARAVEL_TEST_CLOUD_ERRORS_SOCKET",
+            format!("tcp://{}", listener.local_addr().unwrap()),
+        )
+        .spawn()
+        .unwrap();
+
+    let (mut stream, _) = listener.accept().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut received = Vec::new();
+    stream.read_to_end(&mut received).unwrap();
+
+    assert!(process.wait().unwrap().success());
+    assert!(
+        received.ends_with(b"}\n"),
+        "the event is cut off after {} bytes",
+        received.len()
+    );
+}
+
 const CSP_NONCE: &str = "r4nd0m-n0nce";
 
 #[laravel::http::middleware]
@@ -1694,6 +2021,11 @@ async fn error_frames_fall_back_to_caller_location_without_debug_or_backtraces()
     assert!(frame.in_app);
 }
 
+const OUTAGE_LINE: u32 = line!() + 2;
+async fn production_outage() -> laravel::Result<&'static str> {
+    Err(laravel::Error::msg("production outage"))
+}
+
 #[tokio::test]
 async fn capture_backtraces_captures_frames_for_server_errors_and_panics_outside_debug_mode() {
     type Reported = Vec<(String, Vec<laravel::errors::Frame>)>;
@@ -1705,10 +2037,8 @@ async fn capture_backtraces_captures_frames_for_server_errors_and_panics_outside
         .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
         .with_routing(|routing, _| {
             routing.routes(|route: &mut Router| {
-                route.get("/fail", || async {
-                    Err::<&str, _>(laravel::Error::msg("production outage"))
-                });
-                route.get("/panic", panicking_handler);
+                route.get("/fail", production_outage);
+                route.get("/panic", show_report);
             });
         })
         .with_errors(move |errors, _| {
@@ -1727,7 +2057,7 @@ async fn capture_backtraces_captures_frames_for_server_errors_and_panics_outside
         .await
         .assert_internal_server_error()
         .assert_see("Server Error")
-        .assert_dont_see("boom");
+        .assert_dont_see("the report exists");
 
     let reported = reported.lock().unwrap();
     assert_eq!(reported.len(), 2);
@@ -1738,14 +2068,7 @@ async fn capture_backtraces_captures_frames_for_server_errors_and_panics_outside
         fail_frames.len() > 1,
         "expected full backtrace frames, got {fail_frames:?}"
     );
-    assert!(
-        fail_frames[0]
-            .file
-            .as_deref()
-            .is_none_or(|file| !file.starts_with("backtrace-") && !file.ends_with("crates/core/src/error.rs")),
-        "leading capture frames should be trimmed: {:?}",
-        fail_frames[0]
-    );
+    assert_eq!(fail_frames[0].line, Some(OUTAGE_LINE), "{:?}", fail_frames[0]);
     assert!(
         fail_frames.iter().any(|frame| {
             frame.in_app
@@ -1766,20 +2089,13 @@ async fn capture_backtraces_captures_frames_for_server_errors_and_panics_outside
     );
 
     let (panic_msg, panic_frames) = &reported[1];
-    assert!(panic_msg.contains("boom"), "{panic_msg}");
+    assert!(panic_msg.contains("the report exists"), "{panic_msg}");
     assert!(
         panic_frames.len() > 1,
         "expected full backtrace frames for panic, got {panic_frames:?}"
     );
-    assert!(
-        panic_frames[0].in_app
-            && panic_frames[0]
-                .file
-                .as_deref()
-                .is_some_and(|file| file.ends_with("tests/errors.rs")),
-        "panic trace should start at the panicking handler, not panic-hook machinery: {:?}",
-        panic_frames[0]
-    );
+    assert!(panic_frames[0].in_app, "{:?}", panic_frames[0]);
+    assert_eq!(panic_frames[0].line, Some(PANIC_LINE), "{:?}", panic_frames[0]);
 }
 
 fn has_symbol_hash(name: &str) -> bool {

@@ -79,6 +79,24 @@ fn borrowed_index_columns_keep_the_conventional_name() {
 }
 
 #[test]
+fn constrained_uses_the_same_english_table_names_as_models() {
+    for (column, target) in [
+        ("medium_id", "media"),
+        ("feedback_id", "feedback"),
+        ("camera_lens_id", "camera_lenses"),
+    ] {
+        assert_eq!(
+            sql(&sqlite().schema().create("notes", |table| {
+                table.foreign_id(column).constrained();
+            })),
+            [format!(
+                "create table `notes` (`{column}` integer not null, constraint `notes_{column}_foreign` foreign key (`{column}`) references `{target}` (`id`))"
+            )]
+        );
+    }
+}
+
+#[test]
 fn creating_a_table_compiles_for_sqlite() {
     assert_eq!(
         sql(&sqlite().schema().create("posts", posts)),
@@ -191,9 +209,40 @@ fn column_types_compile_for_postgres() {
     assert_eq!(
         sql(&postgres().schema().create("types", types)),
         [
-            r#"create table "types" ("a" serial not null primary key, "b" smallint not null, "c" smallint not null, "d" integer not null, "e" bigint not null, "f" float(53) not null, "g" double precision not null, "h" char(2) not null, "i" text not null, "j" text not null, "k" text not null, "l" varchar(255) check ("l" in (E'x', E'y')) not null, "m" jsonb not null, "n" date not null, "o" timestamp(3) without time zone not null, "p" timestamp(6) without time zone not null, "q" time(6) without time zone not null, "r" time(6) with time zone not null, "s" timestamp(6) with time zone not null, "t" integer not null, "u" bytea not null, "v" bytea not null, "w" uuid not null, "x" varchar(26) not null, "y" varchar(45) not null, "z" varchar(17) not null, "aa" uuid not null, "ab" bytea not null, "taggable_type" varchar(255) not null, "taggable_id" bigint not null, "remember_token" varchar(100) null)"#,
+            r#"create table "types" ("a" serial not null primary key, "b" smallint not null, "c" smallint not null, "d" integer not null, "e" bigint not null, "f" float(53) not null, "g" double precision not null, "h" char(2) not null, "i" text not null, "j" text not null, "k" text not null, "l" varchar(255) check ("l" in (E'x', E'y')) not null, "m" jsonb not null, "n" date not null, "o" timestamp(3) without time zone not null, "p" timestamp(6) without time zone not null, "q" time(6) without time zone not null, "r" time(6) with time zone not null, "s" timestamp(6) with time zone not null, "t" integer not null, "u" bytea not null, "v" bytea not null, "w" uuid not null, "x" varchar(26) not null, "y" inet not null, "z" varchar(17) not null, "aa" uuid not null, "ab" bytea not null, "taggable_type" varchar(255) not null, "taggable_id" bigint not null, "remember_token" varchar(100) null)"#,
             r#"create index "types_taggable_type_taggable_id_index" on "types" ("taggable_type", "taggable_id")"#,
         ]
+    );
+}
+
+#[cfg(all(feature = "database-postgres", feature = "database-mysql"))]
+#[test]
+fn raw_columns_write_their_type_into_the_statement() {
+    let change = |table: &mut Blueprint| {
+        table.raw_column("path", "varchar(40)").nullable();
+        table.raw_column("code", "varchar(8)").default("none").change();
+    };
+
+    assert_eq!(
+        sql(&postgres().schema().alter("posts", change)),
+        [
+            r#"alter table "posts" add column "path" varchar(40) null"#,
+            r#"alter table "posts" alter column "code" type varchar(8), alter column "code" set not null, alter column "code" drop default, alter column "code" set default E'none'"#,
+            r#"comment on column "posts"."code" is null"#,
+        ]
+    );
+    assert_eq!(
+        sql(&mysql().schema().alter("posts", change)),
+        [
+            "alter table `posts` add `path` varchar(40) null",
+            "alter table `posts` modify `code` varchar(8) not null default _utf8mb4 X'6e6f6e65'",
+        ]
+    );
+    assert_eq!(
+        sql(&sqlite().schema().create("posts", |table| {
+            table.raw_column("path", "varchar(40)");
+        })),
+        ["create table `posts` (`path` varchar(40) not null)"]
     );
 }
 
@@ -1547,7 +1596,7 @@ async fn ulid_lookups_use_the_columns_index_on_postgres() -> laravel::Result<()>
 async fn column_values_round_trip(db: Connection) -> laravel::Result<()> {
     use laravel::numeric::Decimal;
     use laravel::time::Timestamp;
-    use laravel::time::civil::DateTime;
+    use laravel::time::civil::{DateTime, Time};
     use std::net::IpAddr;
 
     db.schema().drop_if_exists("sb_values").await?;
@@ -1558,12 +1607,16 @@ async fn column_values_round_trip(db: Connection) -> laravel::Result<()> {
             table.timestamp("ends_at");
             table.timestamps();
             table.timestamp_tz("checked_at");
+            table.time("opens_at");
+            table.time_tz("closes_at");
             table.uuid("token");
             table.ip_address("ip");
+            table.string("legacy_ip").length(45);
             table.mac_address("mac");
         })
         .await?;
     let at: Timestamp = "2026-11-02T13:45:10Z".parse()?;
+    let (opens_at, closes_at): (Time, Time) = ("09:00:00".parse()?, "17:30:00.25".parse()?);
     db.table("sb_values")
         .insert(values! {
             price: "19.99".parse::<Decimal>()?,
@@ -1572,8 +1625,11 @@ async fn column_values_round_trip(db: Connection) -> laravel::Result<()> {
             created_at: at,
             updated_at: at,
             checked_at: at,
+            opens_at: opens_at,
+            closes_at: closes_at,
             token: "67e55044-10b1-426f-9247-bb680e5fe0c8".parse::<uuid::Uuid>()?,
             ip: "192.168.1.1".parse::<IpAddr>()?,
+            legacy_ip: "2001:db8::1",
             mac: "00:1b:44:11:3a:b7",
         })
         .await?;
@@ -1587,12 +1643,17 @@ async fn column_values_round_trip(db: Connection) -> laravel::Result<()> {
         assert_eq!(row().value::<Timestamp>(column).await?, Some(at), "{column}");
         assert_eq!(row().value::<DateTime>(column).await?, Some(civil), "{column}");
     }
+    assert_eq!(row().value::<Time>("opens_at").await?, Some(opens_at));
+    assert_eq!(row().value::<Time>("closes_at").await?, Some(closes_at));
     assert_eq!(
         row().value::<String>("token").await?.as_deref(),
         Some("67e55044-10b1-426f-9247-bb680e5fe0c8")
     );
     assert_eq!(row().value::<IpAddr>("ip").await?, Some("192.168.1.1".parse()?));
-    assert_eq!(row().value::<String>("ip").await?.as_deref(), Some("192.168.1.1"));
+    assert_eq!(row().value::<IpAddr>("legacy_ip").await?, Some("2001:db8::1".parse()?));
+    if db.driver() != Driver::Postgres {
+        assert_eq!(row().value::<String>("ip").await?.as_deref(), Some("192.168.1.1"));
+    }
     assert_eq!(
         row().value::<String>("mac").await?.as_deref(),
         Some("00:1b:44:11:3a:b7")

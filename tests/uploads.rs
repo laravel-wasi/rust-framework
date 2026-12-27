@@ -1064,34 +1064,22 @@ async fn multipart_rejects_oversized_part_headers_field_names_and_empty_parts() 
     let boundary = "----boundary";
     let content_type = format!("multipart/form-data; boundary={boundary}");
 
-    // 1. Part header over the 16 KB per-part limit is rejected with 413.
     let huge_header = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"ok\"\r\nX-Junk: {}\r\n\r\nhi\r\n--{boundary}--\r\n",
         "x".repeat(20 * 1024)
     );
-    app.post("/api/upload")
-        .header("content-type", &content_type)
-        .body(huge_header)
-        .await
-        .assert_status(413);
-
-    // 2. Field names count toward `LimitBody` (1024 bytes).
     let huge_name = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n1\r\n--{boundary}--\r\n",
         "k".repeat(2048)
     );
-    app.post("/api/upload")
-        .header("content-type", &content_type)
-        .body(huge_name)
-        .await
-        .assert_status(413);
-
-    // 3. Unbounded unnamed parts are capped by `max_fields`.
     let part = format!("--{boundary}\r\nContent-Disposition: form-data\r\n\r\n\r\n");
     let many_unnamed = format!("{}--{boundary}--\r\n", part.repeat(100));
-    app.post("/api/upload")
-        .header("content-type", &content_type)
-        .body(many_unnamed)
-        .await
-        .assert_status(413);
+
+    for body in [huge_header, huge_name, many_unnamed] {
+        app.post("/api/upload")
+            .header("content-type", &content_type)
+            .body(body)
+            .await
+            .assert_status(413);
+    }
 }

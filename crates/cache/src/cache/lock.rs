@@ -378,9 +378,7 @@ impl Drop for ReleaseOnDrop<'_> {
         }
         let lock = self.lock.clone();
 
-        // The future was dropped mid-callback, so release in the background, under its context...
-        // Admit until the shutdown cut-off so a lock dropped during graceful shutdown isn't left
-        // held until its TTL expires...
+        // Admit releases until the shutdown cut-off so cancelled requests don't leave locks held until expiry...
         #[cfg(feature = "database")]
         let commits = Arc::clone(&self.commits);
         let Ok((runtime, work)) = crate::task::admit(&self.context, Context::committed_work, "cache lock release")
@@ -487,7 +485,8 @@ impl<'a> IntoFuture for Block<'a> {
 /// When a handler returns it, the response is `423 Locked`, and the error isn't reported. The
 /// message is for the user, so it doesn't name the lock. Read the lock's details with
 /// [`name`](Self::name) and [`wait`](Self::wait).
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("This resource is busy. Please try again.")]
 pub struct LockTimeout {
     name: String,
     wait: Duration,
@@ -506,14 +505,6 @@ impl LockTimeout {
         self.wait.into()
     }
 }
-
-impl fmt::Display for LockTimeout {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("This resource is busy. Please try again.")
-    }
-}
-
-impl std::error::Error for LockTimeout {}
 
 pub fn owner_token() -> String {
     crate::str::random(32)

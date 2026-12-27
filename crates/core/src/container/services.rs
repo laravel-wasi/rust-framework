@@ -232,13 +232,8 @@ impl Services {
             return Err(missing(type_name::<T>(), scope.map(BuildScope::product)));
         };
 
-        // Work spawned by a factory keeps its context after the build finishes, and a built service can't be part of a cycle...
-        if let Some(service) = slot.built() {
-            return Ok(downcast(&service));
-        }
-
         let service = match &slot.kind {
-            Kind::Instance(service) => Arc::clone(service),
+            Kind::Instance(service) => return Ok(downcast(service)),
             Kind::Transient(factory) => {
                 if let Some(cycle) = scope.and_then(|scope| scope.transient_cycle(&slot.product)) {
                     return Err(depends_on_itself(cycle));
@@ -248,6 +243,11 @@ impl Services {
                 self.construct(&slot, factory, scope).await?
             }
             Kind::Singleton(factory, service) => {
+                // Work spawned by a factory keeps its context, but a built singleton can't be part of a cycle...
+                if let Some(built) = service.get() {
+                    return Ok(downcast(&built));
+                }
+
                 let _waiting = match scope.and_then(BuildScope::shared_owner) {
                     Some(dependent) => Some(self.wait_for(dependent.clone(), slot.product.clone())?),
                     None => None,

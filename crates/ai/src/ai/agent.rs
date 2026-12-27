@@ -738,6 +738,7 @@ impl PendingPrompt<AnonymousAgent<String>> {
         T: Schema + Serialize + DeserializeOwned + Send + Sync + 'static,
     {
         let agent = AnonymousAgent::<T>::new(self.agent.instructions);
+        let to_string_agent = |agent: &AnonymousAgent<T>| AnonymousAgent::<String>::new(agent.instructions.clone());
         PendingPrompt {
             agent,
             prompt_text: self.prompt_text,
@@ -762,8 +763,12 @@ impl PendingPrompt<AnonymousAgent<String>> {
             cache_instructions: self.cache_instructions,
             cache_tool_definitions: self.cache_tool_definitions,
             provider_options: self.provider_options,
-            override_tools: None,
-            extra_tools: Vec::new(),
+            override_tools: self.override_tools.map(|tools| tools.map_agent(to_string_agent)),
+            extra_tools: self
+                .extra_tools
+                .into_iter()
+                .map(|tool| tool.map_agent(to_string_agent))
+                .collect(),
             stop_conditions: self.stop_conditions,
             prepare_step: self.prepare_step,
             middleware: self.middleware,

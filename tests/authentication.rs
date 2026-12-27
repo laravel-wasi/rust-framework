@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use laravel::OrAbort;
 use laravel::auth::{
     self, Auth, Authenticatable, Authenticate, Authenticated, EmailVerification, MustVerifyEmail, Passwords,
-    RedirectIfAuthenticated, RememberToken, RequestGuard, RequireVerifiedEmail, ResetPasswordEmail, UserProvider,
-    VerificationEmail, events,
+    RedirectIfAuthenticated, RememberToken, RequestGuard, RequirePassword, RequireVerifiedEmail, ResetPasswordEmail,
+    UserProvider, VerificationEmail, events,
 };
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
@@ -371,6 +371,32 @@ async fn update_password(auth: Auth<User>, Valid(form): Valid<UpdatePassword>) -
     Ok(Redirect::back())
 }
 
+#[laravel::input]
+#[validate(authenticated)]
+struct ConfirmPassword {
+    #[validate(required)]
+    password: Password,
+}
+
+#[auth::page(confirm_password)]
+async fn show_confirm_password() -> &'static str {
+    "Confirm your password"
+}
+
+async fn confirm_password(auth: Auth<User>, form: Valid<ConfirmPassword>) -> laravel::Result<Redirect> {
+    auth.confirm_password(&form.password).await?;
+    Ok(Redirect::intended(dashboard, ()))
+}
+
+async fn logout_other_devices(auth: Auth<User>, form: Valid<ConfirmPassword>) -> laravel::Result<Redirect> {
+    auth.logout_other_devices(&form.password).await?;
+    Ok(Redirect::back())
+}
+
+async fn security(user: Authenticated<User>) -> String {
+    format!("Security for {}", user.email)
+}
+
 async fn reset_to_a_default_password(auth: Auth<User>) -> laravel::Result<Redirect> {
     auth.update_password(&"default-password".into()).await?;
 
@@ -478,6 +504,16 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                     .middleware(login_page::auth);
                 route.post("/login", login);
                 route.post("/throttled-login", throttled_login);
+                route.get("/confirm-password", show_confirm_password);
+                route.post("/confirm-password", confirm_password);
+                route.post("/logout-other-devices", logout_other_devices);
+                route.get("/security", security).middleware(RequirePassword::default());
+                route
+                    .post("/security/update", security)
+                    .middleware(RequirePassword::default());
+                route
+                    .get("/delete-account", security)
+                    .middleware(RequirePassword::within(15.minutes()));
                 route.get("/dashboard", dashboard).middleware(Authenticate);
                 route.get("/billing", billing);
                 route
@@ -548,6 +584,27 @@ async fn log_in(app: &Application, password: &str, remember: bool) -> TestRespon
     app.post("/login")
         .form(json!({ "email": "taylor@example.com", "password": password, "remember": remember }))
         .await
+}
+
+#[cfg(feature = "database")]
+#[tokio::test]
+async fn a_route_that_accepts_only_tokens_challenges_guests_instead_of_opening_the_login_page() {
+    let app = configure(&Arc::default())
+        .with_auth(|auth, _| {
+            auth.tokens();
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get("/events", || async { "events" }).middleware(Authenticate);
+            });
+        })
+        .create();
+
+    app.get("/events")
+        .header("accept", "text/event-stream")
+        .await
+        .assert_unauthorized()
+        .assert_header("www-authenticate", "Bearer");
 }
 
 #[tokio::test]
@@ -653,7 +710,7 @@ async fn login_attempts_are_throttled_per_login_and_ip_until_the_user_signs_in()
         .header("x-forwarded-for", "203.0.113.9")
         .json(&credentials)
         .await
-        .assert_status(422)
+        .assert_status(429)
         .assert_invalid_messages(&[("email", "Too many login attempts. Please try again in 25 seconds.")])
         .assert_guest()
         .assert_cookie_missing("remember_web");
@@ -704,7 +761,7 @@ async fn the_login_throttle_ignores_accents() {
     app.post("/throttled-login")
         .json(json!({ "email": "taylor@example.com", "password": "secret-password" }))
         .await
-        .assert_status(422)
+        .assert_status(429)
         .assert_invalid_messages(&[("email", "Too many login attempts. Please try again in 30 seconds.")])
         .assert_guest();
 }
@@ -887,7 +944,6 @@ async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_req
     users.add("taylor@example.com", Some(password));
     let taylor = users.get("taylor@example.com");
 
-    // Guests, acting_as, and request guards are never authenticated via a remember cookie.
     app.get("/via-remember").await.assert_ok().assert_see("false:guest");
     app.get("/via-remember")
         .acting_as(&taylor)
@@ -900,7 +956,6 @@ async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_req
         .assert_ok()
         .assert_see("false:taylor@example.com");
 
-    // Logging in with `remember(true)` sets the cookie, but this request logged in directly.
     let logged_in = app
         .post("/via-remember/login")
         .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": true }))
@@ -908,18 +963,16 @@ async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_req
     logged_in.assert_ok().assert_see("false->false");
     let remember = logged_in.cookie("remember_web").expect("a remember cookie");
 
-    // A request carrying both the active session and the remember cookie loads from the session.
+    // The session takes precedence when the browser sends both cookies...
     app.get("/via-remember")
         .with_cookies_from(&logged_in)
         .await
         .assert_ok()
         .assert_see("false:taylor@example.com");
 
-    // A request with only the remember cookie authenticates via the cookie and starts a session.
     let remembered = app.get("/via-remember").cookie("remember_web", &remember).await;
     remembered.assert_ok().assert_see("true:taylor@example.com");
 
-    // The follow-up request uses that new session, even when the remember cookie is still sent.
     app.get("/via-remember")
         .with_cookies_from(&remembered)
         .cookie("remember_web", &remember)
@@ -927,7 +980,6 @@ async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_req
         .assert_ok()
         .assert_see("false:taylor@example.com");
 
-    // Logging in or logging out on a remembered request clears `via_remember`.
     app.post("/via-remember/login")
         .cookie("remember_web", &remember)
         .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": true }))
@@ -1753,6 +1805,40 @@ async fn with_taylor_and_events() -> (Application, Arc<Users>, Inject<Dispatched
     let dispatched = app.resolve::<Dispatched>().await;
 
     (app, users, dispatched)
+}
+
+async fn with_generated_password() -> (Application, Arc<Users>, String) {
+    let users = Arc::new(Users::default());
+    let app = configure_with_events(&users).create();
+    let password = laravel::str::password(24);
+    let hash = app.scope(async || hash::make(&password).await).await.unwrap();
+    users.add("taylor@example.com", Some(hash));
+
+    (app, users, password)
+}
+
+#[tokio::test]
+async fn password_checks_share_the_default_limit_with_login_attempts() {
+    let (app, _, password) = with_generated_password().await;
+    app.freeze_time();
+    let fake = app
+        .scope(async || laravel::event::fake().only::<events::LoginThrottled>())
+        .await;
+    for _ in 0..5 {
+        app.post("/validate")
+            .json(json!({ "email": "taylor@example.com", "password": "wrong-password" }))
+            .await
+            .assert_ok()
+            .assert_see("false");
+    }
+    log_in(&app, &password, false)
+        .await
+        .assert_guest()
+        .assert_invalid(&["email"]);
+    fake.assert_dispatched_times::<events::LoginThrottled>(1);
+    app.travel(12.seconds());
+    log_in(&app, &password, false).await.assert_authenticated();
+    log_in(&app, &password, false).await.assert_authenticated();
 }
 
 #[tokio::test]
@@ -2697,6 +2783,7 @@ async fn verification_pages_and_the_derive_need_each_other_to_serve_requests() {
                 route.get("/login", show_login);
                 route.get("/dashboard", dashboard);
                 route.get("/reset-password/{token}", show_reset_password);
+                route.get("/confirm-password", show_confirm_password);
                 route.get("/verify-email", verification_notice);
                 route.get(verify_route, verify_email);
             });
@@ -2912,7 +2999,6 @@ async fn request_guard_or_session_accepts_bearer_tokens_or_sessions_and_rejects_
         .assert_ok()
         .assert_see("Hello, taylor@example.com");
 
-    // Bearer token takes precedence over the session when both are present.
     app.get("/hybrid")
         .with_cookies_from(&session)
         .header("authorization", "Bearer abigail@example.com")
@@ -2920,7 +3006,6 @@ async fn request_guard_or_session_accepts_bearer_tokens_or_sessions_and_rejects_
         .assert_ok()
         .assert_see("Hello, abigail@example.com");
 
-    // An unknown bearer token falls back to the active browser session.
     app.get("/hybrid")
         .with_cookies_from(&session)
         .header("authorization", "Bearer nobody@example.com")
@@ -2952,7 +3037,6 @@ async fn or_session_fails_when_the_request_guard_authenticates_a_different_user_
         .create();
     users.add("taylor@example.com", None);
 
-    // A logged-in `User` session must never bypass a `Member` request guard's `.or_session()`.
     let session = app.post("/sessions/taylor@example.com").await;
     app.get("/member-only")
         .with_cookies_from(&session)
@@ -3027,7 +3111,6 @@ async fn request_guard_chains_fallbacks_with_or_and_optional() {
         "{debug}"
     );
 
-    // `.or()` tries guards in order and skips later guards once an earlier guard succeeds.
     app.get("/api/or").await.assert_unauthorized();
     header_calls.store(0, Ordering::SeqCst);
     app.get("/api/or")
@@ -3045,7 +3128,6 @@ async fn request_guard_chains_fallbacks_with_or_and_optional() {
         .assert_see("Hello, abigail@example.com");
     assert_eq!(header_calls.load(Ordering::SeqCst), 1);
 
-    // `acting_as` skips the entire guard chain.
     header_calls.store(0, Ordering::SeqCst);
     app.get("/api/or")
         .acting_as(&taylor)
@@ -3068,7 +3150,6 @@ async fn request_guard_chains_fallbacks_with_or_and_optional() {
         .assert_ok()
         .assert_see("user:abigail@example.com");
 
-    // `.or().or_session()` accepts either request guard or the browser session.
     let session = app.post("/sessions/taylor@example.com").await;
     app.get("/web-or-session").await.assert_redirect_to("/login");
     app.get("/web-or-session")
@@ -3162,8 +3243,7 @@ async fn optional_request_guard_keeps_session_isolated_unless_or_session_is_chai
 
     let session = app.post("/sessions/taylor@example.com").await;
 
-    // Without `.or_session()`, `.optional()` ignores the browser session cookie even on `web` routes
-    // and invalidates any session user cached by earlier middleware.
+    // WarmUserCache already loaded the session user, but the optional guard must ignore it...
     app.get("/token-only")
         .with_cookies_from(&session)
         .await
@@ -3185,7 +3265,6 @@ async fn optional_request_guard_keeps_session_isolated_unless_or_session_is_chai
         .assert_ok()
         .assert_see("user:abigail@example.com");
 
-    // `.or_session().optional()` and `.optional().or_session()` are equivalent: token -> session -> guest.
     for path in ["/hybrid-optional-a", "/hybrid-optional-b", "/group-public"] {
         app.get(path).await.assert_ok().assert_see("guest");
         app.get(path)
@@ -3201,8 +3280,6 @@ async fn optional_request_guard_keeps_session_isolated_unless_or_session_is_chai
             .assert_see("user:abigail@example.com");
     }
 
-    // Adding `Authenticate` inside an `.or_session().optional()` group rejects guests while allowing
-    // both tokens and sessions.
     app.get("/group-private").await.assert_redirect_to("/login");
     app.get("/group-private")
         .with_cookies_from(&session)
@@ -3236,7 +3313,6 @@ async fn optional_request_guard_works_without_a_session_guard_and_integrates_wit
 
     let users = Arc::new(Users::default());
     let shared = Arc::clone(&users);
-    // Intentionally omit `with_auth`: pure API application with no session guard.
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_services(move |app| {
@@ -3270,7 +3346,6 @@ async fn optional_request_guard_works_without_a_session_guard_and_integrates_wit
     let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
     users.add("taylor@example.com", Some(password));
 
-    // Auth<User>, Option<Authenticated<User>>, Authenticated<User>, and request.authenticated() all work without a session guard...
     app.get("/api/optional").await.assert_ok().assert_see("guest");
     app.get("/api/optional")
         .header("authorization", "Bearer taylor@example.com")
@@ -3299,7 +3374,6 @@ async fn optional_request_guard_works_without_a_session_guard_and_integrates_wit
         .assert_ok()
         .assert_see("true");
 
-    // Validation rules treat stateless optional guests cleanly, while unconfigured routes still fail with 500...
     app.post("/api/unprotected-password")
         .json(json!({ "current_password": "secret-password", "password": "new-password" }))
         .await
@@ -3326,13 +3400,11 @@ async fn optional_request_guard_works_without_a_session_guard_and_integrates_wit
         .assert_ok()
         .assert_see("widget");
 
-    // Session-only methods fail cleanly for optional guests as well.
     app.post("/api/logout")
         .await
         .assert_internal_server_error()
         .assert_see("needs a session guard");
 
-    // Throttling keys guests by IP and authenticated callers by user ID.
     app.get("/api/limited").await.assert_ok().assert_see("guest");
     app.get("/api/limited").await.assert_status(429);
     app.get("/api/limited")
@@ -3396,4 +3468,160 @@ async fn validate_works_on_stateless_routes() {
         .await
         .assert_internal_server_error()
         .assert_see("`Auth::attempt` needs a session");
+}
+
+#[tokio::test]
+async fn logging_out_other_devices_needs_the_current_password() {
+    let (app, users, password) = with_generated_password().await;
+    let laptop = log_in(&app, &password, true).await;
+    let phone = log_in(&app, &password, false).await;
+    let before = users.get("taylor@example.com").password;
+
+    app.scope(async || {
+        let events = laravel::event::fake()
+            .only::<events::OtherDevicesLoggedOut<User>>()
+            .only::<events::PasswordUpdated<User>>();
+
+        app.post("/logout-other-devices")
+            .with_cookies_from(&laptop)
+            .form(json!({ "password": "wrong-password" }))
+            .await
+            .assert_invalid_messages(&[("password", "The provided password is incorrect.")]);
+        assert_eq!(users.get("taylor@example.com").password, before);
+        app.get("/dashboard").with_cookies_from(&phone).await.assert_ok();
+
+        let response = app
+            .post("/logout-other-devices")
+            .with_cookies_from(&laptop)
+            .form(json!({ "password": password }))
+            .await;
+        response.assert_session_missing("errors");
+
+        app.get("/dashboard").with_cookies_from(&response).await.assert_ok();
+        app.get("/dashboard")
+            .with_cookies_from(&phone)
+            .await
+            .assert_redirect_to("http://localhost/login");
+        events.assert_dispatched_times::<events::OtherDevicesLoggedOut<User>>(1);
+        events.assert_not_dispatched::<events::PasswordUpdated<User>>();
+    })
+    .await;
+
+    // The password is the same, so it still logs in...
+    log_in(&app, &password, false)
+        .await
+        .assert_redirect_to("http://localhost/dashboard");
+}
+
+#[tokio::test]
+async fn sensitive_pages_ask_for_the_password_again_and_come_back() {
+    let (app, _) = with_taylor().await;
+    app.freeze_time();
+    app.get("/security").await.assert_redirect_to("http://localhost/login");
+    let session = app.post("/sessions/taylor@example.com").await;
+
+    let asked = app.get("/security?tab=devices").with_cookies_from(&session).await;
+    asked.assert_redirect_to("http://localhost/confirm-password");
+    app.get("/security")
+        .with_cookies_from(&session)
+        .header("accept", "application/json")
+        .await
+        .assert_status(423)
+        .assert_see("Password confirmation required.");
+
+    app.post("/confirm-password")
+        .with_cookies_from(&asked)
+        .form(json!({ "password": "wrong-password" }))
+        .await
+        .assert_invalid_messages(&[("password", "The provided password is incorrect.")]);
+    let confirmed = app
+        .post("/confirm-password")
+        .with_cookies_from(&asked)
+        .form(json!({ "password": "secret-password" }))
+        .await;
+    confirmed.assert_redirect_to("http://localhost/security?tab=devices");
+
+    app.get("/security")
+        .with_cookies_from(&confirmed)
+        .await
+        .assert_ok()
+        .assert_see("Security for taylor@example.com");
+    app.travel(15.minutes());
+    app.get("/delete-account")
+        .with_cookies_from(&confirmed)
+        .await
+        .assert_redirect_to("http://localhost/confirm-password");
+    app.get("/security").with_cookies_from(&confirmed).await.assert_ok();
+
+    // A visit keeps the session alive, and the confirmation lasts three hours from when it was made...
+    app.travel(100.minutes());
+    let visited = app.get("/security").with_cookies_from(&confirmed).await;
+    visited.assert_ok();
+    app.travel(66.minutes());
+    app.get("/security")
+        .with_cookies_from(&visited)
+        .await
+        .assert_redirect_to("http://localhost/confirm-password");
+}
+
+#[tokio::test]
+async fn confirming_a_blocked_write_returns_to_the_form_on_this_site() {
+    let (app, _) = with_taylor().await;
+    for (referer, expected) in [
+        ("http://localhost/security?tab=devices", "/security?tab=devices"),
+        ("https://example.org/security", "/dashboard"),
+    ] {
+        let session = app.post("/sessions/taylor@example.com").await;
+        let asked = app
+            .post("/security/update")
+            .with_cookies_from(&session)
+            .header("referer", referer)
+            .await;
+        asked.assert_redirect_to("/confirm-password");
+
+        app.post("/confirm-password")
+            .with_cookies_from(&asked)
+            .form(json!({ "password": "secret-password" }))
+            .await
+            .assert_redirect_to(expected);
+    }
+}
+
+#[tokio::test]
+async fn logging_in_again_forgets_the_confirmed_password() {
+    let (app, _) = with_taylor().await;
+    let session = app.post("/sessions/taylor@example.com").await;
+    let confirmed = app
+        .post("/confirm-password")
+        .with_cookies_from(&session)
+        .form(json!({ "password": "secret-password" }))
+        .await;
+    app.get("/security").with_cookies_from(&confirmed).await.assert_ok();
+
+    let again = app
+        .post("/login")
+        .with_cookies_from(&confirmed)
+        .form(json!({ "email": "taylor@example.com", "password": "secret-password" }))
+        .await;
+
+    app.get("/security")
+        .with_cookies_from(&again)
+        .await
+        .assert_redirect_to("http://localhost/confirm-password");
+}
+
+#[tokio::test]
+async fn tests_may_send_requests_with_a_confirmed_password() {
+    let (app, users) = with_taylor().await;
+    let taylor = users.get("taylor@example.com");
+
+    app.get("/security")
+        .acting_as(&taylor)
+        .password_confirmed()
+        .await
+        .assert_ok();
+    app.get("/security")
+        .acting_as(&taylor)
+        .await
+        .assert_redirect_to("http://localhost/confirm-password");
 }

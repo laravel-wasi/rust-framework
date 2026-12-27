@@ -7,7 +7,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::tool::{ToolCall, ToolResult};
+use super::media::{extension_for_mime, mime_essence};
+use super::tool::{ToolCall, ToolOutput, ToolResult};
+use crate::error::ErrorContext as _;
 use crate::{Error, Result};
 
 /// The speaker role of a [`Message`].
@@ -31,7 +33,7 @@ pub struct Message {
     pub role: Role,
     /// Ordered content parts (text, reasoning, attachments, tool calls, tool results, approvals).
     pub content: Vec<ContentPart>,
-    /// Opaque provider replay blocks (such as Anthropic thinking blocks or OpenAI reasoning items)
+    /// Opaque provider replay blocks (such as Anthropic content blocks or OpenAI reasoning items)
     /// carried across multi-step tool loops.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replay_blocks: Vec<ReplayBlock>,
@@ -169,6 +171,90 @@ impl Message {
             _ => None,
         })
     }
+
+    /// Make attachments safe to store with a conversation. Uploads are read now because they don't
+    /// outlive the request, and files on the default disk record its name so that changing the
+    /// default later doesn't change which file they refer to.
+    pub(crate) async fn prepare_attachments_for_storage(&mut self) -> Result<()> {
+        for part in self.attachment_parts_mut() {
+            let ContentPart::Attachment(attachment) = part else {
+                continue;
+            };
+
+            match &mut attachment.source {
+                AttachmentSource::Upload { .. } => attachment.resolve().await?,
+                AttachmentSource::Storage { disk: disk @ None, .. } => {
+                    *disk = Some(crate::config().filesystems.default.clone());
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn resolve_attachments(&mut self) -> Result<()> {
+        for part in self.attachment_parts_mut() {
+            if let ContentPart::Attachment(attachment) = part {
+                attachment.resolve().await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Resolve the attachments of a message loaded from a stored conversation, replacing each file
+    /// that no longer exists with a note so one deleted file doesn't fail every later turn.
+    pub(crate) async fn resolve_stored_attachments(&mut self) -> Result<()> {
+        for part in self.attachment_parts_mut() {
+            let ContentPart::Attachment(attachment) = &mut *part else {
+                continue;
+            };
+
+            if let Err(error) = attachment.resolve().await {
+                if !is_missing_file(&error) {
+                    return Err(error);
+                }
+
+                let name = attachment.filename.as_deref().unwrap_or("file");
+                crate::foundation::telemetry::logging(&error, || {
+                    tracing::warn!(attachment = name, %error, "a stored conversation's attachment no longer exists");
+                });
+                let text = format!("[The attachment `{name}` is no longer available.]");
+                *part = ContentPart::Text { text };
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The attachment parts of this message, including those inside tool results.
+    fn attachment_parts_mut(&mut self) -> Vec<&mut ContentPart> {
+        let mut attachments = Vec::new();
+        for part in &mut self.content {
+            match part {
+                ContentPart::Attachment(_) => attachments.push(part),
+                ContentPart::ToolResult(ToolResult {
+                    output: ToolOutput::Content(parts),
+                    ..
+                }) => attachments.extend(
+                    parts
+                        .iter_mut()
+                        .filter(|part| matches!(part, ContentPart::Attachment(_))),
+                ),
+                _ => {}
+            }
+        }
+
+        attachments
+    }
+}
+
+fn is_missing_file(error: &Error) -> bool {
+    error.is::<crate::storage::NotFound>()
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// One typed part inside a [`Message`].
@@ -368,9 +454,9 @@ impl Attachment {
             AttachmentSource::Base64 { .. } | AttachmentSource::Url { .. } => return Ok(()),
             AttachmentSource::Path { path } => {
                 let resolved = crate::config().app.base_path.join(path);
-                crate::rt::fs::read(&resolved).await.map_err(|error| {
-                    Error::msg(format!("failed to read attachment `{}`: {error}", resolved.display()))
-                })?
+                crate::rt::fs::read(&resolved)
+                    .await
+                    .with_context(|| format!("failed to read attachment `{}`", resolved.display()))?
             }
             AttachmentSource::Storage { disk: None, path } => crate::storage::get(path).await?.to_vec(),
             AttachmentSource::Storage { disk: Some(disk), path } => {
@@ -406,28 +492,19 @@ impl Attachment {
         }
     }
 
-    /// Resolve a display filename with an extension matching `media_type` when none was supplied.
-    pub(crate) fn resolved_filename(&self, fallback_stem: &str) -> String {
-        if let Some(name) = self.filename.as_deref().filter(|n| !n.is_empty()) {
-            return name.to_owned();
-        }
-        let ext = match self.media_type.as_str() {
-            "image/png" => "png",
-            "image/jpeg" | "image/jpg" => "jpg",
-            "image/webp" => "webp",
-            "image/gif" => "gif",
-            "audio/mpeg" | "audio/mp3" => "mp3",
-            "audio/wav" | "audio/x-wav" => "wav",
-            "audio/ogg" => "ogg",
-            "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
-            "audio/flac" => "flac",
-            "audio/webm" => "webm",
-            "audio/opus" => "opus",
-            "video/mp4" => "mp4",
-            "video/webm" => "webm",
-            _ => "bin",
+    /// Build a multipart upload part with a resolved filename and parameter-free MIME type.
+    pub(crate) fn multipart_part(&self, fallback_stem: &str) -> Result<crate::http::client::Attachment> {
+        let bytes = self.raw_bytes()?;
+        let mime = mime_essence(&self.media_type);
+        let filename = match self.filename.as_deref() {
+            Some(name) if !name.is_empty() => name.to_owned(),
+            _ => format!("{fallback_stem}.{}", extension_for_mime(&mime)),
         };
-        format!("{fallback_stem}.{ext}")
+        let mut part = crate::http::client::Attachment::from_data(bytes, filename);
+        if !mime.is_empty() {
+            part = part.mime(mime);
+        }
+        Ok(part)
     }
 
     /// Attach a file uploaded in an HTTP request. The file is read lazily when the AI call runs.
@@ -468,7 +545,7 @@ impl Attachment {
     /// Whether this attachment's MIME type is an image (`image/*`).
     #[must_use]
     pub fn is_image(&self) -> bool {
-        self.media_type.starts_with("image/")
+        mime_essence(&self.media_type).starts_with("image/")
     }
 }
 

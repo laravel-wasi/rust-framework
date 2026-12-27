@@ -1,5 +1,6 @@
 //! Run against a disposable S3-compatible server with `LARAVEL_TEST_S3_ENDPOINT` set.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aws_sdk_s3::{
@@ -7,9 +8,10 @@ use aws_sdk_s3::{
     config::{BehaviorVersion, Credentials, Region},
 };
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
+use axum::http::{HeaderMap, Method, Uri};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use laravel::config::filesystems::{Filesystems, LaravelCloudDisk, S3Credentials, S3Disk};
+use laravel::config::filesystems::{Filesystems, LaravelCloudDisk, ReadThroughDisk, S3Credentials, S3Disk};
 use laravel::storage::StorageManager;
 use laravel::time::ToSpan;
 
@@ -250,9 +252,7 @@ async fn s3_and_laravel_cloud_buckets_stream_transfer_paginate_and_sign_without_
 
         for disk in [&source, &destination] {
             let files: Vec<String> = disk.all_files("").try_collect().await.unwrap();
-            for path in files {
-                disk.delete(&path).await.unwrap();
-            }
+            disk.delete_many(files).await.unwrap();
         }
         for bucket in &buckets {
             client.delete_bucket().bucket(bucket).send().await.unwrap();
@@ -307,6 +307,110 @@ async fn aws_prefix_applies_to_public_and_signed_urls() {
     for url in [upload.url, cdn.temporary_url("a b.pdf", expires).await.unwrap()] {
         assert!(url.contains("/reports/team%20one/2026/a%20b.pdf?"), "{url}");
     }
+}
+
+#[tokio::test]
+async fn write_options_apply_to_every_request_that_creates_an_object() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let server = axum::Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+        let query = uri.query().unwrap_or_default().to_owned();
+        recorded.lock().unwrap().push((method, query.clone(), headers));
+        async move {
+            let body = if query.contains("uploads") {
+                "<InitiateMultipartUploadResult><UploadId>1</UploadId></InitiateMultipartUploadResult>"
+            } else if query.contains("uploadId") {
+                "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>"
+            } else {
+                "<CopyObjectResult></CopyObjectResult>"
+            };
+            ([("etag", "\"1\"")], body)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let disk = StorageManager::new(&Filesystems::default(), root.path())
+        .build(
+            S3Disk::new("uploads", "us-east-1")
+                .endpoint(endpoint)
+                .path_style()
+                .credentials("storage-test", "storage-test-secret")
+                .server_side_encryption("aws:kms")
+                .kms_key_id("alias/uploads")
+                .bucket_key_enabled()
+                .storage_class("STANDARD_IA"),
+        )
+        .unwrap();
+    let assert_write_options = |headers: &HeaderMap| {
+        assert_eq!(headers["x-amz-server-side-encryption"], "aws:kms");
+        assert_eq!(headers["x-amz-server-side-encryption-aws-kms-key-id"], "alias/uploads");
+        assert_eq!(headers["x-amz-server-side-encryption-bucket-key-enabled"], "true");
+        assert_eq!(headers["x-amz-storage-class"], "STANDARD_IA");
+    };
+
+    disk.put("small.txt", "small").await.unwrap();
+    disk.put("large.bin", vec![0; 8 * 1024 * 1024]).await.unwrap();
+    disk.copy("small.txt", "copy.txt").await.unwrap();
+
+    let requests = std::mem::take(&mut *requests.lock().unwrap());
+    let [put, start, _part, _complete, _head, copy] = requests.as_slice() else {
+        panic!("unexpected requests: {requests:?}");
+    };
+    assert!(start.1.contains("uploads"));
+    assert!(copy.2.contains_key("x-amz-copy-source"));
+    for (_, _, headers) in [put, start, copy] {
+        assert_write_options(headers);
+    }
+
+    let upload = disk
+        .temporary_upload_url("direct.txt", Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_write_options(&upload.headers);
+}
+
+#[tokio::test]
+async fn s3_buckets_share_the_disks_client_and_prefix() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut config = Filesystems::default();
+    config.add_disk(
+        "uploads",
+        S3Disk::new("acme-uploads", "eu-west-1")
+            .prefix("/team/")
+            .credentials("storage-test", "storage-test-secret")
+            .timeout(30.seconds()),
+    );
+    config.add_disk("migrating", ReadThroughDisk::new("uploads", "local"));
+    let root = tempfile::tempdir().unwrap();
+    let manager = StorageManager::new(&config, root.path());
+
+    for name in ["uploads", "migrating"] {
+        let bucket = manager.disk(name).unwrap().s3_bucket().await.unwrap();
+        let config = bucket.client.config();
+
+        assert_eq!(bucket.bucket, "acme-uploads");
+        assert_eq!(bucket.key("photos//hero.jpg").unwrap(), "team/photos/hero.jpg");
+        assert!(
+            bucket
+                .key("../hero.jpg")
+                .unwrap_err()
+                .is::<laravel::storage::InvalidPath>()
+        );
+        assert_eq!(config.region().unwrap().as_ref(), "eu-west-1");
+        assert_eq!(
+            config.timeout_config().unwrap().operation_attempt_timeout(),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    let error = manager.disk("local").unwrap().s3_bucket().await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "unsupported storage operation: only an S3 disk that isn't faked has an S3 bucket"
+    );
 }
 
 #[tokio::test]

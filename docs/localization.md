@@ -75,6 +75,8 @@ When the current language has no translation for a text, or an empty one, Larave
 
 Laravel loads your translation files when the application starts, so restart the server after editing them. If a file isn't valid, startup fails and prints an error naming the file.
 
+Your application reads these files from disk, because they aren't compiled into its binary. When you deploy to your own servers, put the `lang` directory next to the binary. If the directory is missing, your application still starts, but it shows your text in English. To learn more, check out the deployment guide's section on [what goes on the server](deployment.md#what-goes-on-the-server).
+
 <a name="translating-text"></a>
 ## Translating text
 

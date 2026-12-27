@@ -53,9 +53,9 @@ pub use laravel_database::db::{
     DatabaseManager, Decode, Direction, Driver, Embed, EncodedJson, ErrorKind, Expr, FromRow, InOrderOfColumn,
     IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows, IntoSelections, IntoUpdates, IntoVector, Json,
     JsonElement, Literal, Migrations, MultipleRecordsFound, Nullable, Order, OrderColumn, Query, QueryError, QueryInfo,
-    QueryResult, Raw, RecordNotFound, ResultSet, Row, SchemaDumps, Search, Selection, ServerError, Source, Sql,
-    SqlSafeStr, SqlStr, Transaction, TransactionObserver, TransactionOutcome, Value, Values, Vector, after_commit, all,
-    any, any_present, begin, col, connection, default_connection, excluded, exists, expr, in_transaction,
+    QueryResult, Raw, RawColumn, RecordNotFound, ResultSet, Row, SchemaDumps, Search, Selection, ServerError, Source,
+    Sql, SqlSafeStr, SqlStr, Transaction, TransactionObserver, TransactionOutcome, Value, Values, Vector, after_commit,
+    all, any, any_present, begin, col, connection, default_connection, excluded, exists, expr, in_transaction,
     is_check_violation, is_foreign_key_violation, is_lost_connection, is_unique_violation, listen, manager, migrate,
     observe_transaction, query, random, raw, schema, search, seeder, sub, table, transaction,
     transaction_with_attempts, union, union_all, using_connection, vector,
@@ -140,3 +140,16 @@ pub use laravel_rust_database_macros::schema;
 pub(crate) use self::commands::register as register_commands;
 pub(crate) use self::provider::DatabaseServiceProvider;
 pub(crate) use self::seed::register as register_seed_command;
+
+/// Bind the user ID of a session or personal access token as an integer, UUID, or string.
+pub(crate) fn user_id_value(user_id: &serde_json::Value) -> Value<'_> {
+    match user_id {
+        serde_json::Value::Number(id) if id.is_i64() => Value::BigInteger(id.as_i64()),
+        serde_json::Value::Number(id) if id.is_u64() => Value::UnsignedInteger(id.as_u64()),
+        serde_json::Value::String(id) => match uuid::Uuid::parse_str(id) {
+            Ok(uuid) => Value::Uuid(Some(uuid)),
+            Err(_) => Value::Text(Some(id.as_str().into())),
+        },
+        other => Value::Text(Some(other.to_string().into())),
+    }
+}

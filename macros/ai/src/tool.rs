@@ -227,9 +227,11 @@ pub(crate) fn expand(args: ToolArgs, mut func: ItemFn) -> syn::Result<TokenStrea
 
     let mut prop_inserts = Vec::new();
     let mut required_inserts = Vec::new();
-    let mut arg_extractions = Vec::new();
+    let mut injections = Vec::new();
+    let mut input_locals = Vec::new();
+    let mut input_types = Vec::new();
+    let mut input_extractions = Vec::new();
     let mut call_args = Vec::new();
-    let mut approval_arg_bindings = Vec::new();
     let mut approval_call_args = Vec::new();
 
     for (index, param) in params.iter().enumerate() {
@@ -241,7 +243,7 @@ pub(crate) fn expand(args: ToolArgs, mut func: ItemFn) -> syn::Result<TokenStrea
             }
             ParamKind::Injectable(ty) => {
                 let owner = format!("tool `{tool_name}`");
-                arg_extractions.push(quote! {
+                injections.push(quote! {
                     let #local: #ty = <#ty as ::laravel::container::__Injectable>::resolve(#owner).await?;
                 });
                 call_args.push(quote! { #local });
@@ -275,7 +277,7 @@ pub(crate) fn expand(args: ToolArgs, mut func: ItemFn) -> syn::Result<TokenStrea
                                 ::std::option::Option::None
                             }
                             ::std::option::Option::Some(value) => {
-                                let parsed: #inner_ty = ::serde_json::from_value(value.clone()).map_err(|error| {
+                                let parsed: #inner_ty = ::laravel::ai::__from_value(value).map_err(|error| {
                                     ::laravel::ai::__invalid_tool_input(#tool_name, #json_name, &error)
                                 })?;
                                 ::std::option::Option::Some(parsed)
@@ -286,7 +288,7 @@ pub(crate) fn expand(args: ToolArgs, mut func: ItemFn) -> syn::Result<TokenStrea
                     quote! {
                         let #local: #ty = match __input.get(#json_name) {
                             ::std::option::Option::Some(value) => {
-                                ::serde_json::from_value(value.clone()).map_err(|error| {
+                                ::laravel::ai::__from_value(value).map_err(|error| {
                                     ::laravel::ai::__invalid_tool_input(#tool_name, #json_name, &error)
                                 })?
                             }
@@ -300,7 +302,7 @@ pub(crate) fn expand(args: ToolArgs, mut func: ItemFn) -> syn::Result<TokenStrea
                 };
 
                 let validate = validate_field_expr(quote! { &#local }, json_name, *is_option, rules);
-                arg_extractions.push(quote! {
+                input_extractions.push(quote! {
                     #extract
                     {
                         let mut errors = ::std::vec::Vec::new();
@@ -313,7 +315,8 @@ pub(crate) fn expand(args: ToolArgs, mut func: ItemFn) -> syn::Result<TokenStrea
                     }
                 });
 
-                approval_arg_bindings.push(extract);
+                input_locals.push(local.clone());
+                input_types.push(ty);
                 call_args.push(quote! { #local });
                 approval_call_args.push(quote! { &#local });
             }
@@ -333,19 +336,19 @@ pub(crate) fn expand(args: ToolArgs, mut func: ItemFn) -> syn::Result<TokenStrea
         },
         ApproveMode::Predicate(pred_path) => quote! {
             tool = tool.require_approval_when(|__agent, __input| {
-                let __check = || -> ::laravel::Result<::std::option::Option<::laravel::ai::Approval>> {
-                    #(#approval_arg_bindings)*
-                    ::std::result::Result::Ok(::laravel::ai::__IntoApproval::into_approval(#pred_path(#(#approval_call_args),*)))
-                };
-                match __check() {
-                    ::std::result::Result::Ok(approval) => approval,
-                    ::std::result::Result::Err(_) => ::std::option::Option::None,
-                }
+                // Input that doesn't parse never reaches the tool body, so there is nothing to approve...
+                let (#(#input_locals,)*) = __parse_input(__input).ok()?;
+                ::laravel::ai::__IntoApproval::into_approval(#pred_path(#(#approval_call_args),*))
             });
         },
     };
 
     let build_body = quote! {
+        fn __parse_input(__input: &::serde_json::Value) -> ::laravel::Result<(#(#input_types,)*)> {
+            #(#input_extractions)*
+            ::std::result::Result::Ok((#(#input_locals,)*))
+        }
+
         let mut properties = ::serde_json::Map::new();
         let mut required = ::std::vec::Vec::new();
         #(#prop_inserts)*
@@ -363,7 +366,8 @@ pub(crate) fn expand(args: ToolArgs, mut func: ItemFn) -> syn::Result<TokenStrea
             ::serde_json::Value::Object(schema),
             move |__agent, __ctx, __input| {
                 ::std::boxed::Box::pin(async move {
-                    #(#arg_extractions)*
+                    let (#(#input_locals,)*) = __parse_input(&__input)?;
+                    #(#injections)*
                     let __result = #fn_ident(#(#call_args),*).await;
                     #[allow(unused_imports)]
                     use ::laravel::ai::{
@@ -377,6 +381,7 @@ pub(crate) fn expand(args: ToolArgs, mut func: ItemFn) -> syn::Result<TokenStrea
                 })
             },
         )
+        .__validate_input_with(|__input| __parse_input(__input).map(::std::mem::drop))
         .sequential(#sequential)
         .strict(#strict);
 

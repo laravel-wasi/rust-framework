@@ -25,8 +25,6 @@ use super::message::{Attachment, Usage};
 use super::provider::{IntoProvider, ProviderTarget, Registry};
 use super::step::ProviderOptions;
 use crate::clock::exact_duration;
-use crate::context::Context;
-use crate::rt::Instant;
 use crate::{Error, Result};
 
 /// Input state evaluated by a classification model: plain text, structured JSON, or multimodal
@@ -1493,7 +1491,7 @@ async fn execute_classification(
     let primary = &targets[0];
     let question_count = pending.questions.len();
 
-    dispatch_event(events::Classifying {
+    events::dispatch(events::Classifying {
         invocation_id: invocation_id.clone(),
         provider: primary.provider_name.clone(),
         model: primary.model.clone(),
@@ -1501,7 +1499,7 @@ async fn execute_classification(
     })
     .await;
 
-    let started = Instant::now();
+    let mut attempted = primary;
     let span = tracing::info_span!(
         "laravel.ai.classify",
         provider = %primary.provider_name,
@@ -1527,9 +1525,8 @@ async fn execute_classification(
             });
         }
 
-        let mut last_error: Option<Error> = None;
-
         for (index, target) in targets.iter().enumerate() {
+            attempted = target;
             let provider_options = pending
                 .options
                 .provider_options
@@ -1558,7 +1555,6 @@ async fn execute_classification(
                 Err(error) => {
                     let has_next = index + 1 < targets.len();
                     if has_next && super::error::is_failoverable(&error) {
-                        last_error = Some(error);
                         continue;
                     }
                     return Err(error);
@@ -1566,15 +1562,30 @@ async fn execute_classification(
             }
         }
 
-        Err(last_error.unwrap_or_else(|| Error::msg("no classification provider available")))
+        unreachable!("the last classification target always returns its result")
     }
     .instrument(span)
     .await;
 
-    let response = result?;
-    let _elapsed = started.elapsed();
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => {
+            events::dispatch(events::ClassificationFailed {
+                invocation_id,
+                provider: attempted.provider_name.clone(),
+                model: attempted.model.clone(),
+                question_count,
+                error: error.to_string(),
+                usage: error
+                    .downcast_ref::<super::error::ProviderError>()
+                    .and_then(|e| e.usage.clone()),
+            })
+            .await;
+            return Err(error);
+        }
+    };
 
-    dispatch_event(events::Classified {
+    events::dispatch(events::Classified {
         invocation_id,
         provider: response.provider.clone(),
         model: response.model.clone(),
@@ -1584,10 +1595,4 @@ async fn execute_classification(
     .await;
 
     Ok(response)
-}
-
-async fn dispatch_event<E: Send + Sync + 'static>(event: E) {
-    if Context::current().is_some() {
-        let _ = crate::event::dispatch(event).await;
-    }
 }

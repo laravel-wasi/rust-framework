@@ -1153,11 +1153,9 @@ async fn fill_structs_fill_json_columns_with_the_values_they_wrap() -> laravel::
         assert_eq!(kit.specs.0.get("colour").map(String::as_str), Some("red"));
         assert_eq!(kit.notes, Some(db::Json(vec!["dry".to_owned()])));
 
-        // Read back as stored...
         let mut kit = Kit::find(kit.id).await?.expect("the kit");
         assert_eq!(kit.tags.0, ["rope", "knot"]);
 
-        // Setters accept plain values, references, and `Option`s of either...
         kit.update()
             .tags(vec!["chain".to_owned()])
             .notes(vec!["wet".to_owned()])
@@ -1179,7 +1177,6 @@ async fn fill_structs_fill_json_columns_with_the_values_they_wrap() -> laravel::
         assert_eq!(kit.tags.0, ["belay"]);
         assert_eq!(kit.notes, None);
 
-        // Values already wrapped in `Json` still fill the column by value or by reference...
         let wrapped = db::Json(vec!["anchor".to_owned()]);
         let mut kit = Kit::create()
             .tags(db::Json(vec!["anchor".to_owned()]))

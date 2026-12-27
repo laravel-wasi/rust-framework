@@ -1,5 +1,4 @@
 use crate::console::ConsoleInternals as _;
-use std::time::Duration;
 
 use comfy_table::Cell;
 use serde_json::Value;
@@ -9,8 +8,10 @@ use crate::console::markup::clean;
 use crate::console::{Commands, Console, clap};
 use crate::container::Inject;
 use crate::queue::QueueManager;
-use crate::queue::database::{Failed, FailedJob};
-use crate::queue::payload::{Payload, unix_now};
+use crate::queue::database::FailedJob;
+#[cfg(feature = "sqs")]
+use crate::queue::retry::requeue;
+use crate::queue::retry::{not_kept, retry_job};
 
 pub(super) fn register(commands: &mut Commands) {
     commands
@@ -148,11 +149,6 @@ async fn retry_from_cloud(manager: &QueueManager, url: &str, console: &mut Conso
     retried
 }
 
-pub(super) async fn retry_job(manager: &QueueManager, failed: &Failed, job: &FailedJob) -> Result<()> {
-    requeue(manager, &job.connection, &job.queue, &job.payload).await?;
-    failed.forget(job.id).await.map(drop)
-}
-
 fn report_retry(id: impl std::fmt::Display, retried: &Result<()>, console: &mut Console) -> bool {
     match retried {
         Ok(()) => console.success(format!("Failed job `{id}` retried.")),
@@ -163,21 +159,6 @@ fn report_retry(id: impl std::fmt::Display, retried: &Result<()>, console: &mut 
     }
 
     retried.is_ok()
-}
-
-/// Push a failed job's payload back to its queue as though it were just dispatched.
-async fn requeue(manager: &QueueManager, connection: &str, queue: &str, payload: &str) -> Result<()> {
-    let mut payload = Payload::decode(payload)?;
-    payload.dispatched_at = unix_now();
-    payload.deduplication_id = None;
-
-    if !manager.push(connection, queue, &mut payload, Duration::ZERO).await? {
-        return Err(crate::error::fail(format!(
-            "another dispatch of `{}` holds its unique lock",
-            payload.job
-        )));
-    }
-    Ok(())
 }
 
 /// Delete a failed queue job.
@@ -236,11 +217,6 @@ impl Flush {
 }
 
 const NOT_KEPT: &str = "Failed jobs aren't kept. `config.queue.failed` is `FailedJobs::Discard`.";
-
-/// The failure of a command that needs a failed job when none are kept.
-pub(super) fn not_kept() -> crate::Error {
-    crate::error::fail("failed jobs aren't kept; `config.queue.failed` is `FailedJobs::Discard`")
-}
 
 fn job_name(job: &FailedJob) -> String {
     serde_json::from_str::<Value>(&job.payload)

@@ -44,6 +44,7 @@ use self::routing::RoutingState;
 
 pub use laravel_core::db::{AssertSqlSafe, SqlSafeStr, SqlStr};
 
+pub(crate) use self::builder::borrowed_exprs;
 pub use self::builder::{
     Builder, Condition, Direction, Expr, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows,
     IntoSelections, IntoUpdates, IntoVector, MultipleRecordsFound, Order, OrderColumn, Raw, RecordNotFound, Search,
@@ -77,10 +78,10 @@ pub use self::query::{Query, QueryResult, ResultSet, TextEmbedder};
 #[doc(hidden)]
 pub use self::row::__decode_enum;
 pub(crate) use self::row::read;
-pub use self::row::{ColumnIndex, Decode, FromRow, Row};
+pub use self::row::{ColumnIndex, Decode, FromRow, RawColumn, Row};
 #[doc(hidden)]
 pub use self::seeders::{__Seeder, __seed, Seeders};
-pub(crate) use self::temporal::truncate_timestamp;
+pub use self::temporal::truncate_timestamp;
 pub use self::transaction::Transaction;
 pub use self::value::{EncodedJson, Nullable, Value};
 pub use crate::__db_values as values;

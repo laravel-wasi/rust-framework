@@ -1012,7 +1012,9 @@ impl<S: HasFeatures> Features<'_, S> {
     ///
     /// Panics if called outside an application context.
     pub async fn all(&self) -> Result<serde_json::Map<String, serde_json::Value>> {
-        all_for(self.scope).await
+        let externals = check::externals(&[check::key_of(self.scope)]).await?;
+
+        check::values(registered(self.scope), externals).await
     }
 
     /// Find the flag with this stored name.
@@ -1226,10 +1228,4 @@ fn registered<S: HasFeatures>(scope: Option<&S>) -> impl Iterator<Item = (&'stat
         .into_iter()
         .filter(|feature| (feature.scope)() == TypeId::of::<S>())
         .map(move |feature| (feature, scope))
-}
-
-async fn all_for<S: HasFeatures>(scope: Option<&S>) -> Result<serde_json::Map<String, serde_json::Value>> {
-    let externals = check::externals(&[check::key_of(scope)]).await?;
-
-    check::values(registered(scope), externals).await
 }

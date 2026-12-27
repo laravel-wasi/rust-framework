@@ -176,6 +176,14 @@ pub(crate) struct ConversationTarget {
     pub(crate) conversation_id: Option<ConversationId>,
 }
 
+/// A conversation's ID and recent history, loaded at the start of a turn.
+pub(crate) struct LoadedConversation {
+    pub(crate) id: ConversationId,
+    pub(crate) messages: Vec<Message>,
+    /// Whether the latest assistant message paused for tool approval.
+    pub(crate) awaiting_approval: bool,
+}
+
 /// Default number of prior messages loaded when resuming a stored conversation.
 pub(crate) const DEFAULT_MAX_CONVERSATION_MESSAGES: usize = 100;
 
@@ -269,10 +277,7 @@ impl<A: Agent> ForUser<A> {
 }
 
 #[cfg(feature = "database")]
-pub(crate) async fn load_conversation(
-    target: &ConversationTarget,
-    max_messages: usize,
-) -> Result<(ConversationId, Vec<Message>)> {
+pub(crate) async fn load_conversation(target: &ConversationTarget, max_messages: usize) -> Result<LoadedConversation> {
     if let Some(id) = &target.conversation_id {
         let rows = crate::db::table("agent_conversations")
             .select(["id", "participant_type", "participant_id"])
@@ -289,7 +294,7 @@ pub(crate) async fn load_conversation(
         }
 
         let mut stored = crate::db::table("agent_conversation_messages")
-            .select(["payload"])
+            .select(["payload", "status"])
             .filter(crate::db::col("conversation_id").eq(id.as_str()))
             .order_by(crate::db::col("id").desc())
             .limit(max_messages.max(1) as u64)
@@ -298,9 +303,13 @@ pub(crate) async fn load_conversation(
         stored.reverse();
 
         let mut messages = Vec::with_capacity(stored.len());
+        let mut awaiting_approval = false;
         for row in stored {
             let msg: Message = serde_json::from_str(&row.payload)
                 .map_err(|error| Error::msg(format!("stored conversation message isn't valid JSON: {error}")))?;
+            if msg.role == super::message::Role::Assistant {
+                awaiting_approval = row.status == MessageStatus::AwaitingApproval.as_str();
+            }
             messages.push(msg);
         }
 
@@ -314,11 +323,23 @@ pub(crate) async fn load_conversation(
             messages.drain(..first_non_tool);
         }
 
-        Ok((id.clone(), messages))
+        Ok(LoadedConversation {
+            id: id.clone(),
+            messages,
+            awaiting_approval,
+        })
     } else {
-        Ok((ConversationId::generate(), Vec::new()))
+        Ok(LoadedConversation {
+            id: ConversationId::generate(),
+            messages: Vec::new(),
+            awaiting_approval: false,
+        })
     }
 }
+
+/// How many conversations one prune statement deletes, within every database's limit on placeholders.
+#[cfg(feature = "database")]
+const PRUNE_CHUNK: usize = 1_000;
 
 /// Delete stored conversations (and their messages) whose `updated_at` timestamp is older than
 /// `older_than`, returning the number of conversations removed.
@@ -334,34 +355,33 @@ pub async fn prune_conversations(older_than: impl Into<jiff::ZonedDateTimeArithm
         .checked_sub(jiff::SignedDuration::try_from(duration).unwrap_or_default())
         .map_err(|error| Error::msg(format!("invalid prune duration: {error}")))?;
 
-    #[derive(crate::db::FromRow)]
-    struct IdRow {
-        id: String,
+    let mut deleted = 0;
+    loop {
+        let ids: Vec<String> = crate::db::table("agent_conversations")
+            .filter(crate::db::col("updated_at").lt(cutoff))
+            .order_by("updated_at")
+            .limit(PRUNE_CHUNK as u64)
+            .use_write_connection()
+            .pluck("id")
+            .await?;
+
+        if ids.is_empty() {
+            return Ok(deleted);
+        }
+
+        deleted += crate::db::transaction(async |_| {
+            crate::db::table("agent_conversation_messages")
+                .filter(crate::db::col("conversation_id").is_in(&ids))
+                .delete()
+                .await?;
+
+            crate::db::table("agent_conversations")
+                .filter(crate::db::col("id").is_in(&ids))
+                .delete()
+                .await
+        })
+        .await?;
     }
-
-    let expired: Vec<IdRow> = crate::db::table("agent_conversations")
-        .select(["id"])
-        .filter(crate::db::col("updated_at").lt(cutoff))
-        .get()
-        .await?;
-
-    if expired.is_empty() {
-        return Ok(0);
-    }
-
-    let ids: Vec<&str> = expired.iter().map(|row| row.id.as_str()).collect();
-
-    crate::db::table("agent_conversation_messages")
-        .filter(crate::db::col("conversation_id").is_in(ids.clone()))
-        .delete()
-        .await?;
-
-    let deleted = crate::db::table("agent_conversations")
-        .filter(crate::db::col("id").is_in(ids))
-        .delete()
-        .await?;
-
-    Ok(deleted)
 }
 
 /// Delete stored conversations older than `older_than`.
@@ -474,6 +494,12 @@ pub(crate) async fn ensure_conversation(
     Ok(())
 }
 
+/// Run `callback` in a transaction, so the messages it appends are stored together or not at all.
+#[cfg(feature = "database")]
+pub(crate) async fn store_together(callback: impl AsyncFnOnce() -> Result<()>) -> Result<()> {
+    crate::db::transaction(async |_| callback().await).await
+}
+
 #[cfg(feature = "database")]
 pub(crate) async fn append_conversation_message(
     id: &ConversationId,
@@ -563,13 +589,14 @@ struct ConversationRow {
 #[derive(Debug, crate::db::FromRow)]
 struct StoredMessageRow {
     payload: String,
+    status: String,
 }
 
 #[cfg(not(feature = "database"))]
 pub(crate) async fn load_conversation(
     _target: &ConversationTarget,
     _max_messages: usize,
-) -> Result<(ConversationId, Vec<Message>)> {
+) -> Result<LoadedConversation> {
     Err(Error::msg(
         "stored conversations require a database feature (such as `database-sqlite` or `database-postgres`)",
     ))
@@ -584,6 +611,11 @@ pub(crate) async fn ensure_conversation(
     _custom_meta: Option<&serde_json::Value>,
 ) -> Result<()> {
     Ok(())
+}
+
+#[cfg(not(feature = "database"))]
+pub(crate) async fn store_together(callback: impl AsyncFnOnce() -> Result<()>) -> Result<()> {
+    callback().await
 }
 
 #[cfg(not(feature = "database"))]

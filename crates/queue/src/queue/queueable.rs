@@ -103,6 +103,9 @@ macro_rules! __serde_queueable {
 #[doc(hidden)]
 pub use crate::__serde_queueable as serde_queueable;
 
+serde_queueable!(crate::auth::events::AttemptingLogin);
+serde_queueable!(crate::auth::events::LoginThrottled);
+
 /// Implement [`Queueable`] so that the queue can store the struct, with its model fields stored
 /// as keys.
 ///

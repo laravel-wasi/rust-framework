@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -51,10 +51,10 @@ pub(crate) fn expand(input: Input) -> syn::Result<TokenStream> {
     let directory_path = directory
         .to_str()
         .ok_or_else(|| error(format!("`{}` isn't valid UTF-8", directory.display())))?;
-    let files = files(&directory).map_err(error)?;
+    let names = migration_names(&directory).map_err(error)?;
 
     let Input { visibility, name, .. } = input;
-    if files.is_empty() {
+    if names.is_empty() {
         let build = build();
         return Ok(quote! {
             #visibility fn #name() -> ::laravel::db::Migrations {
@@ -67,26 +67,25 @@ pub(crate) fn expand(input: Input) -> syn::Result<TokenStream> {
     let mut wrappers = Vec::new();
     let mut migrations = Vec::new();
     let mut unparsed = false;
-    for (index, file) in files.iter().enumerate() {
+    for (index, migration_name) in names.iter().enumerate() {
         let module = format_ident!("__{index}");
-        let file_name = &file.file_name;
+        let file_name = format!("{migration_name}.rs");
         modules.push(quote! {
             #[path = #file_name]
             mod #module;
         });
 
         // Once included, the compiler reports a file that doesn't parse at its real location...
-        let text = std::fs::read_to_string(&file.path).ok();
+        let text = std::fs::read_to_string(directory.join(file_name)).ok();
         let Some(source) = text.as_deref().and_then(|text| syn::parse_file(text).ok()) else {
             unparsed = true;
             continue;
         };
 
-        let (step, wrapper) = match migrate(&file.name, &source.items).map_err(error)? {
-            Migrate::Function(function) => step(&file.name, function, &module, index)?,
+        let (step, wrapper) = match migrate(migration_name, &source.items).map_err(error)? {
+            Migrate::Function(function) => step(migration_name, function, &module, index)?,
             Migrate::Macro => transaction_step(&module, &format_ident!("migrate"), index),
         };
-        let migration_name = &file.name;
         wrappers.push(wrapper);
         migrations.push(quote! { ::laravel::db::__Migration::__new(#migration_name, #step) });
     }
@@ -130,20 +129,14 @@ fn build() -> u64 {
     now.as_secs().rotate_left(32) ^ u64::from(now.subsec_nanos()) ^ u64::from(std::process::id())
 }
 
-struct MigrationFile {
-    name: String,
-    file_name: String,
-    path: PathBuf,
-}
-
-/// The directory's `.rs` files, by name, in name order. Subdirectories and dotfiles are left out.
-fn files(directory: &Path) -> Result<Vec<MigrationFile>, String> {
+/// The directory's migration names in run order, excluding subdirectories and dotfiles.
+fn migration_names(directory: &Path) -> Result<Vec<String>, String> {
     let unreadable = |error: std::io::Error| format!("`{}` can't be read: {error}", directory.display());
     if !directory.is_dir() {
         return Err(format!("there's no migrations directory `{}`", directory.display()));
     }
 
-    let mut files = Vec::new();
+    let mut names = Vec::new();
     for entry in std::fs::read_dir(directory).map_err(unreadable)? {
         let path = entry.map_err(unreadable)?.path();
         if !path.is_file() || path.extension().is_none_or(|extension| extension != "rs") {
@@ -153,28 +146,20 @@ fn files(directory: &Path) -> Result<Vec<MigrationFile>, String> {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .ok_or_else(|| format!("migration `{}` isn't named in valid UTF-8", path.display()))?;
-        let file_name = path
-            .file_name()
-            .and_then(|file_name| file_name.to_str())
-            .ok_or_else(|| format!("migration `{}` isn't named in valid UTF-8", path.display()))?;
         if !name.starts_with('.') {
-            files.push(MigrationFile {
-                name: name.to_owned(),
-                file_name: file_name.to_owned(),
-                path,
-            });
+            names.push(name.to_owned());
         }
     }
-    files.sort_by(|left, right| left.name.cmp(&right.name));
+    names.sort();
 
-    Ok(files)
+    Ok(names)
 }
 
 /// Where a migration's `migrate` function comes from.
 enum Migrate<'a> {
     Function(&'a ItemFn),
     /// A macro invoked at the top of the file, such as `laravel::cache::tables!()`, that expands to
-    /// a `migrate` taking `&mut AnyTransaction<'_>`.
+    /// a `migrate` taking `&mut Transaction<'_>`.
     Macro,
 }
 
@@ -219,30 +204,25 @@ fn step(name: &str, function: &ItemFn, module: &Ident, index: usize) -> syn::Res
         (1, Some(FnArg::Typed(parameter))) => Some(&*parameter.ty),
         _ => None,
     };
-    let transaction = match parameter {
-        Some(ty) if is_mut_reference_to(ty, "Transaction") => true,
-        Some(ty) if is_reference_to(ty, "Connection") => false,
-        _ => {
-            return Err(syn::Error::new(
-                Span::call_site(),
-                format!("`{ident}` in migration `{name}` must take `&mut Transaction<'_>` or `&Connection`"),
-            ));
-        }
-    };
 
-    Ok(if transaction {
-        transaction_step(module, ident, index)
-    } else {
-        let wrapper = format_ident!("__step_{index}");
-        (
-            quote! { ::laravel::db::__Step::Connection(#wrapper) },
-            quote! {
-                fn #wrapper(db: &::laravel::db::Connection) -> ::laravel::db::__StepFuture<'_> {
-                    ::std::boxed::Box::pin(#module::#ident(db))
-                }
-            },
-        )
-    })
+    match parameter {
+        Some(ty) if is_mut_reference_to(ty, "Transaction") => Ok(transaction_step(module, ident, index)),
+        Some(ty) if is_reference_to(ty, "Connection") => {
+            let wrapper = format_ident!("__step_{index}");
+            Ok((
+                quote! { ::laravel::db::__Step::Connection(#wrapper) },
+                quote! {
+                    fn #wrapper(db: &::laravel::db::Connection) -> ::laravel::db::__StepFuture<'_> {
+                        ::std::boxed::Box::pin(#module::#ident(db))
+                    }
+                },
+            ))
+        }
+        _ => Err(syn::Error::new(
+            Span::call_site(),
+            format!("`{ident}` in migration `{name}` must take `&mut Transaction<'_>` or `&Connection`"),
+        )),
+    }
 }
 
 /// The step and wrapper for a `migrate` that takes `&mut Transaction<'_>`.

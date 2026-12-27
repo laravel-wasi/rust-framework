@@ -250,7 +250,7 @@ pub(super) fn lookup<F: Feature>(context: &Context, scope: Option<&F::Scope>) ->
 
     let key = key_of(scope);
     match context
-        .local::<crate::feature::Memos>()
+        .local::<Memos>()
         .get(F::NAME, &key)
         .as_ref()
         .and_then(F::Value::from_json)
@@ -279,20 +279,17 @@ pub(super) async fn settle<F: Feature>(
     let value = resolver.await?;
     let json = value.to_json()?;
     let text = json.to_string();
-    let replace = match stored {
-        Some(_) => true,
-        None => match store.add(F::NAME, &key, &text).await? {
-            None => false,
-            Some(earlier) => match decode::<F::Value>(&earlier) {
-                Some((value, json)) => return Ok(publish(context, F::NAME, key, value, json)),
-                None => true,
-            },
-        },
-    };
-    if replace {
-        tracing::warn!(feature = F::NAME, scope = %key, "A stored feature value no longer decodes, so it was resolved again");
-        store.set(F::NAME, &key, &text).await?;
+    if stored.is_none() {
+        let Some(earlier) = store.add(F::NAME, &key, &text).await? else {
+            return Ok(publish(context, F::NAME, key, value, json));
+        };
+        if let Some((value, json)) = decode::<F::Value>(&earlier) {
+            return Ok(publish(context, F::NAME, key, value, json));
+        }
     }
+
+    tracing::warn!(feature = F::NAME, scope = %key, "A stored feature value no longer decodes, so it was resolved again");
+    store.set(F::NAME, &key, &text).await?;
 
     Ok(publish(context, F::NAME, key, value, json))
 }
@@ -300,7 +297,7 @@ pub(super) async fn settle<F: Feature>(
 /// Memoize the value, unless a concurrent check in this context got there first.
 fn publish<V: Sealed>(context: &Context, feature: &'static str, key: ScopeKey, value: V, json: Json) -> V {
     context
-        .local::<crate::feature::Memos>()
+        .local::<Memos>()
         .remember(feature, key, json)
         .and_then(|earlier| V::from_json(&earlier))
         .unwrap_or(value)
@@ -362,7 +359,7 @@ fn settle_external(context: &Context, name: String, key: ScopeKey, stored: Optio
         .unwrap_or(Json::Bool(false));
 
     context
-        .local::<crate::feature::Memos>()
+        .local::<Memos>()
         .remember(name, key, json.clone())
         .unwrap_or(json)
 }

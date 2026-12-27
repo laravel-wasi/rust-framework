@@ -499,16 +499,14 @@ async fn answer<T: Send + 'static, I: Input<T> + 'static>(
     default: Option<T>,
     validation: Validation<T>,
 ) -> Result<T, PromptError> {
-    let kind = input.kind();
     input.configuration(question)?;
     input.validate(question, default.as_ref())?;
 
     let answer = if console.no_interaction {
         default
     } else if let Some(script) = &mut console.script {
-        let answer = input
-            .resolve(question, next_expected(&mut script.expected, question, kind)?)
-            .await?;
+        let expected = script.next_answer(question, input.kind())?;
+        let answer = input.resolve(question, expected).await?;
         Some(input.or_default(answer, default.as_ref()))
     } else if console.is_interactive() {
         console.space_after_prompt()?;
@@ -859,6 +857,18 @@ impl Script {
         }
     }
 
+    fn next_answer(&mut self, question: &str, kind: ExpectedKind) -> Result<Answer, PromptError> {
+        let matches = |next: &mut ExpectedPrompt| next.question == question && next.answer.kind() == kind;
+        let Some(next) = self.expected.pop_front_if(matches) else {
+            return Err(PromptError::Io(io::Error::other(format!(
+                "unexpected prompt {question:?} ({kind:?}); next expectation: {:?}",
+                self.expected.front()
+            ))));
+        };
+
+        Ok(next.answer)
+    }
+
     /// The prompts that went wrong, and those the command didn't ask.
     pub(super) fn unmet(&self) -> Vec<String> {
         let mut unmet = self.failures.clone();
@@ -871,22 +881,6 @@ impl Script {
 
         unmet
     }
-}
-
-fn next_expected(
-    expected: &mut VecDeque<ExpectedPrompt>,
-    question: &str,
-    kind: ExpectedKind,
-) -> Result<Answer, PromptError> {
-    let next = expected.front();
-
-    if !next.is_some_and(|next| next.question == question && next.answer.kind() == kind) {
-        return Err(PromptError::Io(io::Error::other(format!(
-            "unexpected prompt {question:?} ({kind:?}); next expectation: {next:?}"
-        ))));
-    }
-
-    Ok(expected.pop_front().expect("the expectation matched").answer)
 }
 
 impl Console {

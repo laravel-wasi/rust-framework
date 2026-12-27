@@ -273,10 +273,15 @@ pub(crate) fn classify_postgres(code: &str, message: &str) -> ErrorKind {
     }
 }
 
+/// The text in the error a MySQL or MariaDB upsert raises when an incoming row duplicates a row
+/// other than the one its unique columns match.
+pub(crate) const UPSERT_MISMATCH: &str = "duplicate entry outside the unique columns of the upsert";
+
 #[cfg(feature = "database-mysql")]
 pub(crate) fn classify_mysql(errno: u16, state: &str, message: &str) -> ErrorKind {
     match errno {
         1062 | 1586 => ErrorKind::UniqueViolation,
+        1690 if message.contains(UPSERT_MISMATCH) => ErrorKind::UniqueViolation,
         1216 | 1217 | 1451 | 1452 => ErrorKind::ForeignKeyViolation,
         3819 | 4025 => ErrorKind::CheckViolation,
         1048 | 1364 => ErrorKind::NotNullViolation,

@@ -100,45 +100,32 @@ impl Finish {
     }
 
     fn register(&self, key: Option<&str>, callback: Callback) -> std::result::Result<(), Reject> {
-        loop {
-            match self.state.load(Ordering::Acquire) {
-                EMPTY => {
-                    if self
-                        .state
-                        .compare_exchange(EMPTY, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        break;
-                    }
-                }
-                ACTIVE => break,
-                CLOSED => return Err(Reject::Closed),
-                UNOWNED => return Err(Reject::Unowned),
-                _ => unreachable!(),
+        if self.state.load(Ordering::Acquire) != ACTIVE {
+            match self
+                .state
+                .compare_exchange(EMPTY, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) | Err(ACTIVE) => {}
+                Err(CLOSED) => return Err(Reject::Closed),
+                Err(UNOWNED) => return Err(Reject::Unowned),
+                Err(_) => unreachable!(),
             }
         }
 
         let queue = self.queue.get_or_init(|| Box::new(Mutex::default()));
-        // Release the lock before dropping a replaced or rejected callback, since its `Drop` is
-        // application code.
-        let mut callback = Some(callback);
-        let outcome = {
+
+        // Drop replaced and rejected callbacks outside the lock, since their `Drop` can register more work...
+        let replaced = {
             let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.closed {
-                Err(Reject::Closed)
-            } else {
-                Ok(guard.push(key, callback.take().expect("callback taken once")))
+                return Err(Reject::Closed);
             }
-        };
-        drop(callback);
 
-        match outcome {
-            Ok(replaced) => {
-                drop(replaced);
-                Ok(())
-            }
-            Err(reject) => Err(reject),
-        }
+            guard.push(key, callback)
+        };
+        drop(replaced);
+
+        Ok(())
     }
 
     /// Marks the queue closed when empty, or returns `true` when registered callbacks need to be
@@ -156,14 +143,7 @@ impl Finish {
 
     /// Closes the queue and drops any unrun callbacks outside the lock.
     pub(super) fn close(&self) {
-        if self
-            .state
-            .compare_exchange(EMPTY, CLOSED, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return;
-        }
-        if matches!(self.state.load(Ordering::Acquire), CLOSED | UNOWNED) {
+        if !self.begin_finish() {
             return;
         }
 
@@ -242,36 +222,29 @@ impl<F: Future> Future for RunWork<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `Stage::Running(fut)` is structurally pinned and never moved out; it is only
-        // dropped in place once it returns `Poll::Ready`.
+        // SAFETY: `Stage::Running` pins the future until it is dropped in place...
         let this = unsafe { self.get_unchecked_mut() };
 
         loop {
             match &mut this.stage {
                 Stage::Running(fut) => {
-                    // SAFETY: `fut` is structurally pinned inside `self`.
-                    match unsafe { Pin::new_unchecked(fut) }.poll(cx) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(output) => {
-                            this.stage = Stage::Done;
-                            let Some(finish) = this.context.finish() else {
-                                return Poll::Ready(output);
-                            };
-                            this.stage = Stage::Finishing {
-                                finish,
-                                output: Some(output),
-                            };
-                        }
-                    }
-                }
-                Stage::Finishing { finish, output } => match finish.as_mut().poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => {
-                        let output = output.take().expect("RunWork polled after Ready");
-                        this.stage = Stage::Done;
+                    // SAFETY: `fut` is structurally pinned inside `self`...
+                    let output = task::ready!(unsafe { Pin::new_unchecked(fut) }.poll(cx));
+                    this.stage = Stage::Done;
+                    let Some(finish) = this.context.finish() else {
                         return Poll::Ready(output);
-                    }
-                },
+                    };
+                    this.stage = Stage::Finishing {
+                        finish,
+                        output: Some(output),
+                    };
+                }
+                Stage::Finishing { finish, output } => {
+                    task::ready!(finish.as_mut().poll(cx));
+                    let output = output.take().expect("RunWork polled after Ready");
+                    this.stage = Stage::Done;
+                    return Poll::Ready(output);
+                }
                 Stage::Done => panic!("RunWork polled after completion"),
             }
         }
@@ -460,26 +433,35 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["a2", "b", "a3"]);
     }
 
-    #[tokio::test]
-    async fn replacing_a_keyed_callback_drops_the_previous_one_outside_the_lock() {
-        struct DropRegisters;
+    #[test]
+    fn replacing_a_keyed_callback_drops_the_previous_one_outside_the_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct DropRegisters(mpsc::Sender<()>);
 
         impl Drop for DropRegisters {
             fn drop(&mut self) {
                 on_finish(|| async { Ok(()) });
+                self.0.send(()).unwrap();
             }
         }
 
-        context()
-            .run_work(async {
-                let guard = DropRegisters;
+        let (registered, done) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let guard = DropRegisters(registered);
+            context().sync_scope(|| {
                 on_finish_for("k", move || async move {
-                    let _ = guard;
+                    drop(guard);
                     Ok(())
                 });
                 on_finish_for("k", || async { Ok(()) });
-            })
-            .await;
+            });
+        });
+
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("dropping the replaced callback can register another callback");
+        worker.join().unwrap();
     }
 
     #[tokio::test]

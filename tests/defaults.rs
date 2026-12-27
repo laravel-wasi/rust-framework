@@ -625,6 +625,33 @@ async fn configured_proxies_report_the_client() {
 }
 
 #[tokio::test]
+async fn only_the_listed_forwarded_headers_are_trusted() {
+    let app = Application::configure()
+        .replace_env([("APP_URL", "https://shop.example.com")].into_iter().collect())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.get("/client", |request: Request| async move {
+                    let forwarded_host = request.header("x-forwarded-host");
+                    format!("{} {} {forwarded_host:?}", request.ip(), request.origin())
+                });
+            });
+        })
+        .with_middleware(|middleware, _| {
+            middleware.trust_forwarded_headers(["X-Forwarded-For", "x-forwarded-proto"]);
+            middleware.trust_proxies(["*"]);
+        })
+        .create();
+
+    app.get("/api/client")
+        .header("host", "shop.example.com")
+        .header("x-forwarded-for", "203.0.113.7")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "evil.example.com")
+        .await
+        .assert_see("203.0.113.7 https://shop.example.com None");
+}
+
+#[tokio::test]
 async fn laravel_cloud_reports_the_client_its_proxy_saw() {
     let app = Application::configure()
         .replace_env([("LARAVEL_CLOUD", "1")].into_iter().collect())

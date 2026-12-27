@@ -16,20 +16,35 @@ pub(crate) use laravel_cloud::LaravelCloudProvider;
 pub(crate) use openai::OpenAiProvider;
 pub(crate) use openai_compatible::OpenAiCompatibleProvider;
 pub(crate) use typesafe::{
-    TypeSafeProvider, encode_evaluate_body, encode_questions, parse_classification_response, send_evaluate_request,
+    TypeSafeProvider, classification_body, encode_questions, parse_classification_response, send_classification_request,
 };
 pub(crate) use xai::XaiProvider;
 
-/// Normalize a JSON Schema for OpenAI's `strict: true` mode: every `object` schema sets
-/// `additionalProperties: false` and lists every property key in `required`, turning originally
-/// optional properties into nullable types so `Option<T>` deserializes cleanly.
-pub(crate) fn normalize_openai_strict_schema(schema: &Value) -> Value {
-    let Some(obj) = schema.as_object() else {
-        return schema.clone();
+fn openai_schema(schema: &Value, strict: bool) -> (Value, bool) {
+    if strict && let Some(normalized) = normalize_openai_strict_schema(schema) {
+        return (normalized, true);
+    }
+
+    (schema.clone(), false)
+}
+
+fn normalize_openai_strict_schema(schema: &Value) -> Option<Value> {
+    let obj = schema.as_object()?;
+    let is_object = match obj.get("type") {
+        Some(Value::String(ty)) => ty == "object",
+        Some(Value::Array(types)) => types.iter().any(|ty| ty == "object"),
+        _ if obj.contains_key("anyOf") || obj.contains_key("$ref") => false,
+        _ => return None,
     };
+    if let Some(additional) = obj.get("additionalProperties") {
+        if additional != false {
+            return None;
+        }
+    } else if is_object && !obj.contains_key("properties") {
+        return None;
+    }
 
     let mut out = obj.clone();
-
     if let Some(Value::Object(props)) = obj.get("properties") {
         let orig_required: std::collections::HashSet<&str> = obj
             .get("required")
@@ -40,7 +55,7 @@ pub(crate) fn normalize_openai_strict_schema(schema: &Value) -> Value {
         let mut new_props = serde_json::Map::new();
         let mut all_required = Vec::with_capacity(props.len());
         for (key, prop_schema) in props {
-            let mut normalized = normalize_openai_strict_schema(prop_schema);
+            let mut normalized = normalize_openai_strict_schema(prop_schema)?;
             if !orig_required.contains(key.as_str()) {
                 normalized = make_nullable(normalized);
             }
@@ -54,22 +69,33 @@ pub(crate) fn normalize_openai_strict_schema(schema: &Value) -> Value {
     }
 
     if let Some(items) = obj.get("items") {
-        out.insert("items".into(), normalize_openai_strict_schema(items));
+        out.insert("items".into(), normalize_openai_strict_schema(items)?);
     }
 
     for combinator in ["anyOf", "oneOf", "allOf"] {
-        if let Some(Value::Array(variants)) = obj.get(combinator) {
-            out.insert(
-                combinator.into(),
-                Value::Array(variants.iter().map(normalize_openai_strict_schema).collect()),
-            );
+        if let Some(Value::Array(variants)) = out.get_mut(combinator) {
+            for variant in variants {
+                *variant = normalize_openai_strict_schema(variant)?;
+            }
         }
     }
 
-    Value::Object(out)
+    if let Some(Value::Object(definitions)) = out.get_mut("$defs") {
+        for definition in definitions.values_mut() {
+            *definition = normalize_openai_strict_schema(definition)?;
+        }
+    }
+
+    Some(Value::Object(out))
 }
 
-fn make_nullable(schema: Value) -> Value {
+fn make_nullable(mut schema: Value) -> Value {
+    if let Some(Value::Array(values)) = schema.get_mut("enum")
+        && !values.contains(&Value::Null)
+    {
+        values.push(Value::Null);
+    }
+
     if let Some(obj) = schema.as_object() {
         if let Some(Value::String(ty)) = obj.get("type") {
             if ty == "null" {
@@ -93,6 +119,8 @@ fn make_nullable(schema: Value) -> Value {
     serde_json::json!({ "anyOf": [schema, { "type": "null" }] })
 }
 
+use std::time::Duration;
+
 use base64::Engine as _;
 use serde_json::Value;
 
@@ -101,10 +129,42 @@ use super::embeddings::{Embedding, EmbeddingInput, EmbeddingProviderResponse};
 use super::error::{InsufficientCredits, Overloaded, ProviderError, RateLimited, parse_retry_after};
 use super::image::{GeneratedImage, ImageProviderResponse, ImageUsage};
 use super::media::decode_base64;
-use super::message::Usage;
+use super::message::{Role, Usage};
+use super::step::StepRequest;
 use super::transcription::{TranscriptionProviderResponse, TranscriptionSegment, TranscriptionUsage};
-use crate::http::client::Response;
+use crate::http::client::{PendingRequest, Response};
 use crate::{Error, Result};
+
+/// Combine top-level `instructions` and any non-empty `Role::System` messages into one system prompt
+/// for providers that carry system instructions in a dedicated field instead of the message list.
+pub(crate) fn system_instructions(request: &StepRequest) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(instructions) = request.instructions.as_deref()
+        && !instructions.is_empty()
+    {
+        parts.push(instructions.to_owned());
+    }
+    for message in &request.messages {
+        if message.role == Role::System {
+            let text = message.text();
+            if !text.is_empty() {
+                parts.push(text);
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+pub(crate) trait TimeLimit {
+    /// Let the request take up to `limit`, even when that outlasts the HTTP client's own timeout.
+    fn time_limit(self, limit: Duration) -> Self;
+}
+
+impl TimeLimit for PendingRequest {
+    fn time_limit(self, limit: Duration) -> Self {
+        self.timeout(limit).total_timeout(limit)
+    }
+}
 
 /// Append a JSON value to a list of multipart/form fields. Arrays expand into repeated `key[]`
 /// entries; objects serialize as JSON strings.
@@ -429,30 +489,56 @@ fn decode_embedding_value(provider: &str, value: &Value) -> Result<Vec<f32>> {
     )))
 }
 
+/// Replace the request's API key in a provider's message, since some endpoints quote the key they refuse.
+pub(crate) fn redact_api_key(message: &str, api_key: Option<&str>) -> String {
+    match api_key.filter(|key| !key.is_empty()) {
+        Some(key) => message.replace(key, "[redacted]"),
+        None => message.to_owned(),
+    }
+}
+
+/// The response's body, or its status's reason phrase when the body is empty.
+fn response_text<'a>(response: &Response, body: &'a str) -> &'a str {
+    if body.trim().is_empty() {
+        response.status().canonical_reason().unwrap_or("request failed")
+    } else {
+        body.trim()
+    }
+}
+
 /// Map an unsuccessful HTTP response from a provider into a typed AI error.
-pub(crate) fn map_http_error(provider: &str, response: &Response) -> Error {
-    let status = response.status().as_u16();
-    let retry_after = parse_retry_after(response.header("retry-after"));
+pub(crate) fn map_http_error(provider: &str, api_key: Option<&str>, response: &Response) -> Error {
     let body = response.text();
-    let parsed: Option<Value> = serde_json::from_str(&body).ok();
-    let message = parsed
-        .as_ref()
-        .and_then(|v| {
-            v.pointer("/error/message")
-                .or_else(|| v.get("message"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or_else(|| {
-            if body.trim().is_empty() {
-                response.status().canonical_reason().unwrap_or("request failed")
-            } else {
-                body.trim()
-            }
-        })
-        .to_owned();
+    let payload = serde_json::from_str(&body).unwrap_or(Value::Null);
+    classify_provider_error(
+        provider,
+        api_key,
+        Some(response.status().as_u16()),
+        parse_retry_after(response.header("retry-after")),
+        &payload,
+        response_text(response, &body),
+    )
+}
+
+fn classify_provider_error(
+    provider: &str,
+    api_key: Option<&str>,
+    status: Option<u16>,
+    retry_after: Option<Duration>,
+    payload: &Value,
+    fallback: &str,
+) -> Error {
+    let message = payload
+        .pointer("/error/message")
+        .or_else(|| payload.get("message"))
+        .or_else(|| payload.pointer("/detail/message"))
+        .or_else(|| payload.get("detail"))
+        .and_then(Value::as_str)
+        .unwrap_or(fallback);
+    let message = redact_api_key(message, api_key);
 
     let lower = message.to_ascii_lowercase();
-    if status == 402
+    if status == Some(402)
         || lower.contains("credit balance is too low")
         || lower.contains("insufficient_quota")
         || lower.contains("insufficient credits")
@@ -460,22 +546,23 @@ pub(crate) fn map_http_error(provider: &str, response: &Response) -> Error {
         return Error::from(InsufficientCredits::new(provider, message));
     }
 
-    if status == 429 {
+    if status == Some(429) {
         return Error::from(RateLimited::new(provider, message, retry_after));
     }
 
-    if status == 503 || status == 529 || lower.contains("overloaded") {
+    if matches!(status, Some(503 | 529)) || lower.contains("overloaded") {
         return Error::from(Overloaded::new(provider, message, retry_after));
     }
 
-    let failoverable = status >= 500 || status == 408;
-    let mut err = ProviderError::new(provider, Some(status), message, failoverable);
-    if let Some(code) = parsed.as_ref().and_then(|v| {
-        v.pointer("/error/type")
-            .or_else(|| v.pointer("/error/code"))
-            .and_then(Value::as_str)
-    }) {
-        err = err.with_code(code);
+    let failoverable = status.is_none_or(|code| code >= 500 || code == 408);
+    let mut err = ProviderError::new(provider, status, message, failoverable);
+    if let Some(code) = payload
+        .pointer("/error/type")
+        .or_else(|| payload.pointer("/error/code"))
+        .or_else(|| payload.pointer("/detail/error_type"))
+        .and_then(Value::as_str)
+    {
+        err = err.with_code(redact_api_key(code, api_key));
     }
     Error::from(err)
 }
@@ -485,7 +572,7 @@ pub(crate) fn map_http_error(provider: &str, response: &Response) -> Error {
 /// Mirrors `HandlesLaravelCloudErrors`: treats `401`, `403`, and `429` (`error.code == "rate_limited"`
 /// without a `Retry-After` header) as non-failoverable invalid API key errors, and treats
 /// `[500, 502, 503, 504, 520, 522, 524, 529]` as transiently overloaded.
-pub(crate) fn map_laravel_cloud_http_error(provider: &str, response: &Response) -> Error {
+pub(crate) fn map_laravel_cloud_http_error(provider: &str, api_key: Option<&str>, response: &Response) -> Error {
     let status = response.status().as_u16();
     let retry_after_header = response.header("retry-after").unwrap_or_default();
     let retry_after = parse_retry_after(Some(retry_after_header).filter(|h| !h.is_empty()));
@@ -501,14 +588,8 @@ pub(crate) fn map_laravel_cloud_http_error(provider: &str, response: &Response) 
                 .or_else(|| v.get("message"))
                 .and_then(Value::as_str)
         })
-        .unwrap_or_else(|| {
-            if body.trim().is_empty() {
-                response.status().canonical_reason().unwrap_or("request failed")
-            } else {
-                body.trim()
-            }
-        })
-        .to_owned();
+        .unwrap_or_else(|| response_text(response, &body));
+    let message = redact_api_key(message, api_key);
 
     if status == 401
         || status == 403
@@ -542,7 +623,7 @@ pub(crate) fn map_laravel_cloud_http_error(provider: &str, response: &Response) 
 ///
 /// Unwraps list-wrapped Gemini error payloads (`0.error`) and classifies `401`, `400` with
 /// `API_KEY_INVALID`, and `403` unregistered/leaked-key responses as non-failoverable.
-pub(crate) fn map_gemini_http_error(provider: &str, response: &Response) -> Error {
+pub(crate) fn map_gemini_http_error(provider: &str, api_key: Option<&str>, response: &Response) -> Error {
     let status = response.status().as_u16();
     let retry_after = parse_retry_after(response.header("retry-after"));
     let body = response.text();
@@ -552,14 +633,8 @@ pub(crate) fn map_gemini_http_error(provider: &str, response: &Response) -> Erro
         .and_then(|v| v.pointer("/0/error").or_else(|| v.get("error")));
     let message = err_obj
         .and_then(|e| e.get("message").and_then(Value::as_str))
-        .unwrap_or_else(|| {
-            if body.trim().is_empty() {
-                response.status().canonical_reason().unwrap_or("request failed")
-            } else {
-                body.trim()
-            }
-        })
-        .to_owned();
+        .unwrap_or_else(|| response_text(response, &body));
+    let message = redact_api_key(message, api_key);
 
     let is_invalid_key = match status {
         401 => true,

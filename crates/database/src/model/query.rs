@@ -2,7 +2,7 @@
 
 use std::borrow::Borrow;
 use std::panic::Location;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use futures_util::TryStreamExt;
 use futures_util::future::BoxFuture;
@@ -13,7 +13,7 @@ use super::{Column, ComparableTo, InlineColumn, Loader, Model, ModelNotFound, Qu
 use crate::Result;
 use crate::db::{
     Builder, ColumnName, Condition, Decode, Expr, ExprKind, IntoColumn, IntoExpr, MultipleRecordsFound, On,
-    RecordNotFound, Row, Source, col, read,
+    RecordNotFound, Row, Source, TransactionObserver, TransactionOutcome, col, read,
 };
 use crate::error::ErrorInternals as _;
 use crate::pagination::{CursorPaginator, Paginate, Paginator, SimplePaginator};
@@ -35,26 +35,45 @@ pub(crate) fn on<M: Model>() -> On {
     }
 }
 
-/// The connection a model was read from.
+/// The connection a model was read from, and the transaction that last wrote or reloaded it.
 ///
 /// The model's writes and the queries of its relations run on the same connection. `#[model]`
 /// adds this value to the struct as a hidden field. It takes no part in comparing, ordering, or
 /// hashing models.
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
-pub struct __Connection(Option<Arc<str>>);
+pub struct __Connection {
+    name: Option<Arc<str>>,
+    synced_in: Option<TransactionObserver>,
+}
 
 impl __Connection {
     #[doc(hidden)]
     pub fn __read_from(name: &Arc<str>) -> Self {
-        Self(Some(Arc::clone(name)))
+        Self {
+            name: Some(Arc::clone(name)),
+            synced_in: None,
+        }
     }
 
     /// Returns the name of the connection the model was read from, or `None` when the model came
     /// from the default connection.
     #[doc(hidden)]
     pub fn name(&self) -> Option<&str> {
-        self.0.as_deref()
+        self.name.as_deref()
+    }
+
+    /// Records the transaction or savepoint that wrote or reloaded the model, if any.
+    pub(super) fn set_synced_in(&mut self, transaction: Option<TransactionObserver>) {
+        self.synced_in = transaction;
+    }
+
+    /// Returns whether the model may hold values that a rollback took out of its row.
+    pub(super) fn rolled_back(&self) -> bool {
+        self.synced_in
+            .as_ref()
+            .and_then(TransactionObserver::outcome)
+            .is_some_and(|outcome| outcome != TransactionOutcome::Committed)
     }
 
     /// Moves `query`, a query of a related model, onto this connection.
@@ -62,7 +81,7 @@ impl __Connection {
     /// A query that names its own connection, as a related model's `#[model(connection)]` does,
     /// keeps it.
     pub(crate) fn relate<N>(&self, mut query: Builder<N>) -> Builder<N> {
-        if let (Some(name), On::Default) = (&self.0, &query.on) {
+        if let (Some(name), On::Default) = (&self.name, &query.on) {
             query.on = On::Named(name.to_string());
         }
         query
@@ -120,7 +139,7 @@ pub(crate) fn table_of<M: Model>() -> Builder {
 /// and reloads.
 pub fn query_of<M: Model>(model: &M) -> Builder<M> {
     let mut query = __query::<M>();
-    if let Some(name) = &model.__connection().0 {
+    if let Some(name) = &model.__connection().name {
         query.on = On::Named(name.to_string());
     }
     query
@@ -193,14 +212,9 @@ impl<M: Model> Builder<M> {
         let location = self.call_site();
         let query = self.clone();
         async move {
-            let prepared = prepared_rows(&query, location)?;
-            let (rows, reader) = prepared.rows.rows().await?;
-            let mut models = Vec::with_capacity(rows.len());
-            for row in &rows {
-                models.push(hydrate_row(row, reader.read(row)?, &prepared.plan.inlined, location)?);
-            }
-
-            loaded(prepared.plan.loaders, models, query.uses_write_connection(), location).await
+            let (query, plan) = prepared_rows(&query, location)?;
+            let (rows, reader) = query.rows().await?;
+            plan.many(rows, |row| reader.read(row)).await
         }
     }
 
@@ -288,34 +302,13 @@ impl<M: Model> Builder<M> {
         }
         select_joined_orders::<M>(&mut query);
         let connection = query.connection_name();
-        let use_write_connection = query.uses_write_connection();
-        let plan: Arc<Mutex<Option<HydratePlan<M>>>> = Arc::new(Mutex::new(None));
-        let store = Arc::clone(&plan);
-        crate::pagination::cursor_paginate(
-            query,
-            per_page,
-            move |page| {
-                Box::pin(async move {
-                    let prepared = prepared_rows(&page, location)?;
-                    *store.lock().unwrap_or_else(PoisonError::into_inner) = Some(prepared.plan);
-                    prepared.rows.into_query().select().await
-                })
-            },
-            move |rows| {
-                Box::pin(async move {
-                    let plan = plan
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take()
-                        .unwrap_or_default();
-                    let models = rows
-                        .iter()
-                        .map(|row| hydrate_row(row, read(row, connection.as_ref())?, &plan.inlined, location))
-                        .collect::<Result<Vec<_>>>()?;
-                    loaded(plan.loaders, models, use_write_connection, location).await
-                })
-            },
-        )
+
+        crate::pagination::cursor_paginate(query, per_page, move |page| {
+            let (rows, plan) = prepared_rows(&page, location)?;
+            let map = move |rows| plan.many(rows, move |row| read(row, connection.as_ref()));
+
+            Ok((rows, map))
+        })
     }
 
     /// Returns the first matching model, or `None` when no row matches.
@@ -326,15 +319,21 @@ impl<M: Model> Builder<M> {
     /// can't be read into the model.
     #[track_caller]
     pub fn first(&self) -> impl Future<Output = Result<Option<M>>> + Send + use<M> {
-        let location = self.call_site();
-        first_model(self.clone(), location)
+        self.clone().into_first()
     }
 
     /// [`Self::first`], taking this query instead of copying it.
     #[track_caller]
     fn into_first(self) -> impl Future<Output = Result<Option<M>>> + Send + use<M> {
         let location = self.call_site();
-        first_model(self, location)
+        async move {
+            let (query, plan) = prepared_rows(&self, location)?;
+            let Some((row, reader)) = query.first_row().await? else {
+                return Ok(None);
+            };
+
+            plan.one(&row, reader.read(&row)?).await.map(Some)
+        }
     }
 
     /// Returns the first matching model, or an error when no row matches.
@@ -482,24 +481,14 @@ impl<M: Model> Builder<M> {
         let location = self.call_site();
         let query = self.clone();
         async move {
-            let mut prepared = prepared_rows(&query, location)?;
-            let limit = prepared.rows.select.limit.map_or(2, |existing| existing.min(2));
-            prepared.rows.select.limit = Some(limit);
-            let (mut rows, reader) = prepared.rows.rows().await?;
-            match (rows.pop(), rows.is_empty()) {
-                (Some(row), true) => {
-                    let mut model = hydrate_row(&row, reader.read(&row)?, &prepared.plan.inlined, location)?;
-                    load_all(
-                        &prepared.plan.loaders,
-                        std::slice::from_mut(&mut model),
-                        query.uses_write_connection(),
-                        location,
-                    )
-                    .await?;
-                    Ok(model)
-                }
-                (None, _) => Err(crate::Error::from(RecordNotFound).at(location)),
-                (Some(_), false) => Err(crate::Error::from(MultipleRecordsFound).at(location)),
+            let (mut query, plan) = prepared_rows(&query, location)?;
+            query.select.limit = Some(query.select.limit.unwrap_or(2).min(2));
+            let (rows, reader) = query.rows().await?;
+
+            match rows.as_slice() {
+                [] => Err(crate::Error::from(RecordNotFound).at(location)),
+                [row] => plan.one(row, reader.read(row)?).await,
+                _ => Err(crate::Error::from(MultipleRecordsFound).at(location)),
             }
         }
     }
@@ -528,31 +517,13 @@ impl<M: Model> Builder<M> {
     }
 }
 
-/// What a prepared model query needs after reading rows: decoders for inlined aggregate columns
-/// and any remaining eager loaders that run in follow-up queries.
-struct HydratePlan<M> {
-    inlined: Vec<InlineColumn<M>>,
-    loaders: Vec<Arc<dyn Loader<M>>>,
-}
-
-impl<M> Default for HydratePlan<M> {
-    fn default() -> Self {
-        Self {
-            inlined: Vec::new(),
-            loaders: Vec::new(),
-        }
-    }
-}
-
-struct PreparedRows<M> {
-    rows: Builder,
-    plan: HydratePlan<M>,
-}
-
-/// Prepares `query`'s model `SELECT`, folding any correlatable aggregate loaders into the `SELECT`
-/// list and returning the remaining loaders that run after the models are read.
-fn prepared_rows<M: Model>(query: &Builder<M>, location: &'static Location<'static>) -> Result<PreparedRows<M>> {
-    let mut rows = query.model_rows();
+/// Selects the model's columns and any aggregates the query can compute inline. The plan
+/// reads those aggregates from each row and loads the remaining relations in separate queries.
+fn prepared_rows<M: Model>(
+    query: &Builder<M>,
+    location: &'static Location<'static>,
+) -> Result<(Builder, HydratePlan<M>)> {
+    let mut rows = query.model_rows().called_at(location);
     let mut inlined = Vec::new();
     let mut loaders = Vec::with_capacity(query.eager.len());
     let mut next_alias = 0usize;
@@ -572,23 +543,53 @@ fn prepared_rows<M: Model>(query: &Builder<M>, location: &'static Location<'stat
             None => loaders.push(Arc::clone(loader)),
         }
     }
-    Ok(PreparedRows {
-        rows,
-        plan: HydratePlan { inlined, loaders },
-    })
+
+    let plan = HydratePlan {
+        inlined,
+        loaders,
+        use_write_connection: query.uses_write_connection(),
+        location,
+    };
+    Ok((rows, plan))
 }
 
-/// Applies every inlined aggregate column read from `row` onto `model`.
-fn hydrate_row<M>(
-    row: &Row,
-    mut model: M,
-    inlined: &[InlineColumn<M>],
+struct HydratePlan<M> {
+    inlined: Vec<InlineColumn<M>>,
+    loaders: Vec<Arc<dyn Loader<M>>>,
+    use_write_connection: bool,
     location: &'static Location<'static>,
-) -> Result<M> {
-    for column in inlined {
-        (column.put)(&mut model, row).map_err(|error| error.at(location))?;
+}
+
+impl<M> HydratePlan<M> {
+    async fn one(self, row: &Row, mut model: M) -> Result<M> {
+        self.aggregates(row, &mut model)?;
+        load_all(
+            &self.loaders,
+            std::slice::from_mut(&mut model),
+            self.use_write_connection,
+            self.location,
+        )
+        .await?;
+        Ok(model)
     }
-    Ok(model)
+
+    async fn many(self, rows: Vec<Row>, read: impl Fn(&Row) -> Result<M>) -> Result<Vec<M>> {
+        let mut models = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut model = read(row)?;
+            self.aggregates(row, &mut model)?;
+            models.push(model);
+        }
+
+        loaded(self.loaders, models, self.use_write_connection, self.location).await
+    }
+
+    fn aggregates(&self, row: &Row, model: &mut M) -> Result<()> {
+        for column in &self.inlined {
+            (column.put)(model, row).map_err(|error| error.at(self.location))?;
+        }
+        Ok(())
+    }
 }
 
 /// Selects `M`'s columns first in `query`.
@@ -730,21 +731,4 @@ fn one_at_a_time<M: Send + 'static>(mut pages: BoxStream<'static, Result<Vec<M>>
             }
         }
     })
-}
-
-/// Reads the first matching row into a model, then loads any remaining relations onto it.
-async fn first_model<M: Model>(query: Builder<M>, location: &'static Location<'static>) -> Result<Option<M>> {
-    let prepared = prepared_rows(&query, location)?;
-    let mut model: Option<M> = match prepared.rows.first_row().await? {
-        Some((row, reader)) => Some(hydrate_row(&row, reader.read(&row)?, &prepared.plan.inlined, location)?),
-        None => None,
-    };
-    load_all(
-        &prepared.plan.loaders,
-        model.as_mut_slice(),
-        query.uses_write_connection(),
-        location,
-    )
-    .await?;
-    Ok(model)
 }

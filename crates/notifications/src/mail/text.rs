@@ -12,9 +12,7 @@ use crate::html::{decode, start_tag};
 
 /// The plain text version of an email's HTML.
 pub(super) fn from_html(html: &str) -> String {
-    let mut writer = Writer::default();
-    writer.children(&parse(html));
-    writer.finish()
+    blocks(&parse(html)).join("\n\n")
 }
 
 enum Node {
@@ -314,11 +312,6 @@ impl Writer {
             self.blocks.push(text.to_owned());
         }
         self.line.clear();
-    }
-
-    fn finish(mut self) -> String {
-        self.flush();
-        self.blocks.join("\n\n")
     }
 }
 

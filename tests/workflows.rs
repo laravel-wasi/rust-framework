@@ -1420,6 +1420,7 @@ mod database {
     use laravel::config::database::ConnectionConfig as DatabaseConnection;
     use laravel::config::queue::DatabaseQueue;
     use laravel::db::{self, Connection};
+    use laravel::foundation::ApplicationBuilder;
     use laravel::testing::{MakesConsoleRequests, RunsWorkflows};
     use laravel::time::ToSpan;
     use laravel::workflow;
@@ -1457,8 +1458,8 @@ mod database {
         Ok(())
     }
 
-    async fn application(url: String) -> Application {
-        let app = Application::configure()
+    fn configure(url: String) -> ApplicationBuilder {
+        Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .with_env("WORKFLOW_STORE", "database")
             .with_config(move |config, _| {
@@ -1468,6 +1469,17 @@ mod database {
                     .connections
                     .insert("primary".into(), DatabaseConnection::new(url));
             })
+    }
+
+    fn configure_worker(url: String, queue: DatabaseQueue) -> ApplicationBuilder {
+        configure(url).with_config(move |config, _| {
+            config.queue.add_connection("database", queue);
+            config.queue.default = "database".into();
+        })
+    }
+
+    async fn application(url: String) -> Application {
+        let app = configure(url)
             .with_services(|services| {
                 services.instance(Records::default());
             })
@@ -1483,18 +1495,7 @@ mod database {
     async fn the_worker_shows_each_advance_as_its_workflow_and_a_failed_run_as_failed() {
         let directory = crate::support::TempDir::new("workflows-worker");
         let url = format!("sqlite://{}?mode=rwc", directory.join("workflows.sqlite").display());
-        let app = Application::configure()
-            .for_testing(env!("CARGO_MANIFEST_DIR"))
-            .with_env("WORKFLOW_STORE", "database")
-            .with_config(move |config, _| {
-                config.database.default = "primary".into();
-                config
-                    .database
-                    .connections
-                    .insert("primary".into(), DatabaseConnection::new(url));
-                config.queue.add_connection("database", DatabaseQueue::new());
-                config.queue.default = "database".into();
-            })
+        let app = configure_worker(url, DatabaseQueue::new())
             .with_services(|services| {
                 services.instance(Records::default());
             })
@@ -1534,7 +1535,6 @@ mod database {
     }
 
     async fn the_database_store_keeps_runs(app: Application) {
-        // The headline flow, through every store operation...
         let run = app.workflow(Onboard { user_id: 1 }).await;
         run.assert_sleeping();
         app.travel(3.days());
@@ -1735,18 +1735,7 @@ mod database {
 
     async fn start_fenced_run(directory: &crate::support::TempDir) -> (Application, workflow::RunId) {
         let url = format!("sqlite://{}?mode=rwc", directory.join("workflows.sqlite").display());
-        let app = Application::configure()
-            .for_testing(env!("CARGO_MANIFEST_DIR"))
-            .with_env("WORKFLOW_STORE", "database")
-            .with_config(move |config, _| {
-                config.database.default = "primary".into();
-                config
-                    .database
-                    .connections
-                    .insert("primary".into(), DatabaseConnection::new(url));
-                config.queue.add_connection("database", DatabaseQueue::new());
-                config.queue.default = "database".into();
-            })
+        let app = configure_worker(url, DatabaseQueue::new())
             .with_services(|services| {
                 services.instance(TakeoverGate::default());
             })
@@ -1863,20 +1852,7 @@ mod database {
     const EARLY_WAKEUP_JOBS_TABLE: &str = "workflow_early_wakeup_jobs";
 
     async fn queued_application(url: String) -> Application {
-        let app = Application::configure()
-            .for_testing(env!("CARGO_MANIFEST_DIR"))
-            .with_env("WORKFLOW_STORE", "database")
-            .with_config(move |config, _| {
-                config.database.default = "primary".into();
-                config
-                    .database
-                    .connections
-                    .insert("primary".into(), DatabaseConnection::new(url));
-                config
-                    .queue
-                    .add_connection("database", DatabaseQueue::new().table(EARLY_WAKEUP_JOBS_TABLE));
-                config.queue.default = "database".into();
-            })
+        let app = configure_worker(url, DatabaseQueue::new().table(EARLY_WAKEUP_JOBS_TABLE))
             .with_services(|services| {
                 services.instance(Records::default());
             })
@@ -1908,6 +1884,46 @@ mod database {
         app.scope(async || db::table(EARLY_WAKEUP_JOBS_TABLE).count().await)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn recovery_gives_due_runs_time_to_leave_the_queue() {
+        let directory = crate::support::TempDir::new("workflows-recover");
+        let url = format!("sqlite://{}?mode=rwc", directory.join("workflows.sqlite").display());
+        let app = queued_application(url).await;
+        app.scope(async || WaitThenSleep { token: "ready".into() }.start().await)
+            .await
+            .unwrap();
+
+        app.travel(14.minutes());
+        app.command("workflow:recover")
+            .await
+            .assert_error_output_contains("No overdue workflow runs found.");
+        assert_eq!(job_count(&app).await, 1);
+
+        // A run whose job was lost is recovered once the wait is over...
+        app.scope(async || db::table(EARLY_WAKEUP_JOBS_TABLE).delete().await)
+            .await
+            .unwrap();
+        app.travel(1.minutes());
+        app.command("workflow:recover")
+            .await
+            .assert_error_output_contains("1 workflow run woken.");
+        assert_eq!(job_count(&app).await, 1);
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+
+        // A resumed run doesn't wait...
+        app.scope(async || {
+            db::table(EARLY_WAKEUP_JOBS_TABLE).delete().await?;
+            let _queue = laravel::queue::fake();
+            workflow::resume("ready", "ok").await
+        })
+        .await
+        .unwrap();
+        app.command("workflow:recover")
+            .await
+            .assert_error_output_contains("1 workflow run woken.");
+        assert_eq!(job_count(&app).await, 1);
     }
 
     async fn early_wake_up_reschedules_instead_of_hanging(app: Application) {

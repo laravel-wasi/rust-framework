@@ -610,6 +610,7 @@ async fn levels(user: &User) -> laravel::Result<Vec<String>> {
         .select(["role_id", "level"])
         .filter(db::col("user_id").eq(user.id))
         .order_by(db::col("role_id"))
+        .order_by(db::col("level"))
         .get::<(i64, String)>()
         .await?;
     Ok(rows
@@ -664,11 +665,82 @@ async fn nested_bindings_scope_through_the_filter(app: Application) -> laravel::
     Ok(())
 }
 
+async fn a_filtered_belongs_to_many_writes_only_matching_join_rows_when_a_pair_has_several(
+    app: Application,
+) -> laravel::Result<()> {
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        for table in ["role_user", "users", "roles"] {
+            connection.schema().drop_if_exists(table).await?;
+        }
+        connection
+            .schema()
+            .create("users", |table| {
+                table.id();
+                table.string("name");
+            })
+            .await?;
+        connection
+            .schema()
+            .create("roles", |table| {
+                table.id();
+                table.string("name");
+            })
+            .await?;
+        connection
+            .schema()
+            .create("role_user", |table| {
+                table.big_integer("user_id");
+                table.big_integer("role_id");
+                table.string("level");
+                table.unique(["user_id", "role_id", "level"]);
+            })
+            .await?;
+
+        let user = create!(User { name: "Taylor" }).await?;
+        db::table("roles")
+            .insert([db::values! { name: "billing" }, db::values! { name: "support" }])
+            .await?;
+        db::table("role_user")
+            .insert([
+                db::values! { user_id: user.id, role_id: 1, level: "admin" },
+                db::values! { user_id: user.id, role_id: 1, level: "member" },
+                db::values! { user_id: user.id, role_id: 2, level: "member" },
+            ])
+            .await?;
+
+        assert_eq!(user.admin_roles().detach([1, 2]).await?, 1);
+        assert_eq!(levels(&user).await?, ["1:member", "2:member"]);
+
+        user.admin_roles().attach(1).await?;
+        let changes = user.admin_roles().sync([] as [i64; 0]).await?;
+        assert_eq!(changes.detached, [1]);
+        assert_eq!(levels(&user).await?, ["1:member", "2:member"]);
+
+        user.admin_roles().attach(1).await?;
+        let changes = user.admin_roles().toggle(1).await?;
+        assert_eq!(changes.detached, [1]);
+        assert_eq!(levels(&user).await?, ["1:member", "2:member"]);
+
+        user.admin_roles().attach(1).await?;
+        let updated = user
+            .admin_roles()
+            .update_join_row(1, joined!(Membership { level: "owner" }))
+            .await?;
+        assert_eq!(updated, 1);
+        assert_eq!(levels(&user).await?, ["1:member", "1:owner", "2:member"]);
+
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
     a_filtered_has_many_loads_counts_and_filters_only_its_rows => "laravel_filter_has_many",
     through_relations_apply_the_filters_of_both_relations => "laravel_filter_through",
     creating_through_a_filtered_relation_sets_its_equalities => "laravel_filter_create",
     a_filtered_belongs_to_many_reads_and_writes_only_its_join_rows => "laravel_filter_join_rows",
+    a_filtered_belongs_to_many_writes_only_matching_join_rows_when_a_pair_has_several => "laravel_filter_multi_join_rows",
     a_filtered_belongs_to_holds_only_a_parent_that_meets_it => "laravel_filter_belongs_to",
     nested_bindings_scope_through_the_filter => "laravel_filter_bindings",
 }

@@ -11,6 +11,7 @@ use super::__queueable::{
 };
 use super::{MissingModels, Queueable};
 use crate::Result;
+use crate::auth::events;
 use crate::model::{__Models, __query, Changes, Created, Deleted, Model, QueuedKey, Updated};
 
 /// The keys of model `M` that a restore needs, and the rows it read for them. A `required` key
@@ -119,6 +120,54 @@ impl<T: __Models> ModelField<T> for Field<T> {
         }))
     }
 }
+
+// Authentication events store the user's key and any facts from the request, never credentials...
+macro_rules! user_event {
+    ($event:ident, $user:ty $(, $field:ident)*) => {
+        impl<M: Model> Queueable for events::$event<M> {
+            fn __store(&self, rows: &mut ModelRows) -> Result<serde_json::Value> {
+                let user = Field::<$user>::new().store(&self.user, "user", rows)?;
+                Ok(json!({ "user": user $(, stringify!($field): self.$field)* }))
+            }
+
+            fn __assemble(stored: serde_json::Value, rows: &ModelRows) -> Result<Self> {
+                queueable::__assemble(stored, $event::<M>, rows)
+            }
+
+            async fn __restore(stored: serde_json::Value) -> Result<Self> {
+                queueable::__restore(stored, $event::<M>).await
+            }
+        }
+
+        #[expect(non_snake_case, reason = "the collector takes the event's name")]
+        fn $event<M: Model>(stored: serde_json::Value, rows: &mut ModelRows) -> Result<Pending<events::$event<M>>> {
+            let mut fields = Fields::object(stored)?;
+            let user = Field::<$user>::new().collect(fields.take("user"), "user", rows)?;
+            $(let $field = parse(fields.take(stringify!($field)), stringify!($field))?;)*
+            Ok(user.map(move |user| events::$event { user $(, $field)* }))
+        }
+    };
+}
+
+user_event!(Registered, M);
+user_event!(CredentialsValidated, M);
+user_event!(LoginFailed, Option<M>, login);
+user_event!(LoggedIn, M, remember);
+user_event!(UserAuthenticated, M);
+user_event!(LoggedOut, M);
+user_event!(CurrentDeviceLoggedOut, M);
+user_event!(OtherDevicesLoggedOut, M);
+user_event!(PasswordUpdated, M);
+user_event!(PasswordResetLinkSent, M);
+user_event!(PasswordReset, M);
+user_event!(EmailVerified, M);
+user_event!(TwoFactorChallenged, M);
+user_event!(TwoFactorFailed, M);
+user_event!(TwoFactorThrottled, M, retry_after);
+user_event!(TwoFactorEnabled, M);
+user_event!(TwoFactorDisabled, M);
+user_event!(RecoveryCodesGenerated, M);
+user_event!(RecoveryCodeUsed, M, remaining);
 
 impl<M: Model> DefaultKind<Option<M>> for ModelKind {
     fn default_value(self) -> Option<M> {

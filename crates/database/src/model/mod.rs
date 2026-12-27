@@ -33,7 +33,7 @@ pub(crate) use crate::db::{Creates, Entries, InlineColumn, Loader, Timestamps};
 use crate::db::{Decode, FromRow, IntoExpr, Value};
 use crate::time::Timestamp;
 
-pub use self::aggregate::{Numeric, Ordered, RelationCount};
+pub use self::aggregate::{Numeric, Ordered, RelationAggregate};
 #[doc(hidden)]
 pub use self::column::{__Date, __Json, __Text, __Time, __Vector, QueryTable};
 pub use self::column::{Column, ComparableList, ComparableTo};
@@ -139,6 +139,13 @@ pub trait Model:
     /// Returns the connection the model was read from.
     #[doc(hidden)]
     fn __connection(&self) -> &__Connection;
+
+    #[doc(hidden)]
+    fn __connection_mut(&mut self) -> &mut __Connection;
+
+    /// Calls the model's `refresh`, for code that only knows `M: Model`.
+    #[doc(hidden)]
+    fn __refresh(&mut self) -> impl Future<Output = crate::Result<()>> + Send;
 
     /// Calls the model's `without_relations`, for code that only knows `M: Model`.
     #[doc(hidden)]

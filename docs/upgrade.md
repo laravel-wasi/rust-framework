@@ -6,6 +6,139 @@ When upgrading across multiple versions, apply each version section between your
 
 ---
 
+<a name="v0-7-0"></a>
+## v0.7.0
+
+### Breaking API changes
+
+#### `config::app::App` has a new field
+
+`laravel::config::app::App` now has an `asset_url` field of type `Option<String>`. If you build this struct with a literal that lists every field, add `asset_url: None`, or fill the fields you don't set with `..App::from_env(env)`.
+
+**What to search for:** `App {` across `src/config/` and `tests/`.
+
+---
+
+### Behavioral changes and optional cleanups
+
+- **Asset URLs.** If your environment sets `ASSET_URL`, your pages now load their built Vite assets from that URL. Earlier versions ignored the variable at runtime. Before you deploy, upload `public/build` to [your CDN](templates.md#serving-assets-from-a-cdn), or remove `ASSET_URL`.
+- **Files in AI conversations.** A stored conversation now keeps a reference to each file you attach from a storage disk or a local path, and reads the file again on later turns. If your application deletes those files after the first reply, keep them for as long as the [conversation](ai.md#conversations) may continue. Uploads are still saved with the message.
+- **Files sent to OpenAI-compatible providers.** Laravel now sends PDFs, audio, and other files to these providers. Earlier versions left out everything except images without telling you. A file that isn't an image can't be attached by URL, so `Attachment::from_url` now returns an error for one. Attach the file's contents instead.
+- **Web search domains.** OpenAI and xAI now follow the domains you allow or block on `web_search()`. Gemini can't filter by domain, so a request that includes a domain filter now fails instead of searching every site. Remove the filter from agents that use Gemini.
+- **Null search filters.** Typesense can't filter by `null`, so those searches now return an error. Index a boolean field, such as `has_author`, and filter by it instead. Meilisearch still supports `is_null` and `is_not_null`, but returns an error when you compare a range or a list with `null`.
+- **Workflow recovery.** `workflow:recover` now waits until a run is 15 minutes overdue before it queues the run again, so it doesn't repeat jobs that are still in a busy queue. If you run the command by hand after you clear a queue, run it again after 15 minutes.
+- **SQS region.** If your environment already sets `SQS_REGION`, the `sqs` connection now uses it instead of `AWS_DEFAULT_REGION`.
+- **Agent skills.** New applications now come with updated agent skills. The authentication skill covers two-factor authentication, personal access tokens, and password confirmation. Upgrading the framework doesn't change the skills in your repository, so ask your coding agent to update them:
+
+    ```text
+    Update the skills in .agents/skills to match https://github.com/laravel/rust/tree/v0.7.0/.agents/skills. Keep any changes and skills we added ourselves, and add any new skills to the Skills section of AGENTS.md.
+    ```
+
+---
+
+<a name="v0-6-0"></a>
+## v0.6.0
+
+### Breaking API changes
+
+#### Some table names and route parameters have changed
+
+Laravel has new rules for forming English plurals and singulars. Most names stay the same, but a few models now read from a different table by default, and a few [resource routes](routing.md#resource-routes) have a different parameter name. Your code still compiles, so check these names before you deploy:
+
+| Model | Table before | Table after |
+| --- | --- | --- |
+| `Feedback` | `feedbacks` | `feedback` |
+| `Medium` | `mediums` | `media` |
+| `Schema` | `schemata` | `schemas` |
+| `CameraLens` | `camera_lens` | `camera_lenses` |
+| `Travel` | `travels` | `travel` |
+| `Energy` | `energy` | `energies` |
+
+| Resource | Parameter before | Parameter after |
+| --- | --- | --- |
+| `caches` | `{cach}` | `{cache}` |
+| `media` | `{media}` | `{medium}` |
+| `data` | `{datum}` | `{data}` |
+| `lenses` | `{lense}` | `{lens}` |
+
+These are examples, so also check your other models whose names are uncountable or irregular. If a table name changed, keep the existing table by naming it on the model:
+
+```rust
+#[model(table = "feedbacks")]
+pub struct Feedback {
+    pub id: i64,
+    pub message: String,
+}
+```
+
+The `constrained` method in migrations follows the same rules. If a migration calls `table.foreign_id("feedback_id").constrained()`, name the table with `table.foreign_id("feedback_id").references("feedbacks")` instead. The `plural` and `singular` string helpers also return the new spellings.
+
+**What to search for:** `#[model]` structs without a `table` option, `.constrained()`, `resource!`, `.plural()`, and `.singular()` across `src/` and `database/`.
+
+#### `isolation_lock_expires_at` is now `isolated_for`
+
+If a command struct defines `isolation_lock_expires_at` to choose when its [isolation lock](console.md#isolatable-commands) expires, rename the method to `isolated_for`. Its return type hasn't changed. Laravel ignores a method with the old name, so the lock would expire after the default of one hour.
+
+**What to search for:** `isolation_lock_expires_at` across `src/`.
+
+#### `RelationCount` is now `RelationAggregate<u64>`
+
+`User::posts.count()` and `count_where` now return `laravel::model::RelationAggregate<u64>` instead of `laravel::model::RelationCount`. Calls such as `User::posts.count().ge(3)` don't change. If you name the type, such as in a function signature, replace it.
+
+**What to search for:** `RelationCount` across `src/`.
+
+#### Configuration structs have new fields
+
+A struct literal that lists every field of these types no longer compiles. Add the new fields, or fill the fields you don't set from `from_env`, as in `..S3Disk::from_env(env)`:
+
+| Type | New fields |
+| --- | --- |
+| `laravel::config::filesystems::S3Disk` | `server_side_encryption`, `kms_key_id`, `bucket_key_enabled`, `storage_class` |
+| `laravel::config::mail::Mail` | `tries`, `backoff` |
+| `laravel::config::ai::Anthropic` | `headers` |
+| `laravel::config::cloud::Cloud` | `error_monitoring`, `command_uuid` |
+
+**What to search for:** `S3Disk {`, `Mail {`, `Anthropic {`, and `Cloud {` across `src/` and `tests/`.
+
+#### AI SDK types have new fields
+
+If you build or destructure these types yourself, such as in a custom AI provider, add the new field:
+
+| Type | New field | Value to use |
+| --- | --- | --- |
+| `Step`, `StepResponse` | `raw_usage` | `serde_json::Value::Null` |
+| `ProviderError` | `usage` | `None` |
+| `Event::StreamStart` | `conversation_id` | `None` |
+
+When you match on `Event::StreamStart`, you may end the pattern with `..` instead.
+
+**What to search for:** `StepResponse {`, `Step {`, `ProviderError {`, and `StreamStart {` across `src/` and `tests/`.
+
+#### `#[derive(Authenticatable)]` uses two more names
+
+The derive now adds a `token_can` method to your user type for checking [token scopes](api-authentication.md#checking-scopes). If your user already has a method with that name, rename yours.
+
+The derive also treats a field named `two_factor` as the user's [two-factor credentials](two-factor-authentication.md#setting-up). If you have a field with that name for something else, rename the field and keep its column with `#[column("two_factor")]`.
+
+**What to search for:** `fn token_can` and `two_factor:` in `src/models/`.
+
+#### The `distinct` rule needs a list
+
+`#[validate(distinct)]` on a field that holds one value, such as a `String`, is now a compile error. Earlier versions compiled it, but every request failed validation. To check one field across the items of a list, name that field on the list, as in `#[validate(distinct(email))]` on `invitees: Vec<Invitee>`.
+
+**What to search for:** `distinct` in `#[validate]` attributes across `src/`.
+
+---
+
+### Behavioral changes and optional cleanups
+
+- **Login throttling.** `attempt` and `validate` now allow [five attempts per minute](authentication.md#throttling-login-attempts) for each login and client network, even if you don't call `throttle`. If you count attempts yourself with `rate_limit::attempt`, remove that code. To allow a different number, call `throttle` on the attempt. When a login is throttled, JSON clients now receive a `429` response instead of a `422`.
+- **IP address columns.** On PostgreSQL, `table.ip_address(..)` now creates an `inet` column instead of `varchar(45)`. Your existing columns don't change, and `IpAddr` fields read both types. A `String` field can't read an `inet` column, though, so it fails on any database you migrate from scratch, such as your test database. Change the field to `std::net::IpAddr`, or change the migration to `table.string("ip_address").length(45)`.
+- **Upserts on MySQL and MariaDB.** If a row passed to [`upsert`](queries.md#upserts) conflicts with an existing row on a unique index other than the columns you named, the upsert now fails with a unique violation. Earlier versions updated the other row.
+- **Traditional Chinese.** Visitors whose language is `zh_TW` or `zh_HK` no longer see translations from `lang/zh.json`, because `zh` is Simplified Chinese. To translate your application for them, add `lang/zh_Hant.json`.
+
+---
+
 <a name="v0-5-0"></a>
 ## v0.5.0
 

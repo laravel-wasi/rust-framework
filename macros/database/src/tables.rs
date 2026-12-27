@@ -82,6 +82,24 @@ pub(crate) fn queue() -> TokenStream {
     })
 }
 
+/// Personal access tokens for the session guard's users.
+pub(crate) fn tokens() -> TokenStream {
+    migration(quote! {
+        tx.schema()
+            .create("personal_access_tokens", |table| {
+                table.id();
+                table.foreign_id("user_id").index().constrained().cascade_on_delete();
+                table.string("name");
+                table.string("token").length(64);
+                table.text("scopes");
+                table.timestamp("last_used_at").nullable();
+                table.timestamp("expires_at").nullable().index();
+                table.timestamp("created_at");
+            })
+            .await
+    })
+}
+
 /// The table of the `database` session driver.
 pub(crate) fn session() -> TokenStream {
     migration(quote! {

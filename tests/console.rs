@@ -11,7 +11,7 @@ use laravel::testing::MakesConsoleRequests;
 use laravel::time::{Span, ToSpan};
 use tokio::sync::Notify;
 
-use crate::support::failure;
+use crate::support::{Lines, failure};
 
 struct Mailer {
     from: String,
@@ -449,6 +449,8 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
         "migrate",
         "serve",
         "zebra",
+        "auth",
+        "auth:prune-tokens",
         "cache",
         "cache:clear",
         "cache:prune",
@@ -512,6 +514,8 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
     expected.retain(|name| {
         cfg!(feature = "database")
             || ![
+                "auth",
+                "auth:prune-tokens",
                 "db",
                 "db:seed",
                 "make",
@@ -1217,7 +1221,7 @@ impl Import {
         self.team
     }
 
-    fn isolation_lock_expires_at(&self) -> Span {
+    fn isolated_for(&self) -> Span {
         15.minutes()
     }
 
@@ -1234,7 +1238,7 @@ impl Import {
     }
 }
 
-#[laravel::console::command("users:import-42", isolatable)]
+#[laravel::console::command("users:import-42", isolatable, isolated_for = 10.minutes())]
 async fn import_42(#[arg(long)] wait: bool, gate: Inject<ImportGate>) -> u8 {
     if wait {
         gate.started.notify_one();
@@ -1273,6 +1277,23 @@ async fn isolation_is_opt_in_and_only_changes_the_exit_code_on_contention() {
     first.await.assert_exit_code(3);
     app.command("users:import-42 --isolated=12").await.assert_exit_code(3);
     app.command("mail:send 42 --isolated").await.assert_exit_code(2);
+}
+
+#[tokio::test]
+async fn a_command_function_sets_when_its_isolation_lock_expires() {
+    let app = import_app();
+    app.freeze_time();
+    let gate = app.resolve::<ImportGate>().await;
+    let mut first = app.command("users:import-42 --isolated --wait").into_future();
+    tokio::select! {
+        _ = gate.started.notified() => {},
+        result = &mut first => panic!("import exited early: {}", result.error_output()),
+    }
+
+    app.travel(599.seconds());
+    app.command("users:import-42 --isolated=12").await.assert_exit_code(12);
+    app.travel(1.second());
+    app.command("users:import-42 --isolated=12").await.assert_exit_code(3);
 }
 
 #[tokio::test]
@@ -1441,7 +1462,7 @@ impl WorkWebhooks {
 
 #[tokio::test]
 async fn long_running_commands_have_no_span_of_their_own() {
-    let (lines, _guard) = crate::logging::Lines::capture();
+    let (lines, _guard) = Lines::capture();
     let app = Application::configure()
         .replace_env(Env::default())
         .with_commands(|commands, _| {
@@ -1775,6 +1796,28 @@ async fn cancelled_prompts_exit_without_reporting_an_application_failure() {
     assert!(result.output().is_empty());
     assert!(result.error_output().is_empty());
     assert_eq!(reports.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn run_exports_dotenv_before_building_the_application() {
+    if std::env::var_os("LARAVEL_TEST_DOTENV").is_some() {
+        let _ = Application::configure()
+            .with_middleware(|_, _| assert_eq!(std::env::var("BILLING_REGION").as_deref(), Ok("eu")))
+            .with_services(|_| assert_eq!(std::env::var("BILLING_REGION").as_deref(), Ok("eu")))
+            .run();
+        return;
+    }
+
+    let dir = crate::support::TempDir::with_files("run-dotenv", &[(".env", "BILLING_REGION=eu\n")]);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .current_dir(&dir)
+        .env("LARAVEL_TEST_DOTENV", "1")
+        .env_remove("BILLING_REGION")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[tokio::test]

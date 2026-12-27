@@ -137,7 +137,6 @@ impl BatchSpec {
         Box::pin(async move {
             let manager = QueueManager::of(context.services());
             let id = self.id;
-            let continues = continuation.is_some();
             if let Some((chain, _)) = &continuation {
                 self.inherit_routing(chain.connection.as_deref(), chain.queue.as_deref());
             }
@@ -169,16 +168,14 @@ impl BatchSpec {
                 Created::Pending => {}
             }
 
-            let options = self.options.clone();
-            match push(&manager, &store, id, &options, self.jobs, &context, &values).await {
-                Err(error) if continues => {
-                    if let Some(continuation) = &options.continuation {
-                        continuation.chain.call_catch(&error, &context).await;
-                    }
-                    context.report(error);
-                }
-                pushed => pushed?,
+            if let Err(error) = push(&manager, &store, id, &self.options, self.jobs, &context, &values).await {
+                let Some(continuation) = &self.options.continuation else {
+                    return Err(error);
+                };
+                continuation.chain.call_catch(&error, &context).await;
+                context.report(error);
             }
+
             Ok(id)
         })
     }
@@ -262,7 +259,10 @@ async fn skip(
     context: &Context,
 ) -> Result<()> {
     store.cancel(id).await?;
-    unpushed.extend(rest.flat_map(|chain| chain.member_ids().collect::<Vec<_>>()));
+    for chain in rest {
+        unpushed.extend(chain.member_ids());
+    }
+
     if let Some((first, rest)) = unpushed.split_first() {
         record(
             id,

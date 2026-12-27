@@ -71,7 +71,7 @@ impl Engine for Meilisearch {
         let mut body = Map::new();
         body.insert("q".into(), json!(search.terms));
         if !search.filters.is_empty() {
-            body.insert("filter".into(), json!(expression(&search.filters)));
+            body.insert("filter".into(), json!(expression(&search.filters)?));
         }
         if !search.sort.is_empty() {
             let mut sort: Vec<String> = search
@@ -317,13 +317,13 @@ fn same_embedder(wanted: &Json, current: &Json) -> bool {
 }
 
 /// The filters as a Meilisearch filter expression, such as `published = true AND rank > 2`.
-fn expression(filters: &[Filter]) -> String {
-    filters
+fn expression(filters: &[Filter]) -> Result<String> {
+    let conditions = filters
         .iter()
         .map(|filter| {
             match (filter.operator, &filter.value) {
-                (Operator::Eq, Json::Null) => return format!("{} IS NULL", filter.field),
-                (Operator::Ne, Json::Null) => return format!("{} IS NOT NULL", filter.field),
+                (Operator::Eq, Json::Null) => return Ok(format!("{} IS NULL", filter.field)),
+                (Operator::Ne, Json::Null) => return Ok(format!("{} IS NOT NULL", filter.field)),
                 _ => {}
             }
             let symbol = match filter.operator {
@@ -337,19 +337,25 @@ fn expression(filters: &[Filter]) -> String {
                 Operator::NotIn => "NOT IN",
             };
             let value = match &filter.value {
-                Json::Array(values) => format!("[{}]", values.iter().map(value).collect::<Vec<_>>().join(", ")),
-                other => value(other),
+                Json::Array(values) => {
+                    format!("[{}]", values.iter().map(value).collect::<Result<Vec<_>>>()?.join(", "))
+                }
+                other => value(other)?,
             };
-            format!("{} {symbol} {value}", filter.field)
+            Ok(format!("{} {symbol} {value}", filter.field))
         })
-        .collect::<Vec<_>>()
-        .join(" AND ")
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(conditions.join(" AND "))
 }
 
 /// A value in a filter expression. Text is quoted, with `"` and `\` escaped.
-fn value(value: &Json) -> String {
+fn value(value: &Json) -> Result<String> {
     match value {
-        Json::String(text) => format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")),
-        other => other.to_string(),
+        Json::Null => Err(crate::error::fail(
+            "Meilisearch can't compare a range or list with null; use `is_null` or `is_not_null` to check for null",
+        )),
+        Json::String(text) => Ok(format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))),
+        other => Ok(other.to_string()),
     }
 }

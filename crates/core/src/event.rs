@@ -66,7 +66,7 @@ pub fn emit<E: Send + Sync + 'static>(event: E) -> impl Future<Output = ()> + Se
 
 async fn report_errors(delivery: impl Future<Output = Result<()>>) {
     if let Err(error) = panic::catch(delivery).await {
-        crate::report(error);
+        crate::error::report_from_framework(error);
     }
 }
 

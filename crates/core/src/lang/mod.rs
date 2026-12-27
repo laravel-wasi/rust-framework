@@ -8,6 +8,8 @@ use std::fmt::Display;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use icu_locale_core::Locale as LanguageTag;
+use icu_locale_fallback::LocaleFallbacker;
 use serde_json::Value;
 
 use self::plural::Line;
@@ -155,11 +157,11 @@ pub fn set_locale(locale: impl Into<String>) {
 pub fn negotiate(context: &Context, preferred: &[String]) -> String {
     let default = &context.config().app.locale;
     let translations = context.part::<Translations>();
-    let locales = || {
-        let translated = translations.locales.values().filter(|locale| locale.application);
-
-        std::iter::once(default).chain(translated.map(|locale| &locale.name))
-    };
+    let translated = translations.locales.values().filter(|locale| locale.application);
+    let locales: Vec<(&String, Vec<String>)> = std::iter::once(default)
+        .chain(translated.map(|locale| &locale.name))
+        .map(|locale| (locale, broader(locale).collect()))
+        .collect();
 
     preferred
         .iter()
@@ -168,13 +170,14 @@ pub fn negotiate(context: &Context, preferred: &[String]) -> String {
                 return Some(default);
             }
 
-            let tag = normalize(tag);
+            let tags: Vec<_> = broader(tag).collect();
+            let named = |tag| locales.iter().find(|(_, broader)| broader.first() == Some(tag));
+            let within = |tag| locales.iter().find(|(_, broader)| broader.contains(tag));
 
-            broader(&tag).find_map(|tag| {
-                locales()
-                    .find(|locale| normalize(locale) == tag)
-                    .or_else(|| locales().find(|locale| broader(&normalize(locale)).any(|locale| locale == tag)))
-            })
+            tags.iter()
+                .find_map(named)
+                .or_else(|| tags.iter().find_map(within))
+                .map(|(locale, _)| *locale)
         })
         .unwrap_or(default)
         .clone()
@@ -226,14 +229,39 @@ fn find<'a>(context: &'a Context, text: &str) -> Option<(&'a Locale, &'a Line)> 
 
     broader(locale)
         .chain(broader(&app.fallback_locale))
-        .find_map(|locale| translations.find(locale, text))
+        .find_map(|locale| translations.find(&locale, text))
 }
 
-/// The locale, and then without each of its last parts: `zh_Hant_TW`, `zh_Hant`, and `zh`.
-fn broader(locale: &str) -> impl Iterator<Item = &str> {
-    std::iter::successors(Some(locale), |locale| {
-        locale.rfind(['_', '-']).map(|end| &locale[..end])
-    })
+/// The [normalized](normalize) locale, and then each broader one whose readers share its script:
+/// `pt_br` and `pt`, but `zh_tw` and `zh_hant`, since `zh` is Simplified Chinese.
+fn broader(locale: &str) -> impl Iterator<Item = String> {
+    std::iter::successors(Some(normalize(locale)), |locale| parent(locale))
+}
+
+/// The [parent](https://www.unicode.org/reports/tr35/#Parent_Locales) that Unicode gives a
+/// normalized locale.
+fn parent(locale: &str) -> Option<String> {
+    let Ok(tag) = locale.replace('_', "-").parse::<LanguageTag>() else {
+        return locale.split_once('_').map(|(language, _)| language.to_owned());
+    };
+
+    // Unicode leaves out a language's usual script, but `zh_hans_cn` belongs to `zh_hans` too...
+    if let (Some(script), Some(_)) = (tag.id.script, tag.id.region) {
+        return Some(normalize(&format!("{}_{script}", tag.id.language)));
+    }
+
+    let mut parents = LocaleFallbacker::new()
+        .for_config(Default::default())
+        .fallback_for(tag.into());
+    while !parents.get().is_unknown() {
+        let parent = normalize(&parents.get().to_string());
+        if parent != locale {
+            return Some(parent);
+        }
+        parents.step();
+    }
+
+    None
 }
 
 /// The spelling that locales are compared by, so `pt-br` matches `pt_BR`.
@@ -367,7 +395,7 @@ impl Translations {
     }
 
     fn find(&self, locale: &str, text: &str) -> Option<(&Locale, &Line)> {
-        let locale = self.locales.get(&normalize(locale))?;
+        let locale = self.locales.get(locale)?;
 
         Some((locale, locale.lines.get(text)?))
     }

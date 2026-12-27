@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::future::BoxFuture;
 
-use super::aggregate::{AGGREGATE, Aggregate, Function, Numeric, Ordered, RelationCount};
+use super::aggregate::{AGGREGATE, Aggregate, Function, Numeric, Ordered, RelationAggregate};
 use super::join_row::{JoinColumn, JoinItem, JoinRow};
 use super::loaded::Slot;
 use super::morph::{JoinMorphPath, MorphPair, MorphType, Variant, fill_morph};
@@ -39,6 +39,8 @@ pub(super) const CHUNK: usize = 1000;
 const THROUGH: &str = "laravel_through_key";
 const ROW: &str = "laravel_row";
 const RANKED: &str = "laravel_ranked";
+const DISTINCT: &str = "laravel_distinct";
+const VALUE: &str = "laravel_value";
 const PARTITION: &str = "laravel_partition";
 const EXTREME: &str = "laravel_extreme";
 /// The alias of a through relation's intermediate table when the parent or related model reads
@@ -194,8 +196,9 @@ pub trait Relation<M: Model>: Copy + Send + Sync + 'static {
     ///
     /// Panics when `self` isn't a relation method that `#[model]` generated.
     #[track_caller]
-    fn count(self) -> RelationCount {
-        RelationCount::new(self.__relation().count(__query::<Self::Related>()))
+    fn count(self) -> RelationAggregate<u64> {
+        let query = __query::<Self::Related>();
+        RelationAggregate::new(self.__relation().aggregate_subquery(query, col("*").count()))
     }
 
     /// Returns the number of a model's related rows that meet `condition`, like
@@ -205,9 +208,82 @@ pub trait Relation<M: Model>: Copy + Send + Sync + 'static {
     ///
     /// Panics when `self` isn't a relation method that `#[model]` generated.
     #[track_caller]
-    fn count_where(self, condition: impl IntoCondition) -> RelationCount {
+    fn count_where(self, condition: impl IntoCondition) -> RelationAggregate<u64> {
         let query = __query::<Self::Related>().filter(condition);
-        RelationCount::new(self.__relation().count(query))
+        RelationAggregate::new(self.__relation().aggregate_subquery(query, col("*").count()))
+    }
+
+    /// Returns the sum of `column` over a model's related rows, as a correlated subquery.
+    ///
+    /// Order by the sum, such as `order_by(User::posts.sum(Post::votes).desc())`, or compare it
+    /// with a number. The sum is 0 for a model without related rows, like the one that
+    /// [`Builder::with_sum`] loads.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `self` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    fn sum<C, T>(self, column: Column<C, T>) -> RelationAggregate<T::Sum>
+    where
+        C: QueryTable<Self::Related>,
+        T: Numeric,
+    {
+        let query = __query::<Self::Related>();
+        RelationAggregate::new(self.__relation().aggregate_subquery(query, column.expr().sum_or_zero()))
+    }
+
+    /// Returns the smallest value of `column` among a model's related rows, as a correlated
+    /// subquery that orders and filters like [`sum`](Self::sum).
+    ///
+    /// The smallest value is NULL for a model whose related rows have no value.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `self` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    fn min<C, T>(self, column: Column<C, T>) -> RelationAggregate<T::Value>
+    where
+        C: QueryTable<Self::Related>,
+        T: Ordered,
+    {
+        let query = __query::<Self::Related>();
+        RelationAggregate::new(self.__relation().aggregate_subquery(query, column.min()))
+    }
+
+    /// Returns the largest value of `column` among a model's related rows, as a correlated
+    /// subquery that orders and filters like [`sum`](Self::sum).
+    ///
+    /// The largest value is NULL for a model whose related rows have no value.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `self` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    fn max<C, T>(self, column: Column<C, T>) -> RelationAggregate<T::Value>
+    where
+        C: QueryTable<Self::Related>,
+        T: Ordered,
+    {
+        let query = __query::<Self::Related>();
+        RelationAggregate::new(self.__relation().aggregate_subquery(query, column.max()))
+    }
+
+    /// Returns the average of `column` over a model's related rows, as a correlated
+    /// subquery that orders and filters like [`sum`](Self::sum).
+    ///
+    /// The average is NULL for a model whose related rows have no value.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `self` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    fn avg<C, T>(self, column: Column<C, T>) -> RelationAggregate<f64>
+    where
+        C: QueryTable<Self::Related>,
+        T: Numeric,
+    {
+        let query = __query::<Self::Related>();
+        RelationAggregate::new(self.__relation().aggregate_subquery(query, column.avg()))
     }
 
     #[doc(hidden)]
@@ -1014,20 +1090,11 @@ pub(super) async fn load_all<M>(
 #[doc(hidden)]
 #[track_caller]
 pub fn __load<M: Model>(models: &mut [M], relations: impl IntoEager<M>) -> BoxFuture<'_, Result<()>> {
-    load_list(models, relations.__with(__query::<M>()), false)
-}
-
-/// A list or a nested load can combine models from several connections. Group references
-/// without changing the order of the models in the caller's list.
-pub(super) fn by_connection<'a, 'b, M: Model>(
-    models: &'a mut [&'b mut M],
-) -> impl Iterator<Item = &'a mut [&'b mut M]> {
-    models.sort_by(|a, b| a.__connection().name().cmp(&b.__connection().name()));
-    models.chunk_by_mut(|a, b| a.__connection().name() == b.__connection().name())
+    load_list(models, relations.__with(__query::<M>()))
 }
 
 #[track_caller]
-fn load_list<M: Model>(models: &mut [M], query: Builder<M>, missing: bool) -> BoxFuture<'_, Result<()>> {
+fn load_list<M: Model>(models: &mut [M], query: Builder<M>) -> BoxFuture<'_, Result<()>> {
     let location = Location::caller();
     let use_write_connection = query.uses_write_connection();
     let loaders = query.eager;
@@ -1035,15 +1102,32 @@ fn load_list<M: Model>(models: &mut [M], query: Builder<M>, missing: bool) -> Bo
         let mut parents: Vec<_> = models.iter_mut().collect();
         for group in by_connection(&mut parents) {
             for loader in &loaders {
-                if missing {
-                    loader.load_missing(group, location).await?;
-                } else {
-                    loader.load(group, use_write_connection, location).await?;
-                }
+                loader.load(group, use_write_connection, location).await?;
             }
         }
         Ok(())
     })
+}
+
+pub(super) async fn load_missing<M: Model>(
+    loaders: &[Arc<dyn Loader<M>>],
+    mut models: Vec<&mut M>,
+    location: &'static Location<'static>,
+) -> Result<()> {
+    for group in by_connection(&mut models) {
+        for loader in loaders {
+            loader.load_missing(group, location).await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// A list or a nested load can combine models from several connections. Group references
+/// without changing the order of the models in the caller's list.
+fn by_connection<'a, 'b, M: Model>(models: &'a mut [&'b mut M]) -> impl Iterator<Item = &'a mut [&'b mut M]> {
+    models.sort_by(|a, b| a.__connection().name().cmp(&b.__connection().name()));
+    models.chunk_by_mut(|a, b| a.__connection().name() == b.__connection().name())
 }
 
 /// Methods on a list of models, such as the `Vec` that a query returns, which read the models'
@@ -1219,17 +1303,19 @@ impl<M: Model> ModelList<M> for [M] {
 
     #[track_caller]
     fn load_missing(&mut self, relations: impl IntoEager<M>) -> BoxFuture<'_, Result<()>> {
-        load_list(self, relations.__with(__query::<M>()), true)
+        let location = Location::caller();
+        let loaders = relations.__with(__query::<M>()).eager;
+        Box::pin(async move { load_missing(&loaders, self.iter_mut().collect(), location).await })
     }
 
     #[track_caller]
     fn load_count(&mut self, relations: impl IntoCount<M>) -> BoxFuture<'_, Result<()>> {
-        load_list(self, __query::<M>().with_count(relations), false)
+        load_list(self, __query::<M>().with_count(relations))
     }
 
     #[track_caller]
     fn load_exists(&mut self, relations: impl IntoCount<M>) -> BoxFuture<'_, Result<()>> {
-        load_list(self, __query::<M>().with_exists(relations), false)
+        load_list(self, __query::<M>().with_exists(relations))
     }
 
     #[track_caller]
@@ -1239,7 +1325,7 @@ impl<M: Model> ModelList<M> for [M] {
         C: QueryTable<R::Related>,
         T: Numeric,
     {
-        load_list(self, __query::<M>().with_sum(relation, column), false)
+        load_list(self, __query::<M>().with_sum(relation, column))
     }
 
     #[track_caller]
@@ -1249,7 +1335,7 @@ impl<M: Model> ModelList<M> for [M] {
         C: QueryTable<R::Related>,
         T: Ordered,
     {
-        load_list(self, __query::<M>().with_max(relation, column), false)
+        load_list(self, __query::<M>().with_max(relation, column))
     }
 
     #[track_caller]
@@ -1259,7 +1345,7 @@ impl<M: Model> ModelList<M> for [M] {
         C: QueryTable<R::Related>,
         T: Ordered,
     {
-        load_list(self, __query::<M>().with_min(relation, column), false)
+        load_list(self, __query::<M>().with_min(relation, column))
     }
 
     #[track_caller]
@@ -1269,7 +1355,7 @@ impl<M: Model> ModelList<M> for [M] {
         C: QueryTable<R::Related>,
         T: Numeric,
     {
-        load_list(self, __query::<M>().with_avg(relation, column), false)
+        load_list(self, __query::<M>().with_avg(relation, column))
     }
 }
 
@@ -1317,9 +1403,9 @@ pub trait AnyRelation<P: Model, N: Model>: Send + Sync + 'static {
         location: &'static Location<'static>,
     ) -> Result<Option<InlineColumn<P>>>;
 
-    /// Returns the number of related rows that `query` returns for the parent row of an outer
-    /// query, as a correlated subquery.
-    fn count(&self, query: Builder<N>) -> Expr;
+    /// Returns `aggregate` computed over the related rows that `query` returns for the parent row
+    /// of an outer query, as a correlated subquery.
+    fn aggregate_subquery(&self, query: Builder<N>, aggregate: Expr) -> Expr;
 
     /// Loads `load` into the parents that don't hold the relation, then loads the query's own
     /// relations into every related model that doesn't hold them.
@@ -2266,15 +2352,10 @@ impl Plan<'_> {
         Ok(Some(value.alias(alias)))
     }
 
-    fn count(&self, query: Builder) -> Expr {
-        let mut counting = correlate(
-            self.related(query),
-            self.through_column(),
-            self.parent_table,
-            self.parent_column(),
-        );
-        counting.select.columns = vec![col("*").count().into()];
-        counting.into_expr()
+    fn aggregate_subquery(&self, query: Builder, aggregate: Expr) -> Expr {
+        let mut related = self.related(query);
+        related.select.columns = vec![aggregate.into()];
+        correlate(related, self.through_column(), self.parent_table, self.parent_column()).into_expr()
     }
 
     fn exists(&self, query: Builder) -> Condition {
@@ -2330,10 +2411,13 @@ impl Plan<'_> {
 
     /// Runs `aggregate` over `keys`: a single-parent query when [`per_parent`](Self::per_parent)
     /// has one, or chunked correlated/grouped queries otherwise.
+    ///
+    /// The `identity` columns tell one related row from another when the query is `distinct`.
     async fn run_aggregate(
         &self,
         owners: Builder,
         related: Builder,
+        identity: Vec<Selection>,
         keys: &[Expr],
         aggregate: &Aggregate,
         location: &'static Location<'static>,
@@ -2371,16 +2455,28 @@ impl Plan<'_> {
             return Ok(AggregateOutcome::Rows(all_rows));
         }
 
-        let mut grouped = related.called_at(location);
-        grouped.select.columns = vec![through.clone().alias(THROUGH), aggregate.select()];
-        grouped.select.group_by = vec![through.clone()];
+        let related = related.called_at(location);
         for chunk_keys in keys.chunks(CHUNK) {
-            let chunk = self.apply_pick(
-                grouped
+            let mut chunk = self.apply_pick(
+                related
                     .clone()
                     .filter(through.clone().is_in(chunk_keys.iter().cloned())),
                 Some(chunk_keys),
             );
+            let mut through = through.clone();
+            let mut aggregate = aggregate.clone();
+            if chunk.select.distinct {
+                chunk.select.columns.clone_from(&identity);
+                let key = std::mem::replace(&mut through, col(format!("{DISTINCT}.{THROUGH}")));
+                chunk.select.columns.push(key.alias(THROUGH));
+                if let Some(column) = aggregate.column_mut() {
+                    let value = std::mem::replace(column, col(format!("{DISTINCT}.{VALUE}")));
+                    chunk.select.columns.push(value.alias(VALUE));
+                }
+                chunk = chunk.wrapped(DISTINCT);
+            }
+            chunk.select.columns = vec![through.clone().alias(THROUGH), aggregate.select()];
+            chunk.select.group_by = vec![through];
             all_rows.extend(chunk.into_query().select().await?);
         }
 
@@ -2504,14 +2600,16 @@ where
             let key_exprs: Vec<Expr> = keys.iter().cloned().map(IntoExpr::into_expr).collect();
             let owners = on_parents(__query::<P>(), parents).into_untyped();
             let related = on_parents(query, parents).into_untyped();
+            let mut identity = vec![col(format!("{}.{}", plan.related_table, plan.related_key_name)).into()];
+            S::Join::__select(&mut identity);
             match plan
-                .run_aggregate(owners, related, &key_exprs, aggregate, location)
+                .run_aggregate(owners, related, identity, &key_exprs, aggregate, location)
                 .await?
             {
                 AggregateOutcome::Exists(found) => {
                     for parent in parents {
                         let exists = (self.parent_key)(parent).is_some() && found;
-                        Aggregate::put_exists((self.field)(parent).aggregates_mut(), exists);
+                        (self.field)(parent).aggregates_mut().exists = Some(exists);
                     }
                     return Ok(());
                 }
@@ -2528,7 +2626,7 @@ where
         for parent in parents {
             let row = (self.parent_key)(parent).and_then(|key| rows.get(key));
             aggregate
-                .put((self.field)(parent).aggregates_mut(), row)
+                .put_from((self.field)(parent).aggregates_mut(), row, AGGREGATE)
                 .map_err(|error| error.at(location))?;
         }
 
@@ -2632,8 +2730,8 @@ where
         }))
     }
 
-    fn count(&self, query: Builder<N>) -> Expr {
-        self.plan().count(query.into_untyped())
+    fn aggregate_subquery(&self, query: Builder<N>, aggregate: Expr) -> Expr {
+        self.plan().aggregate_subquery(query.into_untyped(), aggregate)
     }
 
     fn load_missing<'a>(
@@ -2643,8 +2741,7 @@ where
         location: &'static Location<'static>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            // The nested relations load into the related models that were already loaded too, so...
-            // they load after this relation, into every related model...
+            // Load nested relations last so they reach previously loaded models too...
             let nested = std::mem::take(&mut query.eager);
             let mut missing = self.lacking(parents, |field| field.loaded_mut().is_some());
             self.load_into(&mut missing, query, location).await?;
@@ -2652,18 +2749,12 @@ where
                 return Ok(());
             }
 
-            let mut related: Vec<&mut N> = parents
+            let related = parents
                 .iter_mut()
                 .filter_map(|parent| (self.field)(parent).loaded_mut())
                 .flatten()
                 .collect();
-            for group in by_connection(&mut related) {
-                for loader in &nested {
-                    loader.load_missing(group, location).await?;
-                }
-            }
-
-            Ok(())
+            load_missing(&nested, related, location).await
         })
     }
 
@@ -2800,13 +2891,29 @@ where
 /// Applies `query`'s limit and offset to each parent's rows.
 ///
 /// The query numbers the rows of each key in the query's order, then keeps the rows whose
-/// numbers are in range.
-fn ranked(mut query: Builder, through: Expr, related_table: &str, related_key_name: &str) -> Builder {
+/// numbers are in range. A `distinct` query's repeated rows count once, at the first one's place.
+fn ranked(mut query: Builder, mut through: Expr, related_table: &str, related_key_name: &str) -> Builder {
     let limit = query.select.limit.take();
     let offset = query.select.offset.take().unwrap_or(0);
     let mut order = std::mem::take(&mut query.select.order_by);
     if order.is_empty() {
         order.push(col(format!("{related_table}.{related_key_name}")).asc());
+    }
+    if query.select.distinct {
+        let columns: Vec<Expr> = query
+            .select
+            .columns
+            .iter()
+            .filter_map(Selection::output_name)
+            .map(|name| col(format!("{DISTINCT}.{name}")))
+            .collect();
+        query.select.distinct = false;
+        query.select.columns.push(row_number(vec![through], order).alias(ROW));
+        query = query.wrapped(DISTINCT);
+        query.select.columns = columns.iter().cloned().map(Selection::from).collect();
+        query.select.group_by = columns;
+        through = col(format!("{DISTINCT}.{THROUGH}"));
+        order = vec![col(format!("{DISTINCT}.{ROW}")).min().asc()];
     }
     query.select.columns.push(row_number(vec![through], order).alias(ROW));
 

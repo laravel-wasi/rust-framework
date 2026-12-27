@@ -39,7 +39,7 @@ pub struct Task {
     pub(super) repeat_seconds: Option<u8>,
     pub(super) blocking: bool,
     pub(super) on_one_runner: bool,
-    pub(super) overlap_expiration: Option<Duration>,
+    overlap_expiration: Option<Duration>,
     action: Action,
     arguments: Vec<OsString>,
     queue: Option<String>,
@@ -430,9 +430,7 @@ impl Task {
         if let Some(error) = &self.invalid {
             return Err(error.clone());
         }
-        if (self.on_one_runner || self.overlap_expiration.is_some())
-            && matches!(self.action, Action::Call(_))
-            && self.name.as_deref().is_none_or(str::is_empty)
+        if self.uses_locks() && matches!(self.action, Action::Call(_)) && self.name.as_deref().is_none_or(str::is_empty)
         {
             return Err("coordinated callbacks require a nonempty explicit name".to_owned());
         }
@@ -520,7 +518,11 @@ impl Task {
         Expression::parse(&self.fields).expect("task expression was validated")
     }
 
-    pub(super) async fn runner_should_run(&self, minute: Timestamp, store: Option<&str>) -> Result<bool> {
+    pub(super) const fn uses_locks(&self) -> bool {
+        self.on_one_runner || self.overlap_expiration.is_some()
+    }
+
+    pub(super) async fn claim_minute(&self, minute: Timestamp, store: Option<&str>) -> Result<bool> {
         let key = format!("{}:{}", self.mutex_name(), minute.as_second().div_euclid(60));
 
         // Keep the claim after completion so late invocations cannot win the same minute...
@@ -528,9 +530,12 @@ impl Task {
     }
 
     pub(super) fn overlap_lock(&self, store: Option<&str>) -> Result<Option<crate::cache::Lock>> {
-        self.overlap_expiration
-            .map(|duration| Ok(cache_store(store)?.lock(&format!("{}:overlap", self.mutex_name()), duration)))
-            .transpose()
+        let Some(duration) = self.overlap_expiration else {
+            return Ok(None);
+        };
+
+        let key = format!("{}:overlap", self.mutex_name());
+        Ok(Some(cache_store(store)?.lock(&key, duration)))
     }
 
     fn mutex_name(&self) -> String {

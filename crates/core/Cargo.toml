@@ -51,22 +51,25 @@ hmac.workspace = true
 http.workspace = true
 http-body.workspace = true
 icu_locale_core.workspace = true
+icu_locale_fallback.workspace = true
 icu_plurals.workspace = true
 idna.workspace = true
 indexmap.workspace = true
 inventory.workspace = true
 jiff.workspace = true
 log.workspace = true
+laravel_inflector.workspace = true
 laravel_rt.workspace = true
 laravel-rust-macros.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
-pluralizer.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 sqlx-wasi = { workspace = true, optional = true }
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

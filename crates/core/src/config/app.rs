@@ -29,6 +29,9 @@ pub struct App {
     /// built outside a request, such as in a queued job, start with this URL.
     #[env(with = url_from_env, default = "http://localhost")]
     pub url: String,
+    /// The base URL for built Vite assets, read from `ASSET_URL`.
+    #[env("ASSET_URL")]
+    pub asset_url: Option<String>,
     /// The encryption key, such as `base64:...`. Run `cargo run -- key:generate` to set it.
     #[env("APP_KEY")]
     pub key: Option<String>,
@@ -184,6 +187,7 @@ impl fmt::Debug for App {
             .field("env", &self.env)
             .field("debug", &self.debug)
             .field("url", &self.url)
+            .field("asset_url", &self.asset_url)
             .field("key", &self.key.as_ref().map(|_| "[redacted]"))
             .field("previous_keys", &format!("[{} redacted]", self.previous_keys.len()))
             .field("cipher", &self.cipher)

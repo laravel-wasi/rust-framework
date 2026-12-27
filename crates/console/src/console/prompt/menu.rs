@@ -288,6 +288,13 @@ impl ChoiceAnswer {
             name: type_name::<T>(),
         }
     }
+
+    fn wrong_type<T>(&self, question: &str) -> PromptError {
+        PromptError::InvalidChoice {
+            question: question.to_owned(),
+            reason: format!("expected value type `{}`, received `{}`", type_name::<T>(), self.name),
+        }
+    }
 }
 
 impl fmt::Debug for ChoiceAnswer {
@@ -371,10 +378,7 @@ impl<T: Clone + Eq + 'static> Menu<T> {
         let string_menu = is_string_type::<T>();
 
         if typed.is_none() && !(string_menu && text.is_some()) {
-            return Err(PromptError::InvalidChoice {
-                question: question.to_owned(),
-                reason: format!("expected value type `{}`, received `{}`", type_name::<T>(), answer.name),
-            });
+            return Err(answer.wrong_type::<T>(question));
         }
 
         self.choices
@@ -446,35 +450,28 @@ impl<T: Clone + Eq + Send + 'static> Input<Vec<T>> for Multiple<T> {
     }
 
     fn decode(&self, question: &str, answer: Answer) -> Result<Vec<T>, PromptError> {
-        match answer {
-            Answer::Multiple(answer) => {
-                if let Some(values) = answer.value.downcast_ref::<Vec<T>>() {
-                    return Ok(values.clone());
-                }
-                let strings = answer
-                    .value
-                    .downcast_ref::<Vec<String>>()
-                    .map(|values| values.iter().map(String::as_str).collect::<Vec<_>>())
-                    .or_else(|| answer.value.downcast_ref::<Vec<&str>>().cloned());
-                if is_string_type::<T>()
-                    && let Some(strings) = strings
-                {
-                    return strings
-                        .into_iter()
-                        .map(|value| self.0.decode(question, &ChoiceAnswer::new(value.to_owned())))
-                        .collect();
-                }
-                Err(PromptError::InvalidChoice {
-                    question: question.to_owned(),
-                    reason: format!(
-                        "expected value type `{}`, received `{}`",
-                        type_name::<Vec<T>>(),
-                        answer.name
-                    ),
-                })
-            }
-            _ => unreachable!("the prompt checks answer types"),
+        let Answer::Multiple(answer) = answer else {
+            unreachable!("the prompt checks answer types")
+        };
+        if let Some(values) = answer.value.downcast_ref::<Vec<T>>() {
+            return Ok(values.clone());
         }
+
+        let strings = answer
+            .value
+            .downcast_ref::<Vec<String>>()
+            .map(|values| values.iter().map(String::as_str).collect::<Vec<_>>())
+            .or_else(|| answer.value.downcast_ref::<Vec<&str>>().cloned());
+        if is_string_type::<T>()
+            && let Some(strings) = strings
+        {
+            return strings
+                .into_iter()
+                .map(|value| self.0.decode(question, &ChoiceAnswer::new(value.to_owned())))
+                .collect();
+        }
+
+        Err(answer.wrong_type::<Vec<T>>(question))
     }
 
     fn validate(&self, question: &str, value: Option<&Vec<T>>) -> Result<(), PromptError> {

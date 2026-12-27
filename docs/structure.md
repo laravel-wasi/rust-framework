@@ -35,6 +35,7 @@ As you work, a few paths appear that Git ignores: Cargo's build output in `targe
 | `database/seeders/` | Your application's [database seeders](seeding.md) for populating initial or test data. |
 | `src/` | Your application's [Rust code](#the-src-directory). |
 | `resources/` | Your [frontend source](#the-resources-directory), including page components, views, and styles. |
+| `lang/` | Your [translations](localization.md). New applications don't include this directory, so create it when you add a language. |
 | `public/` | Publicly served static assets, including `favicon.ico` and the compiled Vite bundle in `public/build/`. |
 | `storage/` | [Generated application files](#the-storage-directory) like uploads and logs. |
 | `bootstrap/ssr/` | The [server-side rendering](inertia.md#server-side-rendering) bundle that `npm run build:ssr` builds. |
@@ -53,7 +54,6 @@ The `resources` directory holds your frontend's source, which Vite builds into `
 | `resources/js/pages/` | Your [Inertia](inertia.md) page components. A handler renders one by name, so `inertia::render("Welcome", ...)` renders `Welcome.tsx`. `Error.tsx` renders your application's [error pages](inertia.md#error-pages). |
 | `resources/views/app.html` | The [root view](inertia.md#the-root-view), the HTML document that every page renders in. Your other [views](views.md) live in `resources/views` too. |
 | `resources/css/app.css` | Your styles, which import Tailwind. |
-| `resources/images/` | Images your pages import. Vite bundles them with your other assets. |
 
 <a name="the-storage-directory"></a>
 ### The `storage` directory

@@ -101,7 +101,9 @@ fn expand_tables() -> proc_macro2::TokenStream {
                     table.timestamp("created_at");
                     table.timestamp("updated_at");
 
-                    table.index(["participant_type", "participant_id", "updated_at"]);
+                    table
+                        .index(["participant_type", "participant_id", "updated_at"])
+                        .name("agent_conversations_participant_index");
                     table.index(["updated_at"]);
                 })
                 .await?;
@@ -120,7 +122,9 @@ fn expand_tables() -> proc_macro2::TokenStream {
                     table.timestamp("created_at");
 
                     table.index(["conversation_id", "id"]);
-                    table.index(["conversation_id", "status", "created_at"]);
+                    table
+                        .index(["conversation_id", "status", "created_at"])
+                        .name("agent_conversation_messages_status_index");
                 })
                 .await
         }

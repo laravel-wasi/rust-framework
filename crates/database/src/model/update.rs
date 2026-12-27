@@ -15,7 +15,7 @@ use super::query::{key_is, query_of};
 use super::write::{Assignments, FillValue, key_of};
 use super::{Column, ColumnsOf, Fill, ForeignKey, Model};
 use crate::Result;
-use crate::db::{Builder, Condition, Expr, IntoExpr, Value, Values, col};
+use crate::db::{Builder, Condition, Expr, IntoExpr, Source, Value, Values, col};
 
 /// The builder that the setters of `#[model]`'s update builders write into.
 ///
@@ -226,6 +226,9 @@ impl<'a, M: Model> IntoFuture for UpdateBuilder<'a, M> {
             location,
         } = self;
         let update = async move {
+            if model.__connection().rolled_back() {
+                model.__refresh().await?;
+            }
             let key = key_of(model);
             let mut updated = model.clone();
             let mut set = Vec::new();
@@ -513,7 +516,9 @@ async fn write_changes<M: Model>(
             values = values.set(arithmetic.column, arithmetic.expr);
         }
     }
+    let transaction = query.on.connection()?.observe_transaction();
     query.filter(key_is::<M>(key)).update_rows(values).await?;
+    model.__connection_mut().set_synced_in(transaction);
 
     Ok(Some(Updated {
         model: model.clone(),
@@ -616,6 +621,58 @@ impl<M: Model> Builder<M> {
                 return Ok(0);
             }
             query.update_rows(values).await
+        }
+    }
+
+    /// Updates every row that the query matches with values from the rows of `source`, and returns
+    /// the number of rows it changed.
+    ///
+    /// `source` may be a table, a subquery from [`db::sub`](crate::db::sub), or raw SQL. `on` pairs
+    /// its rows with the model's rows, and rows without a pair don't change. When several rows of
+    /// `source` match one row, the database picks which of them to use. Otherwise it works like
+    /// [`update_values`](Self::update_values).
+    ///
+    /// ```no_run
+    /// # use laravel::model::model;
+    /// # #[model] pub struct Product { pub id: i64, pub stock: i64 }
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::db::{self, col, values};
+    ///
+    /// let returned = db::table("returns")
+    ///     .select(("product_id", col("quantity").sum().alias("quantity")))
+    ///     .group_by(["product_id"]);
+    ///
+    /// Product::query()
+    ///     .update_from(
+    ///         db::sub(returned, "returned"),
+    ///         col("returned.product_id").eq(Product::id),
+    ///         values! { stock: col("products.stock") + col("returned.quantity") },
+    ///     )
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`update_values`](Self::update_values).
+    #[track_caller]
+    pub fn update_from<S, C>(
+        &self,
+        source: S,
+        on: C,
+        values: Values,
+    ) -> impl Future<Output = Result<u64>> + use<M, S, C>
+    where
+        S: Into<Source>,
+        C: Into<Condition>,
+    {
+        let query = single_table(self.clone().called_at(self.call_site()));
+        let (source, on) = (source.into(), on.into());
+        async move {
+            if values.0.is_empty() {
+                return Ok(0);
+            }
+            query.update_rows_from(&source, &on, values).await
         }
     }
 

@@ -359,33 +359,33 @@ fn deliver(
         let config = &context.config().broadcasting;
         let name = options.connection.unwrap_or_else(|| config.default.clone());
         let connection = crate::broadcast::connection(config, &name).map_err(|error| crate::error::fail(error))?;
-        let queue = (!now)
-            .then(|| {
-                options.placement.resolve(
-                    context.services(),
-                    config.queue_connection.as_deref(),
-                    config.queue.as_deref(),
-                )
-            })
-            .transpose()?;
+        let queue = if now {
+            None
+        } else {
+            Some(options.placement.resolve(
+                context.services(),
+                config.queue_connection.as_deref(),
+                config.queue.as_deref(),
+            )?)
+        };
 
         if let Some(recording) = context.part::<crate::broadcast::Fakes>().active() {
-            let record = Broadcasted {
+            let broadcast = Broadcasted {
                 name: message.name,
                 channels: message.channels,
                 payload: serde_json::from_str(&message.data)?,
                 socket: message.socket,
                 connection: name,
-                queued: !now,
+                queued: queue.is_some(),
             };
             let record = move || async move {
-                recording.record(event.map(|(event_type, _)| event_type), record);
+                recording.record(event.map(|(event_type, _)| event_type), broadcast);
                 Ok(())
             };
-            if now {
-                return record().await;
+            if queue.is_some() {
+                return crate::queue::after_commit(record).await;
             }
-            return crate::queue::after_commit(record).await;
+            return record().await;
         }
 
         let Some((queue_connection, queue)) = queue else {
@@ -398,6 +398,6 @@ fn deliver(
             connection: name,
             message,
         };
-        delivery::dispatch(job, Some(&display_name), queue_connection, queue, None).await
+        delivery::dispatch(job, Some(&display_name), queue_connection, queue, None, None).await
     })
 }

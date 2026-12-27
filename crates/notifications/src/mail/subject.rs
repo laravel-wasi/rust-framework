@@ -44,12 +44,17 @@ fn fill(subject: &str, fields: &[(&str, String)]) -> String {
 }
 
 fn value<'a>(placeholder: &str, fields: &'a [(&str, String)]) -> Option<&'a str> {
-    let name = |placeholder: &str| placeholder.split(':').next().map(|name| name.trim().to_owned());
+    fn name(placeholder: &str) -> &str {
+        placeholder.split_once(':').map_or(placeholder, |(name, _)| name).trim()
+    }
 
     fields
         .iter()
         .find(|(field, _)| *field == placeholder)
-        .or_else(|| fields.iter().find(|(field, _)| name(field) == name(placeholder)))
+        .or_else(|| {
+            let wanted = name(placeholder);
+            fields.iter().find(|(field, _)| name(field) == wanted)
+        })
         .map(|(_, value)| value.as_str())
 }
 

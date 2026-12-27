@@ -1012,7 +1012,6 @@ async fn execute_embeddings(
     let target = registry.resolve_embedding_target(options.provider.as_ref(), options.model.as_deref())?;
     let active_fake = registry.embedding_fakes().active();
 
-    // Fast path for empty input batches...
     if inputs.is_empty() {
         return Ok(EmbeddingsResponse {
             embeddings: Vec::new(),
@@ -1052,7 +1051,7 @@ async fn execute_embeddings(
     }
 
     async move {
-        dispatch_event(events::GeneratingEmbeddings {
+        events::dispatch(events::GeneratingEmbeddings {
             invocation_id: invocation_id.clone(),
             provider: target.provider_name.clone(),
             model: target.model.clone(),
@@ -1076,8 +1075,9 @@ async fn execute_embeddings(
             None
         };
 
-        // Batch-level cache lookup (`individually == false`)...
-        let batch_cache_key = if cache_settings.enabled && !cache_settings.individually {
+        let batch_cache_key = if let Some(repo) = &cache_repo
+            && !cache_settings.individually
+        {
             let key = build_batch_cache_key(
                 &target.provider_name,
                 &target.model,
@@ -1086,48 +1086,22 @@ async fn execute_embeddings(
                 &provider_options,
                 &inputs,
             );
-            if let Some(repo) = &cache_repo
-                && let Some(cached_vectors) = repo.get::<Vec<Embedding>>(&key).await?
-                && cached_vectors.len() == inputs.len()
+            if let Some(embeddings) = repo.get::<Vec<Embedding>>(&key).await?
+                && embeddings.len() == inputs.len()
             {
-                let count = cached_vectors.len();
-                let reported_dims = cached_vectors.first().map(|e| e.dimensions() as u32);
-                tracing::Span::current().record("gen_ai.usage.input_tokens", 0_u64);
-                tracing::Span::current().record("ai.embeddings.cache_hits", count as u64);
-                if let Some(d) = reported_dims {
-                    tracing::Span::current().record("gen_ai.embeddings.dimension.count", u64::from(d));
-                }
-                dispatch_event(events::EmbeddingsGenerated {
-                    invocation_id,
-                    provider: target.provider_name.clone(),
-                    model: target.model.clone(),
-                    input_count: count,
-                    dimensions: reported_dims,
-                    usage: Usage::default(),
-                    cache_hits: count,
-                    cache_misses: 0,
-                })
-                .await;
-                return Ok(EmbeddingsResponse {
-                    embeddings: cached_vectors,
-                    usage: Usage::default(),
-                    provider: target.provider_name,
-                    model: target.model,
-                    cache_hits: count,
-                    cache_misses: 0,
-                });
+                return Ok(cached_embeddings(invocation_id, target, embeddings).await);
             }
             Some(key)
         } else {
             None
         };
 
-        // Individual per-input cache lookup (`individually == true`, default)...
         let mut results: Vec<Option<Embedding>> = vec![None; inputs.len()];
         let mut individual_keys: Vec<String> = Vec::new();
-        let mut cache_hits = 0usize;
 
-        if cache_settings.enabled && cache_settings.individually {
+        if let Some(repo) = &cache_repo
+            && cache_settings.individually
+        {
             individual_keys = inputs
                 .iter()
                 .map(|input| {
@@ -1142,14 +1116,9 @@ async fn execute_embeddings(
                 })
                 .collect();
 
-            if let Some(repo) = &cache_repo {
-                let cached = repo.many::<Embedding>(&individual_keys).await?;
-                for (slot, maybe_vec) in results.iter_mut().zip(cached) {
-                    if let Some(vec) = maybe_vec {
-                        *slot = Some(vec);
-                        cache_hits += 1;
-                    }
-                }
+            let cached = repo.many::<Embedding>(&individual_keys).await?;
+            for (slot, embedding) in results.iter_mut().zip(cached) {
+                *slot = embedding;
             }
         }
 
@@ -1160,34 +1129,9 @@ async fn execute_embeddings(
             .collect();
         let cache_misses = miss_indices.len();
 
-        // Full cache hit — skip provider call altogether...
         if miss_indices.is_empty() {
-            let embeddings: Vec<Embedding> = results.into_iter().flatten().collect();
-            let reported_dims = embeddings.first().map(|e| e.dimensions() as u32);
-            tracing::Span::current().record("gen_ai.usage.input_tokens", 0_u64);
-            tracing::Span::current().record("ai.embeddings.cache_hits", cache_hits as u64);
-            if let Some(d) = reported_dims {
-                tracing::Span::current().record("gen_ai.embeddings.dimension.count", u64::from(d));
-            }
-            dispatch_event(events::EmbeddingsGenerated {
-                invocation_id,
-                provider: target.provider_name.clone(),
-                model: target.model.clone(),
-                input_count: embeddings.len(),
-                dimensions: reported_dims,
-                usage: Usage::default(),
-                cache_hits,
-                cache_misses: 0,
-            })
-            .await;
-            return Ok(EmbeddingsResponse {
-                embeddings,
-                usage: Usage::default(),
-                provider: target.provider_name,
-                model: target.model,
-                cache_hits,
-                cache_misses: 0,
-            });
+            let embeddings = results.into_iter().flatten().collect();
+            return Ok(cached_embeddings(invocation_id, target, embeddings).await);
         }
 
         // Deduplicate identical misses within the batch so we only pay for each unique input once...
@@ -1228,7 +1172,7 @@ async fn execute_embeddings(
         } = match outcome {
             Ok(response) => response,
             Err(error) => {
-                dispatch_event(events::EmbeddingsFailed {
+                events::dispatch(events::EmbeddingsFailed {
                     invocation_id,
                     provider: target.provider_name,
                     model: target.model,
@@ -1247,10 +1191,8 @@ async fn execute_embeddings(
                 .get(unique_pos)
                 .ok_or_else(|| Error::msg("embedding provider returned fewer vectors than inputs"))?
                 .clone();
-            if cache_settings.enabled
-                && cache_settings.individually
-                && let Some(key) = individual_keys.get(orig_index)
-                && cached_key_seen.insert(key.clone())
+            if let Some(key) = individual_keys.get(orig_index)
+                && cached_key_seen.insert(key)
             {
                 to_cache_individually.push((key.clone(), embedding.clone()));
             }
@@ -1262,47 +1204,65 @@ async fn execute_embeddings(
             .map(|slot| slot.ok_or_else(|| Error::msg("missing embedding result")))
             .collect::<Result<Vec<_>>>()?;
 
-        // Persist newly generated embeddings into the cache...
         if let Some(repo) = &cache_repo {
-            if cache_settings.individually {
-                if !to_cache_individually.is_empty() {
-                    repo.put_many(to_cache_individually, cache_settings.ttl).await?;
-                }
-            } else if let Some(key) = batch_cache_key {
+            if let Some(key) = batch_cache_key {
                 repo.put(&key, &embeddings, cache_settings.ttl).await?;
+            } else if !to_cache_individually.is_empty() {
+                repo.put_many(to_cache_individually, cache_settings.ttl).await?;
             }
         }
 
-        let reported_dims = embeddings.first().map(|e| e.dimensions() as u32);
-        tracing::Span::current().record("gen_ai.usage.input_tokens", total_usage.input_tokens);
-        tracing::Span::current().record("ai.embeddings.cache_hits", cache_hits as u64);
-        if let Some(d) = reported_dims {
-            tracing::Span::current().record("gen_ai.embeddings.dimension.count", u64::from(d));
-        }
-
-        dispatch_event(events::EmbeddingsGenerated {
-            invocation_id,
-            provider: target.provider_name.clone(),
-            model: used_model.clone(),
-            input_count: embeddings.len(),
-            dimensions: reported_dims,
-            usage: total_usage.clone(),
-            cache_hits,
-            cache_misses,
-        })
-        .await;
-
-        Ok(EmbeddingsResponse {
+        let response = EmbeddingsResponse {
             embeddings,
             usage: total_usage,
             provider: target.provider_name,
             model: used_model,
-            cache_hits,
+            cache_hits: inputs.len() - cache_misses,
             cache_misses,
-        })
+        };
+        report_generated(invocation_id, &response).await;
+        Ok(response)
     }
     .instrument(span)
     .await
+}
+
+async fn cached_embeddings(
+    invocation_id: String,
+    target: ResolvedEmbeddingTarget,
+    embeddings: Vec<Embedding>,
+) -> EmbeddingsResponse {
+    let response = EmbeddingsResponse {
+        cache_hits: embeddings.len(),
+        cache_misses: 0,
+        embeddings,
+        usage: Usage::default(),
+        provider: target.provider_name,
+        model: target.model,
+    };
+    report_generated(invocation_id, &response).await;
+    response
+}
+
+async fn report_generated(invocation_id: String, response: &EmbeddingsResponse) {
+    let dimensions = response.first().map(|embedding| embedding.dimensions() as u32);
+    tracing::Span::current().record("gen_ai.usage.input_tokens", response.usage.input_tokens);
+    tracing::Span::current().record("ai.embeddings.cache_hits", response.cache_hits as u64);
+    if let Some(dimensions) = dimensions {
+        tracing::Span::current().record("gen_ai.embeddings.dimension.count", u64::from(dimensions));
+    }
+
+    events::dispatch(events::EmbeddingsGenerated {
+        invocation_id,
+        provider: response.provider.clone(),
+        model: response.model.clone(),
+        input_count: response.len(),
+        dimensions,
+        usage: response.usage.clone(),
+        cache_hits: response.cache_hits,
+        cache_misses: response.cache_misses,
+    })
+    .await;
 }
 
 async fn generate_batches(
@@ -1442,12 +1402,6 @@ fn hash_cache_header(
         let serialized = serde_json::to_vec(provider_options).expect("provider options are JSON values");
         hasher.update((serialized.len() as u64).to_le_bytes());
         hasher.update(serialized);
-    }
-}
-
-async fn dispatch_event<E: Send + Sync + 'static>(event: E) {
-    if Context::current().is_some() {
-        let _ = crate::event::dispatch(event).await;
     }
 }
 

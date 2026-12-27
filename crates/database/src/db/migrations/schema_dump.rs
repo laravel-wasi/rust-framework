@@ -228,36 +228,32 @@ pub async fn dump(connection: &Connection, path: &Path, migration_data: bool) ->
         .map_err(|error| crate::error::fail(format!("failed to write `{}`: {error}", path.display())))
 }
 
-/// `sqlite3`'s schema without SQLite's own tables or the shadow tables of virtual tables, which
-/// creating the virtual table creates, then the `migrations` table's `INSERT` statements.
+/// The schema without SQLite's own tables or the shadow tables of virtual tables, which creating
+/// the virtual table creates, then the `migrations` table's `INSERT` statements.
 #[cfg(feature = "database-sqlite")]
 async fn dump_sqlite(connection: &Connection, migration_data: bool) -> Result<Vec<u8>> {
-    let client = Client::sqlite(connection)?;
-    let schema = client.run("sqlite3", &[".schema --indent"], None).await?;
-    let internal = regex::Regex::new(r"(?is)CREATE TABLE sqlite_.+?\);[\r\n]+").expect("the pattern is valid");
-    let mut schema = internal.replace_all(&String::from_utf8_lossy(&schema), "").into_owned();
-
-    let shadows = connection
-        .query("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'")
+    let statements = connection
+        .query(
+            r"SELECT sql FROM sqlite_schema
+            WHERE sql IS NOT NULL
+                AND tbl_name NOT LIKE 'sqlite\_%' ESCAPE '\'
+                AND tbl_name NOT IN (SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow')
+            ORDER BY rowid",
+        )
         .use_write_connection()
         .select()
         .await?;
-    for row in &shadows {
-        let name: String = row.try_get("name")?;
-        for quote in ['\'', '"'] {
-            let pattern = format!(
-                r"(?m)^CREATE TABLE IF NOT EXISTS {quote}{}{quote}[^;]*;\r?\n",
-                regex::escape(&name)
-            );
-            schema = regex::Regex::new(&pattern)
-                .expect("the pattern is escaped")
-                .replace_all(&schema, "")
-                .into_owned();
-        }
+    let mut schema = String::new();
+    for row in &statements {
+        let sql: String = row.try_get("sql")?;
+        schema.push_str(&sql);
+        // SQLite keeps a statement's trailing `--` comment, which would hide a `;` on its line...
+        schema.push_str("\n;\n");
     }
     schema.push('\n');
 
     if migration_data {
+        let client = Client::sqlite(connection)?;
         let rows = client.run("sqlite3", &[".dump 'migrations'"], None).await?;
         let insert = regex::Regex::new(r"(?i)^\s*(--|INSERT\s)").expect("the pattern is valid");
         for line in String::from_utf8_lossy(&rows)

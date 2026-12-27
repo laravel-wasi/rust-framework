@@ -72,7 +72,7 @@ pub(crate) struct Sqs {
 
 impl Sqs {
     pub(crate) async fn connect(config: &SqsQueue) -> Self {
-        Self::with(config, &aws_config(config, Ambient::Any).await, Ambient::Any)
+        Self::connect_with(config, Ambient::Any).await
     }
 
     /// Connects to Laravel Cloud's managed queues, which live in Laravel Cloud's AWS account. An
@@ -80,12 +80,14 @@ impl Sqs {
     /// account or service, so without credentials from Laravel Cloud only the role Laravel Cloud
     /// gives the application signs.
     pub(crate) async fn connect_to_cloud(config: &SqsQueue) -> Self {
-        Self::with(config, &aws_config(config, Ambient::Platform).await, Ambient::Platform)
+        Self::connect_with(config, Ambient::Platform).await
     }
 
-    fn with(config: &SqsQueue, aws: &SdkConfig, ambient: Ambient) -> Self {
+    async fn connect_with(config: &SqsQueue, ambient: Ambient) -> Self {
+        let aws = aws_config(config, ambient).await;
+
         Self {
-            client: Client::from_conf(sqs_config(config, aws, ambient)),
+            client: Client::from_conf(sqs_config(config, &aws, ambient)),
             prefix: config.prefix.trim_end_matches('/').to_owned(),
             suffix: config.suffix.clone(),
             overflow: config.overflow.clone(),
@@ -219,7 +221,7 @@ impl Sqs {
         };
         let mut body = encode(&envelope)?;
         if body.len() > MAX_MESSAGE || self.overflow.as_ref().is_some_and(|overflow| overflow.always) {
-            body = self.overflow(envelope, body.len()).await?;
+            body = self.overflow(envelope, delay, body.len()).await?;
         }
         let deduplication_id = fifo.then(|| match deduplication_id {
             Some(id) => id.to_owned(),
@@ -265,7 +267,7 @@ impl Sqs {
         })
     }
 
-    async fn overflow(&self, mut envelope: Envelope, size: usize) -> Result<String> {
+    async fn overflow(&self, mut envelope: Envelope, delay: Duration, size: usize) -> Result<String> {
         if envelope.cached {
             return encode(&envelope);
         }
@@ -276,7 +278,9 @@ impl Sqs {
         }
 
         let key = format!("{OVERFLOW_PREFIX}{}", crate::str::uuid7());
-        self.cache()?.put(&key, &envelope.payload, OVERFLOW_TTL).await?;
+        self.cache()?
+            .put(&key, &envelope.payload, delay.saturating_add(OVERFLOW_TTL))
+            .await?;
         envelope.payload = key;
         envelope.cached = true;
 

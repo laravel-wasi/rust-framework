@@ -269,18 +269,6 @@ impl Client {
         self
     }
 
-    async fn open(
-        &self,
-        pending: PendingRequest,
-        context: &Context,
-        streaming: bool,
-    ) -> Result<StreamedResponse, Error> {
-        let pending = self.before_sending.iter().fold(pending, |pending, hook| hook(pending));
-        let request = self.prepare(pending, &context.config().app.base_path, streaming)?;
-
-        request.send(self, context.part::<crate::http::client::Fakes>()).await
-    }
-
     fn prepare(&self, pending: PendingRequest, base_path: &Path, streaming: bool) -> Result<Prepared, Error> {
         let user_agent = match (&pending.invalid, &self.user_agent) {
             (Some(invalid), _) | (None, Err(invalid)) => {
@@ -358,7 +346,14 @@ pub(super) async fn open(
         )
     };
 
-    client.open(pending, &context, streaming).await
+    for hook in &client.before_sending {
+        pending = hook(pending);
+    }
+
+    let request = client.prepare(pending, &context.config().app.base_path, streaming)?;
+    let fakes = context.part::<crate::http::client::Fakes>();
+
+    request.send(&client, fakes).await
 }
 
 impl Default for Client {

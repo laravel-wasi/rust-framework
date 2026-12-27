@@ -21,7 +21,6 @@ use super::message::{Attachment, Usage};
 use super::provider::{IntoProvider, ProviderTarget, Registry};
 use super::step::ProviderOptions;
 use crate::clock::exact_duration;
-use crate::context::Context;
 use crate::{Error, Result};
 
 /// Default HTTP timeout applied to image generation requests when `.timeout(..)` is omitted.
@@ -529,7 +528,7 @@ async fn execute_image(mut pending: PendingImage) -> Result<ImageResponse> {
     let primary = &targets[0];
     let timeout = pending.timeout.unwrap_or(DEFAULT_IMAGE_TIMEOUT);
 
-    dispatch_event(events::GeneratingImage {
+    events::dispatch(events::GeneratingImage {
         invocation_id: invocation_id.clone(),
         provider: primary.provider_name.clone(),
         model: primary.model.clone(),
@@ -613,7 +612,7 @@ async fn execute_image(mut pending: PendingImage) -> Result<ImageResponse> {
 
     match result {
         Ok(response) => {
-            dispatch_event(events::ImageGenerated {
+            events::dispatch(events::ImageGenerated {
                 invocation_id,
                 provider: response.provider.clone(),
                 model: response.model.clone(),
@@ -624,7 +623,7 @@ async fn execute_image(mut pending: PendingImage) -> Result<ImageResponse> {
             Ok(response)
         }
         Err(error) => {
-            dispatch_event(events::ImageFailed {
+            events::dispatch(events::ImageFailed {
                 invocation_id,
                 provider: primary.provider_name.clone(),
                 model: primary.model.clone(),
@@ -633,11 +632,5 @@ async fn execute_image(mut pending: PendingImage) -> Result<ImageResponse> {
             .await;
             Err(error)
         }
-    }
-}
-
-async fn dispatch_event<E: Send + Sync + 'static>(event: E) {
-    if Context::current().is_some() {
-        let _ = crate::event::dispatch(event).await;
     }
 }

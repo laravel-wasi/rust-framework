@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::{Encrypter, EncrypterInternals};
+use crate::auth::{CredentialsInternals, TwoFactorCredentials};
 use crate::context::{Context, Internals};
 use crate::db::{Decode, Nullable, Row, Value};
 use crate::model::FillValue;
@@ -215,6 +216,20 @@ macro_rules! encrypted_as_json {
             }
         }
     )* };
+}
+
+impl Encryptable for TwoFactorCredentials {
+    fn __encrypt(&self, encrypter: &Encrypter) -> crate::Result<String> {
+        self.encrypt(encrypter)
+    }
+
+    fn __decrypt(payload: &str, encrypter: &Encrypter) -> crate::Result<(Self, bool)> {
+        Self::decrypt(payload, encrypter)
+    }
+
+    fn __same(&self, other: &Self) -> bool {
+        self == other
+    }
 }
 
 encrypted_as_json! {

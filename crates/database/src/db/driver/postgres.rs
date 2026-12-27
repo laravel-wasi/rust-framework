@@ -2,6 +2,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
+use std::net::IpAddr;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,7 +14,7 @@ use futures_util::TryStreamExt as _;
 use futures_util::stream::BoxStream;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
-use jiff::{Span, Timestamp};
+use jiff::{SignedDuration, Span, Timestamp};
 use laravel_rt::JoinHandle;
 use tokio_postgres::types::{Format, FromSql, IsNull, Kind, ToSql, Type};
 use tokio_postgres::{Client, NoTls, Row as NativeRow, Statement};
@@ -21,7 +22,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
 
 use crate::config::database::{PostgresOptions, SslMode};
-use crate::db::Value;
+use crate::db::{RawColumn, Value};
 use crate::numeric::{Decimal, DecimalInternals as _};
 
 use super::error::{DatabaseError, ServerError, classify_postgres};
@@ -195,17 +196,20 @@ impl PgConn {
         })
     }
 
-    pub(crate) async fn column_names(&mut self, sql: &str) -> Result<Vec<String>, DatabaseError> {
-        let statement = self
-            .client
-            .prepare_typed(sql, &[])
-            .await
-            .map_err(|error| self.map_error(&error))?;
-        Ok(statement
-            .columns()
-            .iter()
-            .map(|column| column.name().to_owned())
-            .collect())
+    /// Reads the names from a row of nulls, without running `sql`. Preparing `sql` instead would create
+    /// a named statement, which can collide with another client's behind a transaction-mode pooler.
+    pub(crate) async fn column_names(
+        &mut self,
+        sql: &str,
+        params: &[Value<'static>],
+        time_precision: u8,
+        in_transaction: bool,
+    ) -> Result<Vec<String>, DatabaseError> {
+        let probe = format!("SELECT probe.* FROM (SELECT 1) AS one LEFT JOIN ({sql}) AS probe ON FALSE");
+        let row = self
+            .query_one(&probe, params, time_precision, false, in_transaction)
+            .await?;
+        Ok(row.iter().flat_map(PgRow::column_names).map(str::to_owned).collect())
     }
 
     pub(crate) async fn query_all(
@@ -608,6 +612,11 @@ impl ToSql for PgParam<'_> {
     }
 
     fn encode_format(&self, ty: &Type) -> Format {
+        // PostgreSQL looks up the format's input function even for NULL, and only text has one for every type...
+        if self.value.is_null() {
+            return Format::Text;
+        }
+
         match self.value {
             Value::Boolean(Some(_)) => {
                 if *ty == Type::BOOL {
@@ -866,23 +875,13 @@ impl PgRow {
         self.0.columns().iter().map(|c| c.name()).collect()
     }
 
-    pub(crate) fn column_index(&self, name: &str) -> Result<usize, DatabaseError> {
+    pub(crate) fn column_index(&self, name: &str) -> Option<usize> {
         let columns = self.0.columns();
-        if let Some(pos) = columns.iter().position(|c| c.name() == name) {
-            return Ok(pos);
-        }
-        if let Some(pos) = columns.iter().position(|c| c.name().eq_ignore_ascii_case(name)) {
-            return Ok(pos);
-        }
-        Err(DatabaseError::ColumnNotFound(name.to_owned()))
-    }
-
-    pub(crate) fn check_position(&self, index: usize) -> Result<usize, DatabaseError> {
-        if index < self.0.len() {
-            Ok(index)
-        } else {
-            Err(DatabaseError::ColumnNotFound(index.to_string()))
-        }
+        columns.iter().position(|column| column.name() == name).or_else(|| {
+            columns
+                .iter()
+                .position(|column| column.name().eq_ignore_ascii_case(name))
+        })
     }
 
     pub(crate) fn column_type(&self, index: usize) -> &Type {
@@ -901,6 +900,13 @@ impl PgRow {
     fn bytes(&self, index: usize) -> crate::Result<&[u8]> {
         self.raw(index)?
             .ok_or_else(|| crate::error::fail("unexpected null value"))
+    }
+
+    pub(crate) fn raw_column(&self, index: usize) -> crate::Result<RawColumn<'_>> {
+        Ok(RawColumn {
+            type_name: self.column_type(index).name(),
+            bytes: self.bytes(index)?,
+        })
     }
 
     pub(crate) fn decode_bool(&self, index: usize) -> crate::Result<bool> {
@@ -1023,6 +1029,19 @@ impl PgRow {
         Ok(self.decode_string(index)?.parse()?)
     }
 
+    pub(crate) fn decode_ip(&self, index: usize) -> crate::Result<IpAddr> {
+        if *self.column_type(index) != Type::INET {
+            return Ok(self.decode_string(index)?.parse()?);
+        }
+        let (address, prefix) = decode_pg_inet(self.bytes(index)?)?;
+        if prefix != if address.is_ipv4() { 32 } else { 128 } {
+            return Err(crate::error::fail(format!(
+                "the PostgreSQL inet value `{address}/{prefix}` has a netmask, which an IP address can't hold"
+            )));
+        }
+        Ok(address)
+    }
+
     pub(crate) fn decode_decimal(&self, index: usize) -> crate::Result<Decimal> {
         let ty = self.column_type(index);
         let bytes = self.bytes(index)?;
@@ -1069,11 +1088,15 @@ impl PgRow {
     pub(crate) fn decode_time(&self, index: usize) -> crate::Result<Time> {
         let ty = self.column_type(index);
         let bytes = self.bytes(index)?;
-        if *ty != Type::TIME {
-            return Err(type_mismatch("Time", ty));
+        match *ty {
+            Type::TIME => pg_micros_to_time(read_i64(bytes)?),
+            // Connections run in UTC, so the time in UTC writes back as the same time...
+            Type::TIMETZ => {
+                let (time, offset) = decode_pg_timetz(bytes)?;
+                Ok(time.wrapping_sub(SignedDuration::from_secs(offset.seconds().into())))
+            }
+            _ => Err(type_mismatch("Time", ty)),
         }
-        let micros = read_i64(bytes)?;
-        pg_micros_to_time(micros)
     }
 
     pub(crate) fn decode_datetime(&self, index: usize) -> crate::Result<DateTime> {
@@ -1110,7 +1133,17 @@ impl PgRow {
             Type::TIMESTAMP => self.decode_datetime(index)?.into(),
             Type::DATE => self.decode_date(index)?.into(),
             Type::TIME => self.decode_time(index)?.into(),
+            // PostgreSQL's order depends on the offset, so paging past this value needs it too...
+            Type::TIMETZ => {
+                let (time, offset) = decode_pg_timetz(self.bytes(index)?)?;
+                format!("{time}{offset}").into()
+            }
             Type::UUID => self.decode_uuid(index)?.into(),
+            Type::BYTEA => self.decode_bytes(index)?.into(),
+            Type::INET => {
+                let (address, prefix) = decode_pg_inet(self.bytes(index)?)?;
+                format!("{address}/{prefix}").into()
+            }
             _ => self.decode_string(index)?.into(),
         })
     }
@@ -1156,6 +1189,22 @@ fn decode_uuid(bytes: &[u8]) -> crate::Result<Uuid> {
         .try_into()
         .map_err(|_| crate::error::fail("invalid PostgreSQL uuid length"))?;
     Ok(Uuid::from_bytes(arr))
+}
+
+/// Decodes PostgreSQL's binary `INET` (`[family: u8, prefix: u8, is_cidr: u8, length: u8, address]`) into
+/// the address and the length of its network prefix.
+fn decode_pg_inet(bytes: &[u8]) -> crate::Result<(IpAddr, u8)> {
+    let invalid = || crate::error::fail("invalid PostgreSQL inet value");
+    let [_family, prefix, _is_cidr, _length, address @ ..] = bytes else {
+        return Err(invalid());
+    };
+    let address = match address.len() {
+        4 => IpAddr::from(<[u8; 4]>::try_from(address)?),
+        16 => IpAddr::from(<[u8; 16]>::try_from(address)?),
+        _ => return Err(invalid()),
+    };
+
+    Ok((address, *prefix))
 }
 
 /// Decodes PostgreSQL's binary `NUMERIC` wire format (`[ndigits: u16, weight: i16, sign: u16, dscale: i16,
@@ -1256,6 +1305,16 @@ fn pg_micros_to_time(micros: i64) -> crate::Result<Time> {
     let minute = ((total_secs / 60) % 60) as i8;
     let second = (total_secs % 60) as i8;
     Ok(Time::new(hour, minute, second, subsec_nanos)?)
+}
+
+/// Decodes PostgreSQL's binary `TIMETZ` (`[micros: i64, zone: i32]`, the zone in seconds west of UTC).
+fn decode_pg_timetz(bytes: &[u8]) -> crate::Result<(Time, Offset)> {
+    let (micros, zone) = bytes
+        .split_at_checked(8)
+        .ok_or_else(|| crate::error::fail("invalid PostgreSQL timetz length"))?;
+    let offset = Offset::from_seconds(-read_i32(zone)?)?;
+
+    Ok((pg_micros_to_time(read_i64(micros)?)?, offset))
 }
 
 fn pg_micros_to_datetime(micros: i64) -> crate::Result<DateTime> {

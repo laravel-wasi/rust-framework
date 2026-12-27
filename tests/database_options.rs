@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use laravel::config::Env;
-use laravel::config::database::{ConnectionConfig, Database, Endpoint, Host, Source};
+use laravel::config::database::{ConnectionConfig, Database, Endpoint, Host, Source, SqliteOptions};
 use laravel::db::{DatabaseManager, Driver};
 
 fn manager() -> DatabaseManager {
@@ -99,6 +99,57 @@ async fn sqlite_urls_accept_journal_mode_synchronous_and_busy_timeout() -> larav
             .await
             .contains("journal_mode")
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_connections_open_through_the_named_vfs() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let from_url = directory.path().join("url.sqlite");
+    let from_options = directory.path().join("options.sqlite");
+    let url = format!("sqlite://{}?mode=rwc&vfs=unix-dotfile", from_url.display());
+    let options = SqliteOptions::new()
+        .filename(&from_options)
+        .vfs("unix-dotfile")
+        .create_if_missing(true);
+
+    for (path, config) in [
+        (from_url, ConnectionConfig::new(url)),
+        (from_options, ConnectionConfig::sqlite(options)),
+    ] {
+        let connection = manager().connect(config)?;
+        let mut transaction = connection.begin().await?;
+        transaction.query("CREATE TABLE users (id INTEGER)").statement().await?;
+        // Only the `unix-dotfile` VFS locks a database with a `.lock` entry beside it.
+        assert!(path.with_extension("sqlite.lock").exists());
+        transaction.commit().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_connections_reject_empty_and_unregistered_vfs_names() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("app.sqlite");
+
+    for (vfs, message) in [
+        ("", "SQLite `vfs` must not be empty"),
+        ("missing", "no such vfs: missing"),
+    ] {
+        let url = format!("sqlite://{}?mode=rwc&vfs={vfs}", path.display());
+        let error = manager()
+            .connect(ConnectionConfig::new(url))?
+            .query("SELECT 1")
+            .select()
+            .await
+            .unwrap_err();
+        assert!(
+            error.chain().any(|cause| cause.to_string().contains(message)),
+            "{error:?}"
+        );
+    }
+    assert!(!path.exists());
     Ok(())
 }
 

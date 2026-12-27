@@ -115,6 +115,9 @@ struct Inner {
     /// Whether the error's message already says what its causes say, as a failed query's does.
     states_its_causes: bool,
     trace: Option<Arc<Trace>>,
+    /// Whether the application recovered from the error and reported it itself with
+    /// [`report`](crate::report).
+    handled: bool,
 }
 
 impl Error {
@@ -179,6 +182,7 @@ impl Error {
             location: Some(Location::caller()),
             states_its_causes: false,
             trace: None,
+            handled: false,
         }));
         if wants_trace_for(&error) {
             Arc::make_mut(&mut error.0).trace = Some(Trace::capture());
@@ -196,6 +200,7 @@ impl Error {
             location: None,
             states_its_causes: false,
             trace,
+            handled: false,
         }))
     }
 
@@ -274,6 +279,10 @@ impl Error {
 
     pub(crate) fn given_status(&self) -> Option<StatusCode> {
         self.0.status
+    }
+
+    pub(crate) fn is_handled(&self) -> bool {
+        self.0.handled
     }
 
     /// Returns the name of the type the error had when it converted into an `Error`, for
@@ -380,7 +389,8 @@ impl Error {
     }
 
     /// Returns the structured stack frames captured when this error or panic was created, ordered
-    /// from the most recent call to the oldest.
+    /// from the most recent call to the oldest. The first frame is the error's origin, the `?` that
+    /// converted it or the line that panicked, when the trace includes it.
     ///
     /// Frames are captured automatically in debug mode (`APP_DEBUG=true`) or when
     /// [`Errors::capture_backtraces(true)`](crate::errors::Errors::capture_backtraces) is enabled,
@@ -394,37 +404,35 @@ impl Error {
     /// caught panic's source location when present.
     #[must_use]
     pub fn frames(&self) -> Vec<Frame> {
+        let origin = self.origin();
+
         if let Some(frames) = self.0.trace.as_deref().map(Trace::frames)
             && !frames.is_empty()
         {
-            return frames.to_vec();
+            // Frames above the origin belong to recording the trace...
+            let start = origin
+                .and_then(|(raw, line, _)| {
+                    let file = source_path(raw);
+                    frames.iter().position(|frame| {
+                        frame.line == Some(line)
+                            && frame.file.as_deref().is_some_and(|frame_file| {
+                                ends_with_path(frame_file, file) || ends_with_path(file, frame_file)
+                            })
+                    })
+                })
+                .unwrap_or(0);
+            return frames[start..].to_vec();
         }
 
-        if let Some(location) = self.location() {
-            let raw = location.file();
-            return vec![Frame {
+        origin.map_or_else(Vec::new, |(raw, line, column)| {
+            vec![Frame {
                 function: None,
                 file: Some(source_path(raw).to_owned()),
-                line: Some(location.line()),
-                column: Some(location.column()),
+                line: Some(line),
+                column: Some(column),
                 in_app: is_app_source_path(raw),
-            }];
-        }
-
-        if let Some(panic) = self.downcast_ref::<crate::errors::panic::Panic>()
-            && let Some(location) = panic.location()
-        {
-            let raw = location.file.as_str();
-            return vec![Frame {
-                function: None,
-                file: Some(source_path(raw).to_owned()),
-                line: Some(location.line),
-                column: Some(location.column),
-                in_app: is_app_source_path(raw),
-            }];
-        }
-
-        Vec::new()
+            }]
+        })
     }
 }
 
@@ -440,6 +448,10 @@ pub trait ErrorInternals: Sized {
 
     /// Any response headers attached to the error.
     fn headers(&self) -> Option<&HeaderMap>;
+
+    /// The file, line, and column where the error began: the `?` that converted it, or the line
+    /// that panicked.
+    fn origin(&self) -> Option<(&str, u32, u32)>;
 
     /// The resolved frames of the backtrace captured when the error was created, if any.
     fn captured_frames(&self) -> Option<&[Frame]>;
@@ -490,6 +502,16 @@ impl ErrorInternals for Error {
 
     fn headers(&self) -> Option<&HeaderMap> {
         self.0.headers.as_deref()
+    }
+
+    fn origin(&self) -> Option<(&str, u32, u32)> {
+        if let Some(location) = self.location() {
+            return Some((location.file(), location.line(), location.column()));
+        }
+
+        let location = self.downcast_ref::<crate::errors::panic::Panic>()?.location()?;
+
+        Some((&location.file, location.line, location.column))
     }
 
     fn captured_frames(&self) -> Option<&[Frame]> {
@@ -1215,8 +1237,16 @@ impl<T> OrAbort<T> for Option<T> {
 /// [`Context`](crate::context::Context), `report` only logs the error.
 #[track_caller]
 pub fn report(error: impl Into<Error>) {
-    let error = error.into();
+    let mut error = error.into();
+    Arc::make_mut(&mut error.0).handled = true;
 
+    report_from_framework(error);
+}
+
+/// Reports an error that Laravel recovered from by itself, such as a failed event listener. Unlike
+/// [`report`], it doesn't mark the error as handled.
+#[doc(hidden)]
+pub fn report_from_framework(error: Error) {
     match crate::context::Context::current() {
         Some(context) => context.report(error),
         None => crate::errors::report::log(&error, false),

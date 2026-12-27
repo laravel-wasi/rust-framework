@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
-use super::{encode_questions, map_gemini_http_error, parse_classification_response};
+use super::{TimeLimit, encode_questions, map_gemini_http_error, parse_classification_response, redact_api_key};
 use crate::ai::audio::{AudioProviderResponse, AudioRequest, Voice};
 use crate::ai::classification::{ClassificationInput, ClassificationProviderResponse, ClassificationRequest};
 use crate::ai::config::Gemini;
@@ -22,7 +22,7 @@ use crate::ai::provider::{
     AudioProvider, ClassificationProvider, EmbeddingProvider, ImageProvider, TextProvider, TranscriptionProvider,
 };
 use crate::ai::step::{ResponseFormat, StepEvent, StepRequest, StepResponse, StepStream};
-use crate::ai::tool::{ProviderTool, ToolCall, ToolChoice, ToolDefinition};
+use crate::ai::tool::{ProviderTool, ToolCall, ToolChoice, ToolDefinition, ToolOutput};
 use crate::ai::transcription::{
     TranscriptionProviderResponse, TranscriptionRequest, TranscriptionSegment, TranscriptionUsage,
 };
@@ -55,6 +55,10 @@ impl GeminiProvider {
             name: name.to_owned(),
             config,
         }
+    }
+
+    fn map_error(&self, response: &client::Response) -> Error {
+        map_gemini_http_error(&self.name, self.config.api_key.as_deref(), response)
     }
 
     fn api_key(&self) -> Result<&str> {
@@ -107,12 +111,12 @@ impl GeminiProvider {
             req = req.header(name, value);
         }
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
 
         let response = req.await?;
         if !response.successful() {
-            return Err(map_gemini_http_error(&self.name, &response));
+            return Err(self.map_error(&response));
         }
 
         let payload: Value = response.json().map_err(|error| {
@@ -164,12 +168,12 @@ impl GeminiProvider {
             req = req.header(name, value);
         }
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
 
         let response = req.await?;
         if !response.successful() {
-            return Err(map_gemini_http_error(&self.name, &response));
+            return Err(self.map_error(&response));
         }
 
         let payload: Value = response.json().map_err(|error| {
@@ -264,7 +268,7 @@ impl GeminiProvider {
         Ok(Value::Object(entry))
     }
 
-    fn build_body(&self, request: &StepRequest, stream: bool) -> (Value, bool) {
+    fn build_body(&self, request: &StepRequest, stream: bool) -> Result<(Value, bool)> {
         let mut body = Map::new();
         body.insert("model".into(), json!(request.model));
         // Conversation history is replayed from our own state unless the caller explicitly sets `store: true`...
@@ -281,14 +285,12 @@ impl GeminiProvider {
             );
         }
 
-        if let Some(instructions) = &request.instructions
-            && !instructions.is_empty()
-        {
+        if let Some(instructions) = super::system_instructions(request) {
             body.insert("system_instruction".into(), json!(instructions));
         }
 
         if !request.tools.is_empty() {
-            let tools = encode_tools(&request.tools);
+            let tools = encode_tools(&request.tools)?;
             if !tools.is_empty() {
                 body.insert("tools".into(), Value::Array(tools));
             }
@@ -358,7 +360,7 @@ impl GeminiProvider {
         }
 
         let stored = body.get("store").and_then(Value::as_bool).unwrap_or(false);
-        (Value::Object(body), stored)
+        Ok((Value::Object(body), stored))
     }
 
     fn prepare_http(&self, request: &StepRequest, body: Value, stream: bool) -> Result<client::PendingRequest> {
@@ -369,7 +371,7 @@ impl GeminiProvider {
         }
         req = req.json(body);
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
         Ok(req)
     }
@@ -384,7 +386,7 @@ impl GeminiProvider {
         let mut req = client::post(self.endpoint(false))
             .header("x-goog-api-key", key)
             .json(body)
-            .total_timeout(timeout);
+            .time_limit(timeout);
         for (name, value) in &self.config.headers {
             req = req.header(name, value);
         }
@@ -394,7 +396,7 @@ impl GeminiProvider {
 
         let response = req.await?;
         if !response.successful() {
-            return Err(map_gemini_http_error(&self.name, &response));
+            return Err(self.map_error(&response));
         }
 
         response.json().map_err(|error| {
@@ -1111,16 +1113,21 @@ fn parse_gemini_embedding_values(provider: &str, entry: &Value) -> Result<Embedd
 
 impl TextProvider for GeminiProvider {
     async fn stream_step(&self, request: &StepRequest) -> Result<StepStream> {
-        let (body, stored) = self.build_body(request, true);
+        let (body, stored) = self.build_body(request, true)?;
         let streamed = self.prepare_http(request, body, true)?.stream().await?;
 
         if !streamed.successful() {
             let full = streamed.into_response().await?;
-            return Err(map_gemini_http_error(&self.name, &full));
+            return Err(self.map_error(&full));
         }
 
         let sse = streamed.events();
-        let state = GeminiStreamState::new(self.name.clone(), request.model.clone(), stored);
+        let state = GeminiStreamState::new(
+            self.name.clone(),
+            self.config.api_key.clone(),
+            request.model.clone(),
+            stored,
+        );
 
         let out = futures_util::stream::unfold(
             (sse, state, Vec::<Result<StepEvent>>::new(), false),
@@ -1162,16 +1169,7 @@ impl TextProvider for GeminiProvider {
                         Some(Err(error)) => {
                             return Some((Err(error.into()), (sse, state, pending_events, true)));
                         }
-                        None => {
-                            if !state.finished {
-                                state.emit_finish(&mut pending_events);
-                                if !pending_events.is_empty() {
-                                    let next = pending_events.remove(0);
-                                    return Some((next, (sse, state, pending_events, true)));
-                                }
-                            }
-                            return None;
-                        }
+                        None => return None,
                     }
                 }
             },
@@ -1181,20 +1179,21 @@ impl TextProvider for GeminiProvider {
     }
 
     async fn generate_step(&self, request: &StepRequest) -> Result<StepResponse> {
-        let (body, stored) = self.build_body(request, false);
+        let (body, stored) = self.build_body(request, false)?;
         let response = self.prepare_http(request, body, false)?.await?;
         if !response.successful() {
-            return Err(map_gemini_http_error(&self.name, &response));
+            return Err(self.map_error(&response));
         }
 
         let payload: Value = response.json()?;
-        validate_response(&self.name, &payload)?;
+        validate_response(&self.name, self.config.api_key.as_deref(), &payload)?;
         Ok(parse_response(&self.name, &request.model, &payload, stored))
     }
 }
 
 struct GeminiStreamState {
     provider: String,
+    api_key: Option<String>,
     model: String,
     stored: bool,
     message_id: String,
@@ -1203,14 +1202,13 @@ struct GeminiStreamState {
     text: String,
     steps: BTreeMap<usize, Map<String, Value>>,
     partial_args: BTreeMap<usize, String>,
-    final_interaction: Option<Value>,
-    finished: bool,
 }
 
 impl GeminiStreamState {
-    fn new(provider: String, model: String, stored: bool) -> Self {
+    fn new(provider: String, api_key: Option<String>, model: String, stored: bool) -> Self {
         Self {
             provider,
+            api_key,
             model,
             stored,
             message_id: format!("msg_{}", ulid::Ulid::generate().to_string().to_ascii_lowercase()),
@@ -1219,8 +1217,6 @@ impl GeminiStreamState {
             text: String::new(),
             steps: BTreeMap::new(),
             partial_args: BTreeMap::new(),
-            final_interaction: None,
-            finished: false,
         }
     }
 
@@ -1239,6 +1235,7 @@ impl GeminiStreamState {
                 .pointer("/error/message")
                 .and_then(Value::as_str)
                 .unwrap_or("Unknown Gemini streaming error");
+            let message = redact_api_key(message, self.api_key.as_deref());
             return Err(Error::from(ProviderError::new(&self.provider, None, message, false)));
         }
 
@@ -1251,7 +1248,7 @@ impl GeminiStreamState {
         }
 
         if event_type == "interaction.completed" {
-            self.final_interaction = Some(payload.get("interaction").cloned().unwrap_or_else(|| payload.clone()));
+            self.emit_finish(payload.get("interaction").unwrap_or(payload), out);
             return Ok(());
         }
 
@@ -1372,12 +1369,7 @@ impl GeminiStreamState {
         Ok(())
     }
 
-    fn emit_finish(&mut self, out: &mut Vec<Result<StepEvent>>) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-
+    fn emit_finish(&mut self, interaction: &Value, out: &mut Vec<Result<StepEvent>>) {
         if let Some(id) = self.reasoning_id.take() {
             out.push(Ok(StepEvent::ReasoningEnd { id }));
         }
@@ -1387,34 +1379,17 @@ impl GeminiStreamState {
             }));
         }
 
-        let final_payload = self.final_interaction.as_ref().unwrap_or(&Value::Null);
-        let (pre_finish_reason, _) = extract_finish_reason(final_payload, false);
-
-        let steps: Vec<Value> = if self.steps.is_empty() {
-            final_payload
+        let mut steps: Vec<Value> = if self.steps.is_empty() {
+            interaction
                 .get("steps")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default()
         } else {
-            self.steps
-                .iter()
-                .filter(|(idx, step)| {
-                    if pre_finish_reason == FinishReason::Length
-                        && step.get("type").and_then(Value::as_str) == Some("function_call")
-                        && let Some(raw) = self.partial_args.get(idx)
-                        && !raw.trim().is_empty()
-                        && serde_json::from_str::<Value>(raw).is_err()
-                    {
-                        return false;
-                    }
-                    true
-                })
-                .map(|(_, step)| Value::Object(step.clone()))
-                .collect()
+            self.steps.values().cloned().map(Value::Object).collect()
         };
 
-        let tool_calls = extract_tool_calls(&steps);
+        let tool_calls = extract_tool_calls(&mut steps);
         for call in &tool_calls {
             out.push(Ok(StepEvent::ToolCall(call.clone())));
         }
@@ -1424,15 +1399,15 @@ impl GeminiStreamState {
             out.push(Ok(StepEvent::Citation(citation.clone())));
         }
 
-        let usage = extract_usage(final_payload);
-        let (finish_reason, raw_finish_reason) = extract_finish_reason(final_payload, !tool_calls.is_empty());
+        let usage = extract_usage(interaction);
+        let (finish_reason, raw_finish_reason) = extract_finish_reason(interaction, !tool_calls.is_empty());
         let text = if self.text.is_empty() {
             extract_text(&steps)
         } else {
             std::mem::take(&mut self.text)
         };
         let reasoning = extract_reasoning(&steps);
-        let response_id = final_payload.get("id").and_then(Value::as_str).map(str::to_owned);
+        let response_id = interaction.get("id").and_then(Value::as_str).map(str::to_owned);
         let continuation_token = if self.stored { response_id.clone() } else { None };
         let replay_blocks = extract_replay_blocks(&steps);
 
@@ -1443,6 +1418,7 @@ impl GeminiStreamState {
             finish_reason,
             raw_finish_reason,
             usage,
+            raw_usage: interaction["usage"].clone(),
             provider: self.provider.clone(),
             model: self.model.clone(),
             response_id,
@@ -1475,7 +1451,7 @@ fn append_step_text(
     }
 }
 
-fn validate_response(provider: &str, payload: &Value) -> Result<()> {
+fn validate_response(provider: &str, api_key: Option<&str>, payload: &Value) -> Result<()> {
     if let Some(err) = payload.get("error") {
         let code = err.get("code").and_then(Value::as_str).unwrap_or("unknown");
         let message = err
@@ -1485,7 +1461,7 @@ fn validate_response(provider: &str, payload: &Value) -> Result<()> {
         return Err(Error::from(ProviderError::new(
             provider,
             None,
-            format!("Gemini Error: [{code}] {message}"),
+            redact_api_key(&format!("Gemini Error: [{code}] {message}"), api_key),
             false,
         )));
     }
@@ -1505,7 +1481,7 @@ fn validate_response(provider: &str, payload: &Value) -> Result<()> {
         return Err(Error::from(ProviderError::new(
             provider,
             None,
-            format!("Gemini Error: [{code}] {message}"),
+            redact_api_key(&format!("Gemini Error: [{code}] {message}"), api_key),
             false,
         )));
     }
@@ -1514,7 +1490,7 @@ fn validate_response(provider: &str, payload: &Value) -> Result<()> {
 }
 
 fn parse_response(provider: &str, fallback_model: &str, payload: &Value, stored: bool) -> StepResponse {
-    let steps = payload
+    let mut steps = payload
         .get("steps")
         .and_then(Value::as_array)
         .cloned()
@@ -1522,7 +1498,7 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value, stored:
 
     let text = extract_text(&steps);
     let reasoning = extract_reasoning(&steps);
-    let tool_calls = extract_tool_calls(&steps);
+    let tool_calls = extract_tool_calls(&mut steps);
     let citations = extract_citations(&steps);
     let usage = extract_usage(payload);
     let (finish_reason, raw_finish_reason) = extract_finish_reason(payload, !tool_calls.is_empty());
@@ -1537,6 +1513,7 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value, stored:
         finish_reason,
         raw_finish_reason,
         usage,
+        raw_usage: payload["usage"].clone(),
         provider: provider.to_owned(),
         model: payload
             .get("model")
@@ -1586,16 +1563,19 @@ fn step_text_blocks(step: &Value) -> String {
     out
 }
 
-fn extract_tool_calls(steps: &[Value]) -> Vec<ToolCall> {
+fn extract_tool_calls(steps: &mut [Value]) -> Vec<ToolCall> {
     steps
-        .iter()
+        .iter_mut()
         .filter(|step| step.get("type").and_then(Value::as_str) == Some("function_call"))
         .map(|step| {
-            let id = step
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| ulid::Ulid::generate().to_string().to_ascii_lowercase());
+            let id = match step["id"].as_str() {
+                Some(id) if !id.is_empty() => id.to_owned(),
+                _ => {
+                    let id = ulid::Ulid::generate().to_string().to_ascii_lowercase();
+                    step["id"] = json!(id);
+                    id
+                }
+            };
             let name = step.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
             let arguments = decode_arguments(step.get("arguments"));
             ToolCall {
@@ -1612,7 +1592,7 @@ fn decode_arguments(raw: Option<&Value>) -> Value {
     match raw {
         Some(Value::Object(map)) => Value::Object(map.clone()),
         Some(Value::String(text)) if !text.trim().is_empty() => {
-            serde_json::from_str(text).unwrap_or_else(|_| json!({}))
+            serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.clone()))
         }
         _ => json!({}),
     }
@@ -1628,7 +1608,13 @@ fn extract_replay_blocks(steps: &[Value]) -> Vec<ReplayBlock> {
             )
         })
         .cloned()
-        .map(ReplayBlock::new)
+        .map(|mut step| {
+            // Gemini's API defines a call's arguments as an object, so unparsed ones can't be replayed...
+            if step.get("arguments").is_some_and(Value::is_string) {
+                step["arguments"] = json!({});
+            }
+            ReplayBlock::new(step)
+        })
         .collect()
 }
 
@@ -1682,15 +1668,13 @@ fn extract_usage(payload: &Value) -> Usage {
 
 fn extract_finish_reason(payload: &Value, has_tool_calls: bool) -> (FinishReason, Option<String>) {
     let status = payload.get("status").and_then(Value::as_str).map(str::to_owned);
-    if has_tool_calls {
-        return (FinishReason::ToolCalls, status);
-    }
-    if was_blocked(payload.get("errors").and_then(Value::as_array)) {
+    if !has_tool_calls && was_blocked(payload.get("errors").and_then(Value::as_array)) {
         return (FinishReason::ContentFilter, status);
     }
     let reason = match status.as_deref() {
-        Some("completed") => FinishReason::Stop,
         Some("incomplete") => FinishReason::Length,
+        _ if has_tool_calls => FinishReason::ToolCalls,
+        Some("completed") => FinishReason::Stop,
         Some("requires_action") => FinishReason::ToolCalls,
         _ => FinishReason::Unknown,
     };
@@ -1739,25 +1723,7 @@ fn encode_input(provider: &str, messages: &[Message]) -> Vec<Value> {
                             content.push(json!({ "type": "text", "text": text }));
                         }
                         ContentPart::Attachment(attachment) => {
-                            let block_type = attachment_block_type(&attachment.media_type);
-                            let block = match &attachment.source {
-                                AttachmentSource::Base64 { data } => json!({
-                                    "type": block_type,
-                                    "mime_type": attachment.media_type,
-                                    "data": data,
-                                }),
-                                AttachmentSource::Url { url } => json!({
-                                    "type": block_type,
-                                    "mime_type": attachment.media_type,
-                                    "uri": url,
-                                }),
-                                AttachmentSource::Path { .. }
-                                | AttachmentSource::Storage { .. }
-                                | AttachmentSource::Upload { .. } => {
-                                    unreachable!("attachments are resolved before provider dispatch")
-                                }
-                            };
-                            content.push(block);
+                            content.push(encode_attachment_block(attachment));
                         }
                         _ => {}
                     }
@@ -1772,8 +1738,15 @@ fn encode_input(provider: &str, messages: &[Message]) -> Vec<Value> {
             Role::Assistant => {
                 if !message.replay_blocks.is_empty() && message.replay_provider.as_deref().is_none_or(|p| p == provider)
                 {
+                    let mut calls = message.tool_calls();
                     for replay in &message.replay_blocks {
-                        input.push(replay.data.clone());
+                        let mut block = replay.data.clone();
+                        if block["type"] == "function_call"
+                            && let Some(call) = calls.next()
+                        {
+                            encode_tool_call(&mut block, call);
+                        }
+                        input.push(block);
                     }
                     continue;
                 }
@@ -1786,12 +1759,9 @@ fn encode_input(provider: &str, messages: &[Message]) -> Vec<Value> {
                     }));
                 }
                 for call in message.tool_calls() {
-                    input.push(json!({
-                        "type": "function_call",
-                        "id": call.result_id.as_deref().unwrap_or(&call.id),
-                        "name": call.name,
-                        "arguments": if call.arguments.is_object() { call.arguments.clone() } else { json!({}) },
-                    }));
+                    let mut block = json!({ "type": "function_call" });
+                    encode_tool_call(&mut block, call);
+                    input.push(block);
                 }
             }
             Role::Tool => {
@@ -1802,6 +1772,35 @@ fn encode_input(provider: &str, messages: &[Message]) -> Vec<Value> {
     input
 }
 
+fn encode_tool_call(block: &mut Value, call: &ToolCall) {
+    block["id"] = json!(call.result_id.as_deref().unwrap_or(&call.id));
+    block["name"] = json!(call.name);
+    block["arguments"] = if call.arguments.is_object() {
+        call.arguments.clone()
+    } else {
+        json!({})
+    };
+}
+
+fn encode_attachment_block(attachment: &Attachment) -> Value {
+    let block_type = attachment_block_type(&attachment.media_type);
+    match &attachment.source {
+        AttachmentSource::Base64 { data } => json!({
+            "type": block_type,
+            "mime_type": attachment.media_type,
+            "data": data,
+        }),
+        AttachmentSource::Url { url } => json!({
+            "type": block_type,
+            "mime_type": attachment.media_type,
+            "uri": url,
+        }),
+        AttachmentSource::Path { .. } | AttachmentSource::Storage { .. } | AttachmentSource::Upload { .. } => {
+            unreachable!("attachments are resolved before provider dispatch")
+        }
+    }
+}
+
 fn encode_tool_results(message: &Message) -> Vec<Value> {
     let mut out = Vec::new();
     for result in message.tool_results_iter() {
@@ -1809,10 +1808,32 @@ fn encode_tool_results(message: &Message) -> Vec<Value> {
             "type": "function_result",
             "name": result.name,
             "call_id": result.result_id.as_deref().unwrap_or(&result.id),
-            "result": [{ "type": "text", "text": result.output.as_text() }],
+            "result": encode_tool_output(&result.output),
         }));
     }
     out
+}
+
+fn encode_tool_output(output: &ToolOutput) -> Vec<Value> {
+    if !output.has_attachments() {
+        return vec![json!({ "type": "text", "text": output.as_text() })];
+    }
+    let ToolOutput::Content(parts) = output else {
+        unreachable!("only ToolOutput::Content has attachments");
+    };
+    let mut blocks = Vec::new();
+    for part in parts {
+        match part {
+            ContentPart::Text { text } if !text.is_empty() => {
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
+            ContentPart::Attachment(attachment) => {
+                blocks.push(encode_attachment_block(attachment));
+            }
+            _ => {}
+        }
+    }
+    blocks
 }
 
 fn attachment_block_type(media_type: &str) -> &'static str {
@@ -1824,7 +1845,7 @@ fn attachment_block_type(media_type: &str) -> &'static str {
     }
 }
 
-fn encode_tools(tools: &[ToolDefinition]) -> Vec<Value> {
+fn encode_tools(tools: &[ToolDefinition]) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for tool in tools {
         match tool {
@@ -1848,7 +1869,16 @@ fn encode_tools(tools: &[ToolDefinition]) -> Vec<Value> {
                 out.push(Value::Object(def));
             }
             ToolDefinition::Provider(provider_tool) => match provider_tool {
-                ProviderTool::WebSearch { .. } => out.push(json!({ "type": "google_search" })),
+                ProviderTool::WebSearch {
+                    allowed_domains,
+                    blocked_domains,
+                    ..
+                } => {
+                    if !allowed_domains.is_empty() || !blocked_domains.is_empty() {
+                        return Err(Error::msg("Gemini doesn't support domain filters for web search"));
+                    }
+                    out.push(json!({ "type": "google_search" }));
+                }
                 ProviderTool::WebFetch { .. } => out.push(json!({ "type": "url_context" })),
                 ProviderTool::CodeExecution => out.push(json!({ "type": "code_execution" })),
                 ProviderTool::FileSearch { store_ids } => out.push(json!({
@@ -1858,7 +1888,7 @@ fn encode_tools(tools: &[ToolDefinition]) -> Vec<Value> {
             },
         }
     }
-    out
+    Ok(out)
 }
 
 fn convert_gemini_schema(schema: &Value) -> Value {

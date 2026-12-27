@@ -105,6 +105,13 @@ impl ToolOutput {
                 .join("\n"),
         }
     }
+
+    pub(crate) fn has_attachments(&self) -> bool {
+        matches!(
+            self,
+            Self::Content(parts) if parts.iter().any(|part| matches!(part, ContentPart::Attachment(_)))
+        )
+    }
 }
 
 impl From<String> for ToolOutput {
@@ -560,6 +567,7 @@ pub enum FailedToolCallKind {
 }
 
 type ToolHandler<A> = Arc<dyn for<'a> Fn(&'a A, ToolContext, Value) -> BoxFuture<'a, Result<ToolOutput>> + Send + Sync>;
+type InputValidator = Arc<dyn Fn(&Value) -> Result<()> + Send + Sync>;
 type ApprovalChecker<A> = Arc<dyn Fn(&A, &Value) -> Option<Approval> + Send + Sync>;
 
 /// One tool usable by an agent `A`: a `#[tool]` function, a dynamic runtime tool, a client-only
@@ -576,6 +584,7 @@ pub(crate) enum ToolKind<A: ?Sized> {
         strict: bool,
         sequential: bool,
         handler: Option<ToolHandler<A>>,
+        input_validator: Option<InputValidator>,
         approval: Option<ApprovalChecker<A>>,
     },
     Provider(ProviderTool),
@@ -591,6 +600,7 @@ impl<A: ?Sized> Clone for Tool<A> {
                 strict,
                 sequential,
                 handler,
+                input_validator,
                 approval,
             } => Self {
                 kind: ToolKind::Function {
@@ -600,6 +610,7 @@ impl<A: ?Sized> Clone for Tool<A> {
                     strict: *strict,
                     sequential: *sequential,
                     handler: handler.clone(),
+                    input_validator: input_validator.clone(),
                     approval: approval.clone(),
                 },
             },
@@ -646,9 +657,23 @@ impl<A: ?Sized> Tool<A> {
                 strict: false,
                 sequential: false,
                 handler: Some(Arc::new(handler)),
+                input_validator: None,
                 approval: None,
             },
         }
+    }
+
+    /// Check a call's input before it is approved or executed (used by `#[tool]`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __validate_input_with<F>(mut self, validator: F) -> Self
+    where
+        F: Fn(&Value) -> Result<()> + Send + Sync + 'static,
+    {
+        if let ToolKind::Function { input_validator, .. } = &mut self.kind {
+            *input_validator = Some(Arc::new(validator));
+        }
+        self
     }
 
     /// Create a dynamic tool defined at runtime (such as an MCP tool or user-configured webhook).
@@ -681,6 +706,7 @@ impl<A: ?Sized> Tool<A> {
                 strict: false,
                 sequential: false,
                 handler: None,
+                input_validator: None,
                 approval: None,
             },
         }
@@ -780,6 +806,21 @@ impl<A: ?Sized> Tool<A> {
         matches!(self.kind, ToolKind::Function { handler: Some(_), .. })
     }
 
+    pub(crate) fn validate_input(&self, input: &Value) -> Result<()> {
+        match &self.kind {
+            ToolKind::Function {
+                name,
+                handler: Some(_),
+                input_validator,
+                ..
+            } => {
+                reject_unparsed_input(name, input)?;
+                input_validator.as_ref().map_or(Ok(()), |validate| validate(input))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn check_approval(&self, agent: &A, arguments: &Value) -> Option<Approval> {
         match &self.kind {
             ToolKind::Function {
@@ -792,8 +833,13 @@ impl<A: ?Sized> Tool<A> {
     pub(crate) async fn execute(&self, agent: &A, ctx: ToolContext, input: Value) -> Result<ToolOutput> {
         match &self.kind {
             ToolKind::Function {
-                handler: Some(handler), ..
-            } => handler(agent, ctx, input).await,
+                name,
+                handler: Some(handler),
+                ..
+            } => {
+                reject_unparsed_input(name, &input)?;
+                handler(agent, ctx, input).await
+            }
             ToolKind::Function {
                 name, handler: None, ..
             } => Err(Error::msg(format!("tool `{name}` has no server execute handler"))),
@@ -803,6 +849,67 @@ impl<A: ?Sized> Tool<A> {
             ))),
         }
     }
+}
+
+impl<A: Send + Sync + 'static> Tool<A> {
+    pub(crate) fn map_agent<B: ?Sized + 'static>(self, convert: impl Fn(&B) -> A + Send + Sync + 'static) -> Tool<B> {
+        let convert = Arc::new(convert);
+        match self.kind {
+            ToolKind::Function {
+                name,
+                description,
+                parameters,
+                strict,
+                sequential,
+                handler,
+                input_validator,
+                approval,
+            } => {
+                let handler = handler.map(|handler| -> ToolHandler<B> {
+                    let convert = Arc::clone(&convert);
+                    Arc::new(move |agent: &B, ctx, input| {
+                        let mapped = convert(agent);
+                        let handler = Arc::clone(&handler);
+                        Box::pin(async move { handler(&mapped, ctx, input).await })
+                    })
+                });
+                let approval = approval.map(|check| -> ApprovalChecker<B> {
+                    let convert = Arc::clone(&convert);
+                    Arc::new(move |agent: &B, args| {
+                        let mapped = convert(agent);
+                        check(&mapped, args)
+                    })
+                });
+                Tool {
+                    kind: ToolKind::Function {
+                        name,
+                        description,
+                        parameters,
+                        strict,
+                        sequential,
+                        handler,
+                        input_validator,
+                        approval,
+                    },
+                }
+            }
+            ToolKind::Provider(provider) => Tool {
+                kind: ToolKind::Provider(provider),
+            },
+        }
+    }
+}
+
+/// Reject arguments that aren't valid JSON, which providers pass through as the raw string.
+fn reject_unparsed_input(tool: &str, input: &Value) -> Result<()> {
+    if input.as_str().is_some_and(|raw| !raw.trim().is_empty()) {
+        return Err(__invalid_tool_validation(
+            tool,
+            &["the arguments must be a JSON object".to_owned()],
+        ));
+    }
+
+    Ok(())
 }
 
 /// An ordered set of [`Tool<A>`] bound to agent `A`.
@@ -885,6 +992,21 @@ impl<A: ?Sized> Tools<A> {
     #[must_use]
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.items.iter().map(Tool::definition).collect()
+    }
+}
+
+impl<A: Send + Sync + 'static> Tools<A> {
+    pub(crate) fn map_agent<B: ?Sized + 'static>(
+        self,
+        convert: impl Fn(&B) -> A + Clone + Send + Sync + 'static,
+    ) -> Tools<B> {
+        Tools {
+            items: self
+                .items
+                .into_iter()
+                .map(|tool| tool.map_agent(convert.clone()))
+                .collect(),
+        }
     }
 }
 

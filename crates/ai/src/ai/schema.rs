@@ -160,6 +160,58 @@ impl<T: Schema> Schema for BTreeMap<String, T> {
     }
 }
 
+#[doc(hidden)]
+pub fn __from_value<T: Schema + serde::de::DeserializeOwned>(value: &Value) -> serde_json::Result<T> {
+    T::deserialize(value).or_else(|error| with_defaults(value.clone(), error))
+}
+
+// Strict schemas use null for omitted fields, but Serde applies defaults only to missing keys...
+pub(crate) fn with_defaults<T: Schema + serde::de::DeserializeOwned>(
+    mut value: Value,
+    error: serde_json::Error,
+) -> serde_json::Result<T> {
+    if omit_optional_nulls(&mut value, &T::schema()) {
+        serde_json::from_value(value)
+    } else {
+        Err(error)
+    }
+}
+
+fn omit_optional_nulls(value: &mut Value, schema: &Value) -> bool {
+    let mut changed = false;
+    if let Some(variants) = schema["anyOf"].as_array() {
+        for variant in variants {
+            changed |= omit_optional_nulls(value, variant);
+        }
+    }
+
+    match value {
+        Value::Object(fields) => {
+            let required = schema["required"].as_array();
+            fields.retain(|key, field| {
+                if let Some(property) = schema["properties"].get(key) {
+                    if field.is_null() && !required.is_some_and(|keys| keys.iter().any(|name| name == key)) {
+                        changed = true;
+                        return false;
+                    }
+                    changed |= omit_optional_nulls(field, property);
+                } else if schema["additionalProperties"].is_object() {
+                    changed |= omit_optional_nulls(field, &schema["additionalProperties"]);
+                }
+                true
+            });
+        }
+        Value::Array(items) if schema["items"].is_object() => {
+            for item in items {
+                changed |= omit_optional_nulls(item, &schema["items"]);
+            }
+        }
+        _ => {}
+    }
+
+    changed
+}
+
 /// Validate `#[validate(..)]` constraints emitted by `#[derive(Schema)]` and `#[tool]`.
 #[doc(hidden)]
 #[expect(

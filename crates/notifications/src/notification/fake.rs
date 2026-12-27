@@ -2,7 +2,7 @@ use std::any::{Any, type_name};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::sealed::{Delivery, Prepared, Route};
+use super::sealed::{ChannelMessage, Delivery, Prepared, Route};
 use super::{Channel, NotifiedBy};
 use crate::context::{Context, Internals};
 use crate::mail::{Built, Email, Mailable};
@@ -287,20 +287,6 @@ struct Messages {
     routes: Vec<Route>,
 }
 
-/// A package channel's message, kept for [`SentNotification::message`].
-#[derive(Clone)]
-struct ChannelMessage {
-    channel: &'static str,
-    message: Arc<dyn Any + Send + Sync>,
-    summary: String,
-}
-
-impl fmt::Debug for ChannelMessage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.summary)
-    }
-}
-
 impl<T> SentNotification<T> {
     /// The notification, as it was when sent.
     #[must_use]
@@ -391,15 +377,7 @@ impl Recording {
                     match message {
                         Prepared::Mail(rendered) => messages.mail = Some((rendered.email, rendered.mailable)),
                         Prepared::Sms(sms) => messages.sms = Some(sms.sms),
-                        Prepared::Channel(outgoing) => {
-                            let channel = outgoing.channel();
-                            let (message, summary) = outgoing.into_recorded();
-                            messages.channels.push(ChannelMessage {
-                                channel,
-                                message,
-                                summary,
-                            });
-                        }
+                        Prepared::Channel(outgoing) => messages.channels.push(outgoing.into_recorded()),
                     }
                 }
                 Record {

@@ -3,8 +3,12 @@
 use jiff::Timestamp;
 
 /// `value` truncated to `precision`, as a bind of it on a connection with that precision stores it.
-/// A model sets the timestamps it writes to this, so it holds what the database stores.
-pub(crate) fn truncate_timestamp(value: Timestamp, precision: u8) -> Timestamp {
+/// Models and personal access tokens use this to report the timestamps the database stores.
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "Timestamp::MIN is a whole second, so dropping fractional digits stays in range"
+)]
+pub fn truncate_timestamp(value: Timestamp, precision: u8) -> Timestamp {
     let step = i128::from(step(precision));
     let nanos = value.as_nanosecond();
 

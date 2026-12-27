@@ -943,44 +943,37 @@ async fn json_key_budget_scales_with_limit_body() {
         .await
         .assert_ok();
 
-    // Payloads packed with tiny non-empty objects or arrays also count against the budget so they
-    // cannot explode into hundreds of megabytes of container allocations under `LimitBody`.
-    let tiny_objects = format!("{{\"d\":[{}]}}", vec![r#"{"":0}"#; 45_000].join(","));
-    app.post("/api/default")
-        .header("content-type", "application/json")
-        .body(tiny_objects)
-        .await
-        .assert_status(413)
-        .assert_json(json!({ "message": "The POST data is too large." }));
+    // These bodies fit under `LimitBody`, but their non-empty containers exceed the key budget...
+    for (item, count) in [(r#"{"":0}"#, 45_000), ("[0]", 170_000)] {
+        let body = format!(r#"{{"d":[{}]}}"#, vec![item; count].join(","));
+        app.post("/api/default")
+            .header("content-type", "application/json")
+            .body(body)
+            .await
+            .assert_status(413)
+            .assert_json(json!({ "message": "The POST data is too large." }));
+    }
+}
 
-    let tiny_arrays = format!("{{\"d\":[{}]}}", vec!["[0]"; 170_000].join(","));
-    app.post("/api/default")
-        .header("content-type", "application/json")
-        .body(tiny_arrays)
-        .await
-        .assert_status(413)
-        .assert_json(json!({ "message": "The POST data is too large." }));
+struct InjectTitle;
+
+impl Middleware for InjectTitle {
+    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+        request.transform_input(|map| {
+            map.insert("title".into(), json!("injected"));
+        });
+
+        Ok(next.run(request).await)
+    }
 }
 
 #[tokio::test]
 async fn lazy_json_input_validates_syntax_respects_object_transforms_and_tiny_limits() {
     use laravel::http::middleware::LimitBody;
-    use laravel::http::{Middleware, Next, Request, Response};
 
     #[derive(serde::Deserialize, laravel::validation::Validate)]
     struct Payload {
         title: String,
-    }
-
-    struct InjectTitle;
-
-    impl Middleware for InjectTitle {
-        async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
-            request.transform_input(|map| {
-                map.insert("title".into(), json!("injected"));
-            });
-            Ok(next.run(request).await)
-        }
     }
 
     let app = Application::configure()
@@ -1020,7 +1013,7 @@ async fn lazy_json_input_validates_syntax_respects_object_transforms_and_tiny_li
 
     app.post("/api/transformed")
         .header("content-type", "application/json")
-        .body("{}")
+        .body(" \n\t{}")
         .await
         .assert_ok()
         .assert_see("injected");
@@ -1028,23 +1021,10 @@ async fn lazy_json_input_validates_syntax_respects_object_transforms_and_tiny_li
 
 #[tokio::test]
 async fn lazy_form_input_spoofs_by_the_last_method_field_and_respects_object_transforms() {
-    use laravel::http::{Middleware, Next, Request, Response};
-
     #[derive(serde::Deserialize, laravel::validation::Validate)]
     struct Payload {
         title: String,
         tags: Vec<String>,
-    }
-
-    struct InjectTitle;
-
-    impl Middleware for InjectTitle {
-        async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
-            request.transform_input(|map| {
-                map.insert("title".into(), json!("injected"));
-            });
-            Ok(next.run(request).await)
-        }
     }
 
     static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1095,14 +1075,12 @@ async fn lazy_form_input_spoofs_by_the_last_method_field_and_respects_object_tra
             .assert_see(expected);
     }
 
-    // ...and the input is parsed when the route reads it, with every transform applied.
     app.post("/api/transformed")
         .form([("title", "sent"), ("tags[]", "a"), ("tags[]", "b")])
         .await
         .assert_ok()
         .assert_see("injected a,b");
 
-    // A route that never reads the form never builds its input.
     app.post("/api/unread")
         .form([("title", "sent"), ("tags[]", "a")])
         .await

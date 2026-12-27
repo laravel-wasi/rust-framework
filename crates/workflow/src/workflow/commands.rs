@@ -10,6 +10,7 @@ use crate::Result;
 use crate::console::theme::{Tone, elapsed, type_label};
 use crate::console::{Commands, Console, ConsoleInternals as _, clap};
 use crate::context::{Context, Internals};
+use crate::queue::{QueueManager, QueueManagerInternals as _};
 
 pub fn register(commands: &mut Commands) {
     commands
@@ -384,6 +385,25 @@ async fn select_unfinished(store: &dyn super::ErasedStore, filter: Filter) -> Re
     Ok(runs.into_iter().take(filter.limit).map(|run| run.id).collect())
 }
 
+/// How long a due wake-up may wait in the queue before `workflow:recover` counts it as lost.
+const RECOVERY_WAIT: SignedDuration = SignedDuration::from_mins(15);
+
+/// Whether the run became due so recently that its wake-up may still be in the queue.
+///
+/// The `sync` connection never queues a later wake-up, so its runs don't wait.
+fn may_be_queued(run: &RunRecord, now: Timestamp) -> Result<bool> {
+    let waiting = matches!(run.status, Status::Pending | Status::Waiting);
+    let recent = run
+        .wake_at
+        .is_some_and(|wake_at| wake_at <= now && now.duration_since(wake_at) < RECOVERY_WAIT);
+    if !waiting || !recent {
+        return Ok(false);
+    }
+
+    let context = Context::expect("a workflow command");
+    Ok(!QueueManager::of(context.services()).runs_inline(&run.connection)?)
+}
+
 /// Wake overdue workflow runs.
 #[derive(clap::Parser)]
 #[command(name = "workflow:recover")]
@@ -392,12 +412,17 @@ struct Recover;
 #[crate::console::command]
 impl Recover {
     async fn handle(self, console: &mut Console) -> Result<()> {
-        let runs = store()?.overdue(now()).await?;
-        for run in &runs {
+        let now = now();
+        let mut woken = 0;
+        for run in store()?.overdue(now).await? {
+            if may_be_queued(&run, now)? {
+                continue;
+            }
             advance::schedule(run.id, &run.workflow, &run.connection, &run.queue, None).await?;
+            woken += 1;
         }
 
-        match runs.len() {
+        match woken {
             0 => console.info("No overdue workflow runs found."),
             1 => console.success("1 workflow run woken."),
             woken => console.success(format!("{woken} workflow runs woken.")),

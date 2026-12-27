@@ -9,6 +9,7 @@ use futures_util::future::BoxFuture;
 
 use super::chain::{EncodedJob, IntoJobs, Link};
 use super::debounce;
+use super::delivery::Retries;
 use super::fake::RecordOutcome;
 use super::job::__Registration;
 use super::payload::Payload;
@@ -61,6 +62,7 @@ pub struct PendingDispatch<J> {
     group: Option<String>,
     deduplication_id: Option<String>,
     display_name: Option<String>,
+    retries: Option<Retries>,
     caller: &'static Location<'static>,
 }
 
@@ -75,6 +77,7 @@ impl<J: Job> PendingDispatch<J> {
             group: None,
             deduplication_id: None,
             display_name: None,
+            retries: None,
             caller: Location::caller(),
         }
     }
@@ -130,6 +133,12 @@ impl<J: Job> PendingDispatch<J> {
         self
     }
 
+    /// Follow these retries, or else the job's options.
+    pub(super) fn retries(mut self, retries: Option<Retries>) -> Self {
+        self.retries = retries;
+        self
+    }
+
     async fn send(self) -> Result<Option<JobId>> {
         let context = Context::expect_for("laravel::queue::dispatch()", self.caller);
         let manager = QueueManager::of(context.services());
@@ -140,6 +149,7 @@ impl<J: Job> PendingDispatch<J> {
         payload.group = self.group;
         payload.deduplication_id = self.deduplication_id;
         payload.display_name = self.display_name;
+        payload.retries = self.retries;
         let id = payload.id;
 
         let pushed = send(manager, payload, connection, queue, delay).await?;

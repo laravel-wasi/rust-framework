@@ -257,7 +257,7 @@ impl Rendered {
             sender: self.sender,
             sms: self.sms.encrypt()?,
         };
-        delivery::dispatch(job, display_name, connection, queue, placement.delay).await
+        delivery::dispatch(job, display_name, connection, queue, placement.delay, None).await
     }
 }
 

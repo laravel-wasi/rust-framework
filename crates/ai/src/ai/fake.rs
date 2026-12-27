@@ -1,6 +1,6 @@
 //! Scoped AI test fake: typed agent replies, scripted multi-step tool runs, and prompt assertions.
 
-use std::any::{Any, TypeId, type_name};
+use std::any::{TypeId, type_name};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -130,6 +130,7 @@ impl Reply {
             finish_reason,
             raw_finish_reason: None,
             usage: self.usage,
+            raw_usage: Value::Null,
             provider: provider.to_owned(),
             model: model.to_owned(),
             response_id: Some(format!(
@@ -216,21 +217,21 @@ impl Recording {
         }
     }
 
-    pub(crate) fn take_script_for<A: Agent>(&self, prompt: &RecordedPrompt) -> Result<Option<VecDeque<Reply>>> {
+    pub(crate) fn take_script_for<A: Agent>(&self, prompt: &RecordedPrompt) -> Result<VecDeque<Reply>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let type_id = TypeId::of::<A>();
         if let Some(queue) = state.scripts.get_mut(&type_id)
             && let Some(entry) = queue.pop_front()
         {
             return match entry {
-                ScriptEntry::Static(replies) => Ok(Some(replies)),
+                ScriptEntry::Static(replies) => Ok(replies),
                 ScriptEntry::Dynamic(f) => {
                     let reply = f(prompt);
                     // Keep dynamic handler active for subsequent prompts unless another entry follows...
                     if queue.is_empty() {
                         queue.push_back(ScriptEntry::Dynamic(f));
                     }
-                    Ok(Some(VecDeque::from([reply])))
+                    Ok(VecDeque::from([reply]))
                 }
             };
         }
@@ -242,14 +243,13 @@ impl Recording {
             )));
         }
 
-        // Generate synthetic output matching the agent's output type...
         let reply = if TypeId::of::<A::Output>() == TypeId::of::<String>() {
             Reply::text("Fake response.")
         } else {
             let generated = example_from_schema(&A::Output::schema());
             Reply::text(serde_json::to_string(&generated).unwrap_or_else(|_| "{}".to_owned()))
         };
-        Ok(Some(VecDeque::from([reply])))
+        Ok(VecDeque::from([reply]))
     }
 }
 
@@ -295,15 +295,7 @@ impl AiFake {
     ///
     /// Panics if serializing a structured output to JSON fails.
     pub fn reply<A: Agent>(self, output: impl Into<A::Output>) -> Self {
-        let output: A::Output = output.into();
-        let reply = if TypeId::of::<A::Output>() == TypeId::of::<String>() {
-            let boxed: Box<dyn Any> = Box::new(output);
-            let text = *boxed.downcast::<String>().expect("checked String");
-            Reply::text(text)
-        } else {
-            Reply::output(output)
-        };
-        self.script::<A>([reply])
+        self.script::<A>([Reply::output(output.into())])
     }
 
     /// Compute a typed reply dynamically from the recorded prompt for agent `A`.
@@ -316,16 +308,7 @@ impl AiFake {
         A: Agent,
         F: Fn(&RecordedPrompt) -> A::Output + Send + Sync + 'static,
     {
-        let wrapped: DynamicReplyFn = Arc::new(move |prompt| {
-            let output = f(prompt);
-            if TypeId::of::<A::Output>() == TypeId::of::<String>() {
-                let boxed: Box<dyn Any> = Box::new(output);
-                let text = *boxed.downcast::<String>().expect("checked String");
-                Reply::text(text)
-            } else {
-                Reply::output(output)
-            }
-        });
+        let wrapped: DynamicReplyFn = Arc::new(move |prompt| Reply::output(f(prompt)));
         self.recording
             .state
             .lock()

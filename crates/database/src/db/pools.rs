@@ -17,6 +17,7 @@ use crate::{Error, Result};
 
 use super::Entry;
 use super::driver::{DatabaseError, DriverConn, DriverOptions};
+use super::migrations::refresh::Slot;
 use super::routing::RoutingState;
 
 /// How long a pooled connection may sit idle before it's pinged on checkout.
@@ -83,18 +84,13 @@ pub(crate) struct Pool {
     ping_idle_after: Duration,
     ping_timeout: Duration,
     test_pinned: bool,
-    test_begin_immediate: bool,
     pg_checkout_savepoint: bool,
     sqlite_in_memory: bool,
     permits: Arc<Semaphore>,
     state: Mutex<PoolState>,
     drained: Notify,
-}
-
-#[derive(Clone, Copy)]
-enum TestMode {
-    Off,
-    Pinned { slot: bool },
+    /// The test database the pool connects to, which no other test can take until the pool drops.
+    slot: Option<Arc<Slot>>,
 }
 
 impl Pool {
@@ -107,16 +103,10 @@ impl Pool {
         acquire_timeout: Duration,
         idle_timeout: Option<Duration>,
         max_lifetime: Option<Duration>,
-        test_mode: TestMode,
+        test_pinned: bool,
+        slot: Option<Arc<Slot>>,
     ) -> Arc<Self> {
-        let (test_pinned, test_slot) = match test_mode {
-            TestMode::Off => (false, false),
-            TestMode::Pinned { slot } => (true, slot),
-        };
         let pg_checkout_savepoint = test_pinned && options.driver() == Driver::Postgres;
-        // A slot's previous SQLite connection can still be closing. Wait for the writer at BEGIN:
-        // SQLite can't wait when the claim upgrades a read transaction to a write transaction.
-        let test_begin_immediate = test_pinned && test_slot && options.driver() == Driver::Sqlite;
         let sqlite_in_memory = match &options {
             #[cfg(feature = "database-sqlite")]
             DriverOptions::Sqlite(sqlite) => sqlite.in_memory && !sqlite.shared_cache,
@@ -135,7 +125,6 @@ impl Pool {
             ping_idle_after: PING_IDLE_AFTER,
             ping_timeout: PING_TIMEOUT,
             test_pinned,
-            test_begin_immediate,
             pg_checkout_savepoint,
             sqlite_in_memory,
             permits: Arc::new(Semaphore::new(max_connections as usize)),
@@ -146,6 +135,7 @@ impl Pool {
                 closed: false,
             }),
             drained: Notify::new(),
+            slot,
         });
 
         if !test_pinned
@@ -198,6 +188,13 @@ impl Pool {
     }
 
     fn spawn_close(self: &Arc<Self>, conns: Vec<DriverConn>) {
+        // The test's runtime may end before a spawned close runs, and SQLite refuses the next test's
+        // writes until this test's connection closes...
+        let conns = if self.test_pinned || self.slot.is_some() {
+            self.close_blocking(conns)
+        } else {
+            conns
+        };
         if conns.is_empty() {
             return;
         }
@@ -212,6 +209,14 @@ impl Pool {
             drop(conns);
             self.finish_closes(count);
         }
+    }
+
+    /// Close the connections that can close without being awaited, and return the others.
+    fn close_blocking(&self, conns: Vec<DriverConn>) -> Vec<DriverConn> {
+        let count = conns.len();
+        let open: Vec<DriverConn> = conns.into_iter().filter_map(DriverConn::close_blocking).collect();
+        self.finish_closes(count - open.len());
+        open
     }
 
     fn close_in_background(self: &Arc<Self>, conn: DriverConn) {
@@ -368,12 +373,7 @@ impl Pool {
                 conn.execute_simple(statement.as_str()).await?;
             }
             if self.test_pinned {
-                let begin = if self.test_begin_immediate {
-                    "BEGIN IMMEDIATE"
-                } else {
-                    "BEGIN"
-                };
-                conn.execute_simple(begin).await?;
+                conn.execute_simple("BEGIN").await?;
             }
             if self.pg_checkout_savepoint {
                 conn.execute_simple(CHECKOUT_SAVEPOINT).await?;
@@ -654,19 +654,16 @@ pub(super) enum Mode {
     /// As the connection's configuration says.
     Configured,
     /// For a test that refreshes the database: one physical connection per pool, never replaced,
-    /// to `database` instead of the configured one when it's set. When `pinned`, the connection
-    /// begins a transaction as it connects and never commits it.
-    Test {
-        database: Option<Arc<Source>>,
-        pinned: bool,
-    },
+    /// to `slot`'s database instead of the configured one when it's set. When `pinned`, the
+    /// connection begins a transaction as it connects and never commits it.
+    Test { slot: Option<Arc<Slot>>, pinned: bool },
 }
 
 impl Mode {
     /// The database that replaces the connection's configured one.
     pub(super) fn database(&self) -> Option<&Source> {
         match self {
-            Self::Test { database, .. } => database.as_deref(),
+            Self::Test { slot, .. } => slot.as_ref().map(|slot| &slot.source),
             Self::Configured => None,
         }
     }
@@ -895,9 +892,10 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
                     *config.acquire_timeout,
                     config.idle_timeout.map(Duration::from),
                     config.max_lifetime.map(Duration::from),
-                    TestMode::Off,
+                    false,
+                    None,
                 ),
-                Mode::Test { database, pinned } => Pool::new(
+                Mode::Test { slot, pinned } => Pool::new(
                     options,
                     config.password_provider.clone(),
                     Arc::clone(&statements),
@@ -905,13 +903,8 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
                     (*config.acquire_timeout).min(TEST_ACQUIRE_TIMEOUT),
                     None,
                     None,
-                    if *pinned {
-                        TestMode::Pinned {
-                            slot: database.is_some(),
-                        }
-                    } else {
-                        TestMode::Off
-                    },
+                    *pinned,
+                    slot.clone(),
                 ),
             };
             Ok(pool)
@@ -1081,7 +1074,8 @@ mod tests {
                 acquire_timeout,
                 None,
                 None,
-                TestMode::Off,
+                false,
+                None,
             );
             Arc::get_mut(&mut pool).unwrap().ping_idle_after = ping_idle_after;
             Arc::get_mut(&mut pool).unwrap().ping_timeout = ping_timeout;
@@ -1102,7 +1096,8 @@ mod tests {
                 acquire_timeout,
                 None,
                 None,
-                TestMode::Off,
+                false,
+                None,
             )
         }
 

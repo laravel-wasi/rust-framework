@@ -563,7 +563,8 @@ impl Requalify<'_> {
         match &mut source.0 {
             SourceKind::Subquery { query, .. } => self.select(Arc::make_mut(query)),
             SourceKind::Union { queries, .. } => queries.iter_mut().for_each(|query| self.select(Arc::make_mut(query))),
-            SourceKind::Table { .. } | SourceKind::Raw(_) => {}
+            SourceKind::Raw(raw) => self.raw(raw),
+            SourceKind::Table { .. } => {}
         }
     }
 
@@ -595,8 +596,8 @@ impl Requalify<'_> {
             | ExprKind::Null
             | ExprKind::Vector(_)
             | ExprKind::TextVector(_)
-            | ExprKind::Random
-            | ExprKind::Raw(_) => {}
+            | ExprKind::Random => {}
+            ExprKind::Raw(raw) => self.raw(raw),
         }
     }
 
@@ -638,6 +639,10 @@ impl Requalify<'_> {
             ConditionKind::Search(search) => self.search(search),
             ConditionKind::Typed(condition, _) => self.condition(condition),
         }
+    }
+
+    fn raw(&self, raw: &mut Raw) {
+        raw.exprs_mut().for_each(|expr| self.expr(expr));
     }
 
     fn search(&self, search: &mut Search) {
@@ -737,6 +742,8 @@ pub(crate) enum Aggregate {
     Count,
     CountDistinct,
     Sum,
+    /// `coalesce(sum(..), 0)`, which is 0 rather than NULL over no rows.
+    SumOrZero,
     Avg,
     Min,
     Max,
@@ -746,7 +753,7 @@ impl Aggregate {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Count | Self::CountDistinct => "count",
-            Self::Sum => "sum",
+            Self::Sum | Self::SumOrZero => "sum",
             Self::Avg => "avg",
             Self::Min => "min",
             Self::Max => "max",
@@ -803,8 +810,11 @@ impl Expr {
             | ExprKind::Vector(_)
             | ExprKind::TextVector(_)
             | ExprKind::Random
-            | ExprKind::RowNumber(..)
-            | ExprKind::Raw(_) => false,
+            | ExprKind::RowNumber(..) => false,
+            ExprKind::Raw(raw) => raw
+                .parts
+                .iter()
+                .any(|part| matches!(part, RawPart::Expr(expr) if expr.has_subquery())),
         }
     }
 
@@ -1257,6 +1267,11 @@ impl Expr {
         self.aggregate(Aggregate::Sum)
     }
 
+    /// Add up the values of this expression like [`Self::sum`], but as 0 when there are none.
+    pub(crate) fn sum_or_zero(self) -> Self {
+        self.aggregate(Aggregate::SumOrZero)
+    }
+
     /// Average the values of this expression with `avg(...)`.
     #[must_use]
     pub fn avg(self) -> Self {
@@ -1630,7 +1645,7 @@ impl std::ops::Not for Raw {
     }
 }
 
-/// Raw SQL with its bound values, which [`db::raw!`](crate::db::raw) returns.
+/// Raw SQL with the values and expressions it captured, which [`db::raw!`](crate::db::raw) returns.
 #[derive(Clone, Debug)]
 pub struct Raw {
     pub(crate) parts: Vec<RawPart>,
@@ -1641,10 +1656,17 @@ pub struct Raw {
 #[derive(Clone, Debug)]
 pub(crate) enum RawPart {
     Sql(SqlStr),
-    Value(Value<'static>),
+    Expr(Expr),
 }
 
 impl Raw {
+    pub(super) fn exprs_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        self.parts.iter_mut().filter_map(|part| match part {
+            RawPart::Expr(expr) => Some(expr),
+            RawPart::Sql(_) => None,
+        })
+    }
+
     /// Select this SQL under a name.
     pub fn alias(self, alias: impl Into<String>) -> Selection {
         Expr::from(self).alias(alias)
@@ -1691,8 +1713,8 @@ impl Raw {
     }
 
     #[doc(hidden)]
-    pub fn __value<'a>(&mut self, value: impl Into<Value<'a>>) {
-        self.parts.push(RawPart::Value(value.into().into_owned()));
+    pub fn __value(&mut self, value: impl IntoExpr) {
+        self.parts.push(RawPart::Expr(value.into_expr()));
     }
 
     #[doc(hidden)]
@@ -1736,6 +1758,25 @@ impl IntoExpr for Condition {
         Expr(ExprKind::Condition(Box::new(self)))
     }
 }
+
+/// Accept references to these expressions, because `db::raw!` captures by reference.
+macro_rules! borrowed_exprs {
+    ($([$($generic:ident),*] $type:ty),+ $(,)?) => { $(
+        impl<$($generic),*> $crate::db::IntoExpr for &$type {
+            fn into_expr(self) -> $crate::db::Expr {
+                self.clone().into_expr()
+            }
+        }
+        impl<$($generic),*> $crate::db::IntoExpr for &&$type {
+            fn into_expr(self) -> $crate::db::Expr {
+                (*self).into_expr()
+            }
+        }
+    )+ };
+}
+pub(crate) use borrowed_exprs;
+
+borrowed_exprs!([] Expr, [] Raw, [] Condition, [] Option<Expr>, [M] Builder<M>);
 
 /// `None` writes SQL `null`, so an optional expression such as `embedding.map(db::vector)` writes
 /// either the expression or NULL.

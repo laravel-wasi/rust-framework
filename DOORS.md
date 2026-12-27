@@ -8,7 +8,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 
 | | |
 |---|---|
-| Upstream release this branch sits on | `v0.5.0` (`f4b10622`) |
+| Upstream release this branch sits on | `v0.7.0` (`8336a86f`) |
 | Upstream branch | `0.x` |
 
 ## Rules
@@ -25,7 +25,8 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | File | Change |
 |---|---|
 | `Cargo.toml`, `crates/core/Cargo.toml` | `runtime-*` and `database-wasi` features, target-specific Tokio features, the `crates/rt` member |
-| `crates/core/src/lib.rs` | Declares `rt` |
+| `crates/core/src/lib.rs` | Declares `rt`, and counts `database-wasi` as a database driver |
+| `crates/core/src/errors/cloud.rs` | On WebAssembly there is no reporter for Laravel Cloud's error monitoring, which needs a thread and a Unix socket |
 | `crates/core/src/{task.rs,task/ticks.rs,hash/mod.rs,container/lazy.rs,clock.rs,str/random.rs}` | Spawn, sleep, timeout and clock calls go through `crate::rt` |
 | `crates/core/src/tls.rs`, `crates/core/Cargo.toml` | Native uses `aws-lc-rs` + `prefer-post-quantum`, WASI uses `ring` (because `aws-lc-sys` traps with OOB memory access during classical ECDHE in `wasm32-wasip2` release builds), and Workers links no `rustls`; `getrandom` reads from JavaScript on Workers; the facade is a native-only dev-dependency |
 | `crates/core/src/foundation/cloud.rs` | `let _ = self` instead of `drop(self)` where the stream has no destructor |
@@ -74,7 +75,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `.gitignore` | A vendored crate's own lockfile and build directory |
 | `Cargo.lock` | Regenerated for the above |
 | `src/foundation/mod.rs`, `src/entry.rs` | `mod bridge` on WebAssembly; its config section is discovered from the framework's own crate; the entry's router has the console bridge mounted on it |
-| `crates/database/Cargo.toml`, `crates/database/src/db.rs`, `crates/database/src/db/{connection,pools,query,row,schema,temporal,transaction}.rs`, `crates/database/src/db/driver/{mod,options}.rs`, `crates/database/src/db/migrations/{missing_database,refresh,schema_dump}.rs`, `src/db/mod.rs`, `tests/{database_queries,database_wasi,suite_database}.rs` | `database-wasi` driver arm (`driver/wasi.rs`) bridging the internal driver layer to `sqlx-wasi` (`SqlTransport` for WASI SQLite and Cloudflare D1) |
+| `crates/database/Cargo.toml`, `crates/database/src/db.rs`, `crates/database/src/db/{connection,pools,query,row,schema,seeders,temporal,transaction}.rs`, `crates/database/src/db/driver/{mod,options}.rs`, `crates/database/src/db/migrations/{missing_database,refresh,schema_dump}.rs`, `src/db/mod.rs`, `tests/{database_queries,database_wasi,suite_database}.rs` | `database-wasi` driver arm (`driver/wasi.rs`) bridging the internal driver layer to `sqlx-wasi` (`SqlTransport` for WASI SQLite and Cloudflare D1) |
 | `crates/cache/Cargo.toml`, `crates/cache/src/{cache.rs,rate_limit.rs}`, `src/cache/mod.rs`, `tests/cache.rs` | `KvStore` cache driver and `database-wasi` cache/rate-limit support |
 | `crates/queue/Cargo.toml`, `crates/queue/src/queue.rs`, `crates/queue/src/queue/{batch,batch/store,cloud,commands,commands/control,database,driver,payload,redis,sqs,worker}.rs`, `src/queue.rs`, `docs/queues.md`, `tests/{queue_batches,queue_drivers,queue_redis,queue_wasi,queue_worker,suite_queue}.rs` | Wasm database queue, `work_tick` and how each driver takes back a job it has no time for (Redis, SQS and Laravel Cloud in their own `unreserve.rs`, for which an SQS envelope carries attempts), batch callbacks that outlive a worker that stops, push delivery, and `/__laravel/queue/work` bridge |
 | `crates/schedule/Cargo.toml`, `crates/schedule/src/schedule/{mod,commands,task}.rs`, `src/schedule.rs` | Wasm scheduler tick, overlap locks, and `/__laravel/schedule/run` bridge |
@@ -105,7 +106,7 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/http/src/inertia/devtools.rs` | Uses `crate::http::connect_info::ConnectInfo` and `crate::rt::Instant` so `inertia` compiles and runs on WASI Preview 1 and Cloudflare Workers |
 | `crates/core/src/crypt/{mod,hmac}.rs`, `crates/database/src/db/driver/{mysql,sqlite}.rs`, `crates/http/src/broadcast/mod.rs`, `crates/http/src/cookie/mod.rs`, `crates/http/src/defaults.rs`, `crates/http/src/http/middleware/{mod,input,spoofing}.rs`, `crates/http/src/session/{forgery,middleware,mod}.rs` | Wasm portability (`laravel_rt` timers, `host-crypto` HMAC/AES fast paths, sync middleware fast paths, feature-gated `previous_url` re-export for `laravel-wasi`) |
 | `.github/workflows/wasi-ci.yml` | Fork CI workflow testing native, WASI, and Workers builds |
-| `vendor/vite` | `laravel-vite-rust` 0.1.1 as published, plus `Vite::embed_manifest` and its test: a build manifest compiled into the binary, used when none is on disk. To send upstream, to `laravel/vite-rust` |
+| `vendor/vite` | `laravel-vite-rust` 0.1.2 as published, plus `Vite::embed_manifest` and its test: a build manifest compiled into the binary, used when none is on disk. To send upstream, to `laravel/vite-rust` |
 | `src/foundation/appender.rs` | `tracing-appender` for WebAssembly: lines are written as they are logged, and rotating files are refused |
 | `crates/console/src/console/plain.rs` | The table styling calls for WebAssembly, where there is no terminal to style for |
 | `src/foundation/bridge.rs` | The console bridge: `POST /__laravel/console` runs a command in the guest for a signed request, as laravel-wasi's `docs/contracts.md` specifies |
@@ -129,7 +130,8 @@ branch on native, `wasm32-wasip2` and `wasm32-unknown-unknown`.
 | `crates/http/src/validation/mod.rs` | Passes two plain defaults to `map_or`, not `map_or_else`, as Rust 1.101's Clippy asks |
 | `crates/search/src/search/sync.rs` | Searchable models are visited by index name, not in `inventory`'s per-target order |
 | `crates/queue/src/queue/job.rs` | A duplicate-name error lists the types sorted, not in `inventory`'s per-target order |
-| `crates/database/src/db/pools.rs`, `tests/refresh_database.rs` | SQLite takes the writer lock when starting a slot transaction, so claims can wait for the previous connection to close |
+| `tests/refresh_database.rs` | A test that a slot is free again while other tests start processes |
+| `tests/ai.rs` | Two fake API keys are shorter, so that secret scanners don't take them for real ones |
 | `crates/schedule/src/process/{mod,driver}.rs`, `tests/processes.rs` | Dropping a started process kills its process group even when its driver task hasn't run yet |
 | `crates/database/src/db/driver/options.rs`, `crates/database/src/db/migrations/schema_dump.rs` | Parses PostgreSQL `hostaddr` URL query parameter into `PostgresOptions::hostaddr` for `tokio-postgres`, clears it on host-only overrides, and passes `PGHOSTADDR` to native schema tools; schema tools follow the pool's writer selection, forward `PGSSLCERT`/`PGSSLKEY` (`PGSSLROOTCERT` forwards the configured CA for `verify-ca`/`verify-full` and points to a static nonexistent path under the null device for `prefer`/`require` to suppress libpq's fallback CA check without touching temp storage), and default the database to the username as PostgreSQL does |
 | `tests/database.rs` | Gates `observers_wake_only_after_the_connection_returns_to_the_pool` on `not(target_arch = "wasm32")` because it uses Tokio's `multi_thread` flavor |

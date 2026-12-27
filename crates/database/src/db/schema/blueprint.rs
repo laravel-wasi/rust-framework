@@ -4,7 +4,7 @@
 use crate::db::identifier::TableName;
 #[cfg(doc)]
 use crate::db::schema::Schema;
-use crate::db::{Condition, Expr, IntoExpr};
+use crate::db::{Condition, Expr, IntoExpr, SqlSafeStr, SqlStr};
 use crate::str::Str as _;
 
 /// The columns, indexes, and constraints of a table that [`Schema::create`] creates, or the changes
@@ -277,8 +277,8 @@ impl Blueprint {
         )
     }
 
-    /// Add a time of day column with a time zone on PostgreSQL. On other databases, it is the same
-    /// as [`Self::time`].
+    /// Add a time of day column with a time zone on PostgreSQL, where a value reads as its time in
+    /// UTC. On other databases, it is the same as [`Self::time`].
     pub fn time_tz(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
         self.column(
             name,
@@ -409,7 +409,7 @@ impl Blueprint {
         self.ulid(name)
     }
 
-    /// Add a column for an IPv4 or IPv6 address, as `varchar(45)` text. An
+    /// Add an IPv4 or IPv6 address column, `inet` on PostgreSQL and text elsewhere. An
     /// [`IpAddr`](std::net::IpAddr) reads and writes the column on every database.
     pub fn ip_address(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
         self.column(name, Type::IpAddress)
@@ -437,6 +437,24 @@ impl Blueprint {
     /// Calling [`ColumnDefinition::index`] on the column adds a vector index.
     pub fn vector(&mut self, name: impl Into<String>, dimensions: u32) -> &mut ColumnDefinition {
         self.column(name, Type::Vector(dimensions))
+    }
+
+    /// Add a column whose type is the SQL in `definition`, such as `ltree` or `numrange`, for a type
+    /// that has no method of its own.
+    ///
+    /// Laravel writes `definition` into the statement as is, so it takes a string literal. Wrap SQL you
+    /// build at runtime in [`AssertSqlSafe`](crate::db::AssertSqlSafe).
+    ///
+    /// ```no_run
+    /// # async fn example(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
+    /// tx.schema().create("categories", |table| {
+    ///     table.id();
+    ///     table.raw_column("path", "ltree").unique();
+    /// }).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn raw_column(&mut self, name: impl Into<String>, definition: impl SqlSafeStr) -> &mut ColumnDefinition {
+        self.column(name, Type::Raw(definition.into_sql_str()))
     }
 
     /// Add `{name}_type` and `{name}_id` columns, and an index on both, for a reference to a row of
@@ -1141,6 +1159,7 @@ pub(crate) enum Type {
     Geometry,
     Geography,
     Vector(u32),
+    Raw(SqlStr),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1204,6 +1223,7 @@ impl Type {
             Self::Geometry => "geometry",
             Self::Geography => "geography",
             Self::Vector(_) => "vector",
+            Self::Raw(_) => "raw",
         }
     }
 }

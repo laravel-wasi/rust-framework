@@ -200,14 +200,10 @@ impl SerdeRename {
             Self::Pascal | Self::Camel => {
                 let mut name = String::with_capacity(renamed.len() + 4);
                 for character in renamed.chars() {
-                    if character.is_ascii_uppercase() {
-                        if !name.is_empty() {
-                            name.push('_');
-                        }
-                        name.push(character.to_ascii_lowercase());
-                    } else {
-                        name.push(character);
+                    if character.is_ascii_uppercase() && !name.is_empty() {
+                        name.push('_');
                     }
+                    name.push(character.to_ascii_lowercase());
                 }
                 name
             }

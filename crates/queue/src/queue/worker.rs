@@ -302,9 +302,13 @@ impl Worker {
             Ok(payload) => payload,
             Err(error) => return self.unreadable(&job, error, started).await.map(Ticked::Processed),
         };
-        let options = __Registration::find(&payload.job)
+        let mut options = __Registration::find(&payload.job)
             .map(|registered| registered.options())
             .unwrap_or_default();
+        if let Some(retries) = &payload.retries {
+            options.tries = Some(retries.tries);
+            options.backoff.clone_from(&retries.backoff);
+        }
         let job_timeout = options.timeout.map_or(DEFAULT_TIMEOUT, Duration::from);
         let budget_cuts_short = budget.is_some_and(|b| b < job_timeout);
         let timeout = budget.map_or(job_timeout, |b| job_timeout.min(b));
@@ -627,8 +631,9 @@ impl Run<'_> {
             Outcome::Debounced => (self.delete(JobOutcome::Debounced).await?, None),
             Outcome::Settled(error) => (self.delete(JobOutcome::Failed).await?, Some(error)),
             Outcome::Released(delay) => (self.release(delay, JobOutcome::Released).await?, None),
-            Outcome::Failed { error, retry } => {
-                let (outcome, error) = self.retry_or_fail(error, retry, context).await?;
+            Outcome::Failed { error, retry: false } => (self.fail(&error, context).await?, Some(error)),
+            Outcome::Failed { error, retry: true } => {
+                let (outcome, error) = self.retry_or_fail(error, context).await?;
                 (outcome, Some(error))
             }
         };
@@ -644,37 +649,29 @@ impl Run<'_> {
 
     /// Retry a failed attempt after its backoff, or fail the job for good. A rate-limited attempt
     /// waits out its limit instead.
-    async fn retry_or_fail(
-        &self,
-        error: Error,
-        retry: bool,
-        context: Option<&Arc<Values>>,
-    ) -> Result<(JobOutcome, Error)> {
-        let limited = error
-            .downcast_ref::<TooManyAttempts>()
-            .map(|too_many| Duration::from(too_many.retry_after()));
-        if retry && let Some(delay) = limited {
+    async fn retry_or_fail(&self, error: Error, context: Option<&Arc<Values>>) -> Result<(JobOutcome, Error)> {
+        if let Some(limit) = error.downcast_ref::<TooManyAttempts>() {
+            let delay = Duration::from(limit.retry_after());
             if expires_within(&self.payload, &self.options, delay) {
                 return Ok((self.fail(&error, context).await?, error));
             }
             return Ok((self.release(delay, JobOutcome::Released).await?, error));
         }
 
-        // A job reports its error once, when it fails for good, so an attempt that will be...
-        // retried only warns. A retry that would come back past `retry_for` fails now, so the...
-        // failed job keeps this attempt's error rather than one saying the window has passed...
+        // Fail now so the job keeps this attempt's error rather than one saying the window has passed...
         let delay = backoff(&self.options.backoff, self.job.attempts());
-        if retry && expires_within(&self.payload, &self.options, delay) {
+        if expires_within(&self.payload, &self.options, delay) {
             let job = &self.payload.job;
             let error = error.context(format!(
                 "`{job}` has run out of its `retry_for`, so it won't be retried"
             ));
             return Ok((self.fail(&error, context).await?, error));
         }
-        if !retry || self.out_of_retries().instrument(untraced()).await {
+        if self.out_of_retries().instrument(untraced()).await {
             return Ok((self.fail(&error, context).await?, error));
         }
 
+        // Only warn here. The worker reports the error once, when the job fails for good...
         let (job, attempt) = (&self.payload.job, self.job.attempts());
         let retry_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
         self.payload

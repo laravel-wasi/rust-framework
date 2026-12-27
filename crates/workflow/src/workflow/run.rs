@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::{Future, IntoFuture};
-use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -62,8 +61,8 @@ pub(super) struct State {
     waits: u32,
     /// How many operations are doing work or talking to the store.
     active: usize,
-    /// How many unnamed sleeps are suspended, to catch one that overlaps another operation.
-    unnamed_sleeping: usize,
+    /// An unnamed sleep can't overlap another operation.
+    unnamed_sleeping: bool,
     /// Whether an operation suspended the run.
     suspended: bool,
     /// The earliest time an operation that suspended the run has something to do.
@@ -242,7 +241,6 @@ impl Run {
             name: token.as_str().to_owned(),
             token,
             number: 1,
-            value: PhantomData,
         }
     }
 
@@ -321,7 +319,6 @@ impl Run {
             token: token.into(),
             reads: 0,
             received: 0,
-            value: PhantomData,
         }
     }
 
@@ -338,7 +335,7 @@ impl Run {
     /// order could change on a replay.
     fn generate_token<T>(&self, what: &str, method: &str) -> Token<T> {
         let mut state = self.state();
-        if state.active > 0 || state.suspended {
+        if state.has_pending_operation() {
             let error = crate::error::fail(format!(
                 "the workflow `{}` makes {what} without a token while another operation is running: \
                      give it a token, as in `run.{method}::<T>(\"..\")`",
@@ -380,12 +377,7 @@ impl Run {
                 Some(Ending::Broken(error)) => return Err(error.clone()),
                 Some(Ending::Lost | Ending::Store(_)) => None,
                 None => {
-                    let overlaps = if unnamed_sleep {
-                        state.active > 0 || state.suspended
-                    } else {
-                        state.unnamed_sleeping > 0
-                    };
-                    if overlaps {
+                    if state.unnamed_sleeping || (unnamed_sleep && state.has_pending_operation()) {
                         let error = crate::error::fail(format!(
                             "the workflow `{}` has a sleep that overlaps another operation: name it, as in \
                                  `run.sleep(..).named(\"..\")`",
@@ -438,9 +430,7 @@ impl Run {
         {
             let mut state = self.state();
             state.suspended = true;
-            if unnamed_sleep {
-                state.unnamed_sleeping += 1;
-            }
+            state.unnamed_sleeping |= unnamed_sleep;
             if let Some(wake_at) = wake_at {
                 state.wake_at = Some(state.wake_at.map_or(wake_at, |earliest| earliest.min(wake_at)));
             }
@@ -459,6 +449,10 @@ impl State {
 
     fn is_halted(&self) -> bool {
         matches!(self.ending, Some(Ending::Lost | Ending::Store(_)))
+    }
+
+    fn has_pending_operation(&self) -> bool {
+        self.is_busy() || self.suspended
     }
 
     /// Whether `handle` is waiting on an operation that is doing work.
@@ -927,7 +921,6 @@ pub struct Wait<'r, T> {
     name: String,
     /// Which of the token's values the wait reads, counting from 1.
     number: u32,
-    value: PhantomData<fn() -> T>,
 }
 
 impl<'r, T> Wait<'r, T> {
@@ -1021,33 +1014,45 @@ async fn wait<T>(wait: &Wait<'_, T>, timeout: Option<Duration>) -> Result<Option
         kind,
         name,
         number,
-        ..
     } = wait;
     let (run, kind) = (*run, *kind);
     let recorded = run.reach(kind, name, false).await?;
-    if let Some(recorded) = recorded
-        .as_ref()
-        .filter(|recorded| recorded.status == EntryStatus::Completed)
+    if let Some(Entry {
+        status: EntryStatus::Completed,
+        output,
+        ..
+    }) = recorded
     {
         run.pass(kind, name);
-        return Ok(recorded.output.clone());
+        return Ok(output);
     }
 
     let mut active = run.activate();
-    let (started_at, wake_at) = match &recorded {
+    let (started_at, wake_at) = match recorded {
         Some(recorded) => (recorded.started_at, recorded.wake_at),
         None => {
             let started_at = now();
+            let wake_at = timeout.map(|timeout| later(started_at, timeout));
             let mut entry = entry(kind, name, EntryStatus::Pending, started_at);
-            entry.wake_at = timeout.map(|timeout| later(started_at, timeout));
-            active.record(entry.clone()).await;
-            (started_at, entry.wake_at)
+            entry.wake_at = wake_at;
+            active.record(entry).await;
+            (started_at, wake_at)
         }
     };
+
     let token = token.as_str();
     let value = match run.store.wait(run.id, &run.lease, token, *number).await {
         Ok(Waited::Value(value)) => Some(value),
-        Ok(Waited::Waiting) => None,
+        Ok(Waited::Waiting) if wake_at.is_none_or(|wake_at| wake_at > now()) => {
+            drop(active);
+            return run.suspend(wake_at, false).await;
+        }
+        Ok(Waited::Waiting) => {
+            active
+                .leased(run.store.stop_waiting(run.id, &run.lease, token).await)
+                .await;
+            None
+        }
         Ok(Waited::Lost) => return active.halt(Ending::Lost).await,
         Ok(Waited::Taken(owner)) => {
             let error = crate::error::fail(format!(
@@ -1059,15 +1064,6 @@ async fn wait<T>(wait: &Wait<'_, T>, timeout: Option<Duration>) -> Result<Option
         }
         Err(error) => return active.halt(Ending::Store(error)).await,
     };
-    if value.is_none() {
-        if wake_at.is_none_or(|wake_at| wake_at > now()) {
-            drop(active);
-            return run.suspend(wake_at, false).await;
-        }
-        active
-            .leased(run.store.stop_waiting(run.id, &run.lease, token).await)
-            .await;
-    }
 
     let mut entry = entry(kind, name, EntryStatus::Completed, started_at);
     entry.output = value.clone();
@@ -1090,7 +1086,6 @@ pub struct Inbox<'r, T> {
     reads: u32,
     /// How many of those reads returned a value, rather than timing out.
     received: u32,
-    value: PhantomData<fn() -> T>,
 }
 
 impl<'r, T> Inbox<'r, T> {
@@ -1162,7 +1157,6 @@ impl<'r, T> Inbox<'r, T> {
             kind: Kind::Inbox,
             name: read_name(self.token.as_str(), self.reads),
             number: self.received + 1,
-            value: PhantomData,
         }
     }
 }

@@ -75,12 +75,13 @@ async fn schema_dump_writes_the_sqlite_schema_with_the_migrations_rows() -> lara
     let root = TempDir::new("schema-dump-sqlite");
     let app = application(&root, &sqlite(&root), users(), None);
     app.command("migrate").await.assert_successful();
-    app.resolve::<DatabaseManager>()
-        .await
-        .default_connection()?
-        .query("CREATE VIRTUAL TABLE users_search USING fts5(email)")
-        .statement()
-        .await?;
+    let connection = app.resolve::<DatabaseManager>().await.default_connection()?;
+    for statement in [
+        "CREATE VIRTUAL TABLE users_search USING fts5(email)",
+        "CREATE INDEX users_id_email_index ON users (id, email) -- for exports",
+    ] {
+        connection.query(statement).statement().await?;
+    }
 
     app.command("schema:dump")
         .await
@@ -114,6 +115,13 @@ async fn schema_dump_writes_the_sqlite_schema_with_the_migrations_rows() -> lara
     let dump = std::fs::read_to_string(root.join("dumps/schema.sql"))?;
     assert!(dump.contains("CREATE TABLE users"), "{dump}");
     assert!(!dump.contains("INSERT"), "{dump}");
+
+    app.command("migrate:fresh")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Loading schema dump `database/schema/primary-schema.sql`...");
+    assert!(has_table(&app, "users_search").await?);
+    assert_eq!(recorded(&app).await?, ran(&[(USERS, 1), (INDEX, 1)]));
     Ok(())
 }
 

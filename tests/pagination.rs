@@ -615,6 +615,25 @@ async fn cursor_contract(app: Application) -> laravel::Result<()> {
         assert_eq!(start.previous_cursor(), None);
         assert!(start.next_cursor().is_some());
 
+        let connection = db::default_connection()?;
+        connection.schema().drop_if_exists("files").await?;
+        connection
+            .schema()
+            .create("files", |table| {
+                table.binary("hash");
+            })
+            .await?;
+        let [low, middle, high] = [vec![0x00_u8, 0xff], vec![0x9f, 0x86], vec![0xba, 0x78]];
+        db::table("files")
+            .insert([&high, &low, &middle].map(|hash| values! { hash: hash.clone() }))
+            .await?;
+        let files = db::table("files").select(["hash"]).order_by("hash");
+        let first = files.cursor_paginate::<Vec<u8>>(2).await?;
+        let next = files.cursor_paginate::<Vec<u8>>(2).cursor(first.next_cursor()).await?;
+        assert_eq!(first.items(), [low, middle]);
+        assert_eq!(next.items(), [high], "a cursor holds a binary column's bytes");
+        assert_eq!(next.next_cursor(), None);
+
         let articles = Article::query().with(Article::author).cursor_paginate(3).await?;
         let rest = Article::query()
             .with(Article::author)

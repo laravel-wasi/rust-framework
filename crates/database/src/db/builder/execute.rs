@@ -11,8 +11,8 @@ use futures_util::stream::BoxStream;
 
 use super::compile::{Conflict, Returning, Sql, Statement, compile, whole_table};
 use super::expr::{
-    Aggregate, ColumnName, ColumnRef, Direction, Expr, ExprKind, IntoColumn, IntoExpr, Order, Selection, Source,
-    SourceKind, Values, col,
+    Aggregate, ColumnName, ColumnRef, Condition, Direction, Expr, ExprKind, IntoColumn, IntoExpr, Order, Selection,
+    Source, SourceKind, Values, col,
 };
 use super::{Builder, On, Select, Timestamps};
 use crate::Result;
@@ -457,10 +457,15 @@ impl QueryRef<'_> {
         async move { Ok(query.select_one().await?.map(|row| (row, reader))) }
     }
 
-    fn update_rows(&self, mut values: Values) -> impl Future<Output = Result<u64>> + use<> {
+    fn update_rows(
+        &self,
+        from: Option<(&Source, &Condition)>,
+        mut values: Values,
+    ) -> impl Future<Output = Result<u64>> + use<> {
         self.timestamps.updating(&mut values);
         let query = self.prepare(Statement::Update {
             query: self.select,
+            from,
             values: &values,
             returning: false,
         });
@@ -471,6 +476,7 @@ impl QueryRef<'_> {
         self.timestamps.updating(&mut values);
         self.prepare(Statement::Update {
             query: self.select,
+            from: None,
             values: &values,
             returning: true,
         })
@@ -1016,9 +1022,8 @@ impl Builder {
     /// # Ok(()) }
     /// ```
     ///
-    /// MySQL updates the rows that conflict on any unique index, whatever `unique_by` names, and
-    /// needs version 8.0.19 or later. PostgreSQL and SQLite need a unique index on exactly the
-    /// `unique_by` columns.
+    /// The `unique_by` columns need a unique index. A row that conflicts on another unique index
+    /// fails the upsert with a unique violation. MySQL needs version 8.0.19 or later.
     ///
     /// # Errors
     /// Fails when `unique_by` or `updates` is empty, when the rows have different columns, or when
@@ -1188,6 +1193,7 @@ impl Builder {
             } else if !values.0.is_empty() {
                 let update = Statement::Update {
                     query: &matching,
+                    from: None,
                     values: &values,
                     returning: false,
                 };
@@ -1224,7 +1230,19 @@ impl<M> Builder<M> {
     /// it, and return how many changed.
     #[track_caller]
     pub(crate) fn update_rows(&self, values: Values) -> impl Future<Output = Result<u64>> + use<M> {
-        self.query_ref(self.call_site()).update_rows(values)
+        self.query_ref(self.call_site()).update_rows(None, values)
+    }
+
+    /// Update matching rows as [`update_rows`](Self::update_rows) does, with `values` that can read
+    /// the row of `source` that `on` pairs with each one.
+    #[track_caller]
+    pub(crate) fn update_rows_from(
+        &self,
+        source: &Source,
+        on: &Condition,
+        values: Values,
+    ) -> impl Future<Output = Result<u64>> + use<M> {
+        self.query_ref(self.call_site()).update_rows(Some((source, on)), values)
     }
 
     /// Update matching rows with `values` and return the first updated row as `T`, or `None` when
@@ -1429,6 +1447,7 @@ fn map_columns(expr: &mut Expr, map: &impl Fn(&mut ColumnRef)) {
             map_columns(right, map);
         }
         ExprKind::Function(_, inner) | ExprKind::JsonLength(inner) => map_columns(inner, map),
+        ExprKind::Raw(raw) => raw.exprs_mut().for_each(|expr| map_columns(expr, map)),
         _ => {}
     }
 }
@@ -1524,6 +1543,43 @@ impl Builder {
     #[track_caller]
     pub fn update(&self, values: Values) -> impl Future<Output = Result<u64>> + use<> {
         self.update_rows(values)
+    }
+
+    /// Update the matching rows with values from the rows of `source`, and return how many rows
+    /// changed.
+    ///
+    /// `source` may be a table, a subquery from [`db::sub`](super::sub), or raw SQL. `on` pairs its
+    /// rows with the table's rows, and rows without a pair don't change. When several rows of
+    /// `source` match one row, the database picks which of them to use. Qualify the columns that
+    /// `on`, `values`, and the query's filters read with their tables.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::db::{self, col, values};
+    ///
+    /// let returned = db::table("returns")
+    ///     .select(("product_id", col("quantity").sum().alias("quantity")))
+    ///     .group_by(["product_id"]);
+    ///
+    /// db::table("products")
+    ///     .update_from(
+    ///         db::sub(returned, "returned"),
+    ///         col("returned.product_id").eq(col("products.id")),
+    ///         values! { stock: col("products.stock") + col("returned.quantity") },
+    ///     )
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    /// Fails in the same cases as [`Self::update`].
+    #[track_caller]
+    pub fn update_from<S, C>(&self, source: S, on: C, values: Values) -> impl Future<Output = Result<u64>> + use<S, C>
+    where
+        S: Into<Source>,
+        C: Into<Condition>,
+    {
+        self.update_rows_from(&source.into(), &on.into(), values)
     }
 
     /// Add `amount` to a column of the matching rows, and return how many rows changed.

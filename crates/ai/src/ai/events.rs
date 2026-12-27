@@ -193,6 +193,23 @@ pub struct Classified {
     pub usage: Usage,
 }
 
+/// Dispatched when classification fails after any provider failover.
+#[derive(Debug, Clone)]
+pub struct ClassificationFailed {
+    /// The identifier from the corresponding [`Classifying`] event.
+    pub invocation_id: String,
+    /// The last provider Laravel tried.
+    pub provider: String,
+    /// The model requested from that provider.
+    pub model: String,
+    /// Number of questions in the request.
+    pub question_count: usize,
+    /// Failure description.
+    pub error: String,
+    /// Token usage, if the provider reported it.
+    pub usage: Option<Usage>,
+}
+
 /// Dispatched before generating one or more images.
 #[derive(Debug, Clone)]
 pub struct GeneratingImage {
@@ -308,4 +325,10 @@ pub struct TranscriptionFailed {
     pub model: String,
     /// Failure description.
     pub error: String,
+}
+
+pub(super) async fn dispatch<E: Send + Sync + 'static>(event: E) {
+    if crate::context::Context::current().is_some() {
+        let _ = crate::event::dispatch(event).await;
+    }
 }

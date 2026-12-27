@@ -3,7 +3,7 @@
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
-use super::{OpenAiProvider, map_http_error};
+use super::{OpenAiProvider, TimeLimit, map_http_error, redact_api_key};
 use crate::ai::config::{OpenAi, Xai};
 use crate::ai::error::ProviderError;
 use crate::ai::image::{GeneratedImage, ImageProviderResponse, ImageQuality, ImageRequest, ImageUsage};
@@ -105,7 +105,7 @@ impl XaiProvider {
         let mut req = client::post(self.images_endpoint(is_edit))
             .token(api_key)
             .json(Value::Object(body))
-            .total_timeout(request.timeout);
+            .time_limit(request.timeout);
         for (name, value) in &self.config.headers {
             req = req.header(name, value);
         }
@@ -115,7 +115,11 @@ impl XaiProvider {
 
         let response = req.await?;
         if !response.successful() {
-            return Err(map_xai_http_error(&self.name, &response));
+            return Err(map_xai_http_error(
+                &self.name,
+                self.config.api_key.as_deref(),
+                &response,
+            ));
         }
 
         let payload: Value = response.json().map_err(|error| {
@@ -197,13 +201,14 @@ fn attachment_image_url(attachment: &Attachment) -> Result<String> {
     }
 }
 
-fn map_xai_http_error(provider: &str, response: &client::Response) -> Error {
+fn map_xai_http_error(provider: &str, api_key: Option<&str>, response: &client::Response) -> Error {
     if response.status().as_u16() == 400
         && let Ok(payload) = response.json::<Value>()
         && let Some(message) = payload.get("error").and_then(Value::as_str)
         && message.starts_with("Incorrect API key")
     {
+        let message = redact_api_key(message, api_key);
         return Error::from(ProviderError::new(provider, Some(400), message, false));
     }
-    map_http_error(provider, response)
+    map_http_error(provider, api_key, response)
 }

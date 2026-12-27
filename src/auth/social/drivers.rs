@@ -190,8 +190,10 @@ impl fmt::Debug for Registered {
 }
 
 impl Registered {
-    pub(super) fn get(&self, provider: &Provider) -> Option<&Registration> {
-        self.0.get(provider)
+    pub(super) fn get(&self, provider: &Provider) -> Result<&Registration, Error> {
+        self.0
+            .get(provider)
+            .ok_or_else(|| Error::UnknownProvider(provider.clone()))
     }
 }
 
